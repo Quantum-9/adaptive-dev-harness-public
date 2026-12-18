@@ -1,0 +1,32 @@
+[advisories]
+yanked = "deny"
+unsound = "all"
+unmaintained = "workspace"
+unused-ignored-advisory = "deny"
+
+[licenses]
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Zlib",
+]
+unused-allowed-license = "allow"
+include-dev = true
+
+[licenses.private]
+ignore = true
+
+[bans]
+multiple-versions = "deny"
+multiple-versions-include-dev = true
+wildcards = "deny"
+deny = ["anyhow"]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

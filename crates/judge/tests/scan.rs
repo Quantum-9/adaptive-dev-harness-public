@@ -1,0 +1,2632 @@
+use judge::Result;
+use judge::scan::{Hits, hits, lint_levels};
+use proc_macro2::{Delimiter, TokenStream, TokenTree};
+use proptest::prelude::*;
+use proptest::test_runner::RngSeed;
+use std::collections::{BTreeMap, BTreeSet};
+use std::str::FromStr;
+
+type Case = std::result::Result<(), TestCaseError>;
+
+fn config(seed: u64, cases: u32) -> ProptestConfig {
+    ProptestConfig {
+        cases,
+        rng_seed: RngSeed::Fixed(seed),
+        failure_persistence: None,
+        max_global_rejects: 4096,
+        ..ProptestConfig::default()
+    }
+}
+
+fn text(lines: &[&str]) -> String {
+    format!("{}\n", lines.join("\n"))
+}
+
+fn every_line(source: &str) -> BTreeSet<usize> {
+    (1..=source.split('\n').count()).collect()
+}
+
+fn scan(path: &str, source: &str, added: &BTreeSet<usize>) -> Result<Hits> {
+    let mut found = hits(path, source, added)?;
+    found.sort_unstable();
+    Ok(found)
+}
+
+fn scan_all(path: &str, source: &str) -> Result<Hits> {
+    scan(path, source, &every_line(source))
+}
+
+fn scan_lines(path: &str, source: &str, lines: &[usize]) -> Result<Hits> {
+    scan(path, source, &lines.iter().copied().collect())
+}
+
+fn suppressions(path: &str, source: &str) -> Result<Hits> {
+    let mut found = scan_all(path, source)?;
+    found.retain(|hit| hit.1 != "comment");
+    Ok(found)
+}
+
+fn sorted_hits(want: &[(usize, &'static str)]) -> Hits {
+    let mut sorted = want.to_vec();
+    sorted.sort_unstable();
+    sorted
+}
+
+fn check_lines(source: &str, lines: &[usize], want: &[(usize, &'static str)]) -> Result<()> {
+    let got = scan_lines("src/a.rs", source, lines)?;
+    assert_eq!(got, sorted_hits(want), "{lines:?} of {source:?}");
+    Ok(())
+}
+
+fn check(path: &str, source: &str, want: &[(usize, &'static str)]) -> Result<()> {
+    let got = scan_all(path, source)?;
+    assert_eq!(got, sorted_hits(want), "{path}: {source:?}");
+    Ok(())
+}
+
+fn check_rust(source: &str, want: &[(usize, &'static str)]) -> Result<()> {
+    check("src/a.rs", source, want)
+}
+
+fn check_suppressions(source: &str, want: &[(usize, &'static str)]) -> Result<()> {
+    let got = suppressions("src/a.rs", source)?;
+    assert_eq!(got, sorted_hits(want), "{source:?}");
+    Ok(())
+}
+
+fn check_each(path: &str, sources: &[&str], want: &[(usize, &'static str)]) -> Result<()> {
+    for source in sources {
+        check(path, source, want)?;
+    }
+    Ok(())
+}
+
+fn check_each_rust(sources: &[&str], want: &[(usize, &'static str)]) -> Result<()> {
+    check_each("src/a.rs", sources, want)
+}
+
+fn check_lint(manifest: &str, want: &[(&str, &str)]) -> Result<()> {
+    let expected: BTreeMap<String, String> = want
+        .iter()
+        .map(|(key, level)| ((*key).to_string(), (*level).to_string()))
+        .collect();
+    assert_eq!(lint_levels(manifest)?, expected, "{manifest}");
+    Ok(())
+}
+
+#[test]
+fn allow_word_before_a_parenthesis_is_reported() -> Result<()> {
+    check_each_rust(
+        &[
+            "#[allow(clippy::unwrap_used)]",
+            "#![allow(dead_code)]",
+            "#[cfg_attr(test, allow(clippy::panic))]",
+            "#[allow (dead_code)]",
+        ],
+        &[(1, "allow")],
+    )?;
+    let split = text(&[
+        "#[cfg_attr(",
+        "    test,",
+        "    allow(clippy::panic, reason = \"x\"),",
+        ")]",
+    ]);
+    check_rust(&split, &[(3, "allow")])
+}
+
+#[test]
+fn allow_after_a_dot_or_colon_or_inside_a_longer_word_is_not_reported() -> Result<()> {
+    check_each_rust(
+        &[
+            "#[cfg_attr(test, perms.allow(x))]",
+            "#[cfg_attr(test, Policy::allow(x))]",
+            "#[cfg_attr(test, allowed(x))]",
+            "#[cfg_attr(test, my_allow(x))]",
+            "#[cfg_attr(test, _allow(x))]",
+            "#[cfg_attr(test, allow)]",
+            "fn f() { perms.allow(x); Policy::allow(x); allowed(x); }",
+        ],
+        &[],
+    )
+}
+
+#[test]
+fn expect_word_before_a_parenthesis_is_reported() -> Result<()> {
+    check_each_rust(
+        &[
+            "#[expect(clippy::too_many_lines, reason = \"x\")]",
+            "#![expect(unused)]",
+            "#[cfg_attr(test, expect(dead_code))]",
+            "#[expect (unused)]",
+        ],
+        &[(1, "expect")],
+    )
+}
+
+#[test]
+fn expect_after_a_dot_or_colon_or_inside_a_longer_word_is_not_reported() -> Result<()> {
+    check_each_rust(
+        &[
+            "#[cfg_attr(test, value.expect(\"msg\"))]",
+            "#[cfg_attr(test, Option::expect(v, \"m\"))]",
+            "#[cfg_attr(test, expected(x))]",
+            "fn f() { value.expect(\"msg\"); Option::expect(v, \"m\"); }",
+        ],
+        &[],
+    )
+}
+
+#[test]
+fn rustfmt_skip_in_every_listed_form_is_reported() -> Result<()> {
+    check_each_rust(
+        &[
+            "#[rustfmt::skip]",
+            "#![rustfmt::skip]",
+            "#[rustfmt::skip::macros(vec)]",
+            "#[rustfmt_skip]",
+            "#[cfg_attr(test, rustfmt::skip)]",
+        ],
+        &[(1, "rustfmt-skip")],
+    )
+}
+
+#[test]
+fn a_function_named_skip_whitespace_is_not_rustfmt_skip() -> Result<()> {
+    check_rust(
+        &text(&["fn skip_whitespace() {}", "skip_whitespace();"]),
+        &[],
+    )
+}
+
+#[test]
+fn rustfmt_skip_split_over_two_lines_is_reported_at_its_first_token() -> Result<()> {
+    check_rust("#[rustfmt\n::skip]\n", &[(1, "rustfmt-skip")])
+}
+
+#[test]
+fn mutants_skip_is_reported() -> Result<()> {
+    check_each_rust(
+        &["#[mutants::skip]", "#[cfg_attr(test, mutants::skip)]"],
+        &[(1, "mutants-skip")],
+    )
+}
+
+#[test]
+fn other_mutants_attributes_are_not_mutants_skip() -> Result<()> {
+    check_rust("#[mutants::other]\n", &[])
+}
+
+#[test]
+fn clippy_inside_cfg_parentheses_is_reported() -> Result<()> {
+    check_each_rust(
+        &[
+            "#[cfg(not(clippy))]",
+            "#[cfg(clippy)]",
+            "#[cfg(all(test, any(clippy, windows)))]",
+            "#[cfg( clippy )]",
+        ],
+        &[(1, "cfg-clippy")],
+    )
+}
+
+#[test]
+fn clippy_inside_cfg_attr_reports_both_cfg_clippy_and_the_payload() -> Result<()> {
+    check_rust(
+        "#[cfg_attr(clippy, allow(x))]\n",
+        &[(1, "allow"), (1, "cfg-clippy")],
+    )?;
+    check_rust(
+        "#[cfg_attr(clippy, expect(x))]\n",
+        &[(1, "cfg-clippy"), (1, "expect")],
+    )?;
+    check_rust(
+        "#[cfg_attr(test, allow(clippy))]\n",
+        &[(1, "allow"), (1, "cfg-clippy")],
+    )
+}
+
+#[test]
+fn clippy_followed_by_a_path_separator_is_not_cfg_clippy() -> Result<()> {
+    check_rust("#[cfg_attr(test, allow(clippy::x))]\n", &[(1, "allow")])?;
+    check_rust("#[cfg_attr(test, allow(clippy :: x))]\n", &[(1, "allow")])?;
+    check_rust("#[cfg_attr(test, expect(clippy::x))]\n", &[(1, "expect")])?;
+    check_rust("#[cfg(test)]\n", &[])
+}
+
+#[test]
+fn clippy_outside_cfg_parentheses_is_not_cfg_clippy() -> Result<()> {
+    check_rust("#[allow(clippy::x)]\n", &[(1, "allow")])?;
+    check_rust("#[clippy::cognitive_complexity = \"5\"]\n", &[])?;
+    check_rust("fn clippy() {}\n", &[])
+}
+
+#[test]
+fn nested_cfg_attr_suppressions_are_reported() -> Result<()> {
+    check_rust("#[cfg_attr(a, cfg_attr(b, allow(x)))]\n", &[(1, "allow")])?;
+    check_rust(
+        "#[cfg_attr(clippy, cfg_attr(test, expect(x)))]\n",
+        &[(1, "cfg-clippy"), (1, "expect")],
+    )
+}
+
+#[test]
+fn one_attribute_yields_every_kind_it_contains() -> Result<()> {
+    check_rust(
+        "#[cfg_attr(clippy, allow(x), expect(y), rustfmt::skip, mutants::skip)]\n",
+        &[
+            (1, "allow"),
+            (1, "cfg-clippy"),
+            (1, "expect"),
+            (1, "mutants-skip"),
+            (1, "rustfmt-skip"),
+        ],
+    )
+}
+
+#[test]
+fn a_name_split_from_its_parenthesis_is_reported_at_the_name() -> Result<()> {
+    check_rust("#[allow\n(dead_code)]\n", &[(1, "allow")])?;
+    check_rust("#[allow\n\n\n(x)]\n", &[(1, "allow")])?;
+    check_rust("\n\n#[ allow\n\t(\n x )]\n", &[(3, "allow")])
+}
+
+#[test]
+fn whitespace_and_line_breaks_inside_a_path_do_not_hide_clippy_paths() -> Result<()> {
+    let split = text(&["#[cfg_attr(test, allow(", "  clippy", "  ::", "  x", "))]"]);
+    check_rust(&split, &[(1, "allow")])
+}
+
+#[test]
+fn a_comment_between_tokens_separates_them() -> Result<()> {
+    check_suppressions(
+        "#[cfg_attr(test, expect /* why */ (unused))]\n",
+        &[(1, "expect")],
+    )?;
+    check_suppressions("#[allow // why\n(x)]\n", &[(1, "allow")])?;
+    check_suppressions("#[allow(/* a */ x /* b */)]\n", &[(1, "allow")])
+}
+
+#[test]
+fn only_a_later_line_of_the_attribute_added_reports_the_first_token_line() -> Result<()> {
+    let source = text(&["#[allow(", "    dead_code", ")]", "fn z() {}"]);
+    assert_eq!(scan_lines("src/a.rs", &source, &[2])?, vec![(1, "allow")]);
+    assert_eq!(scan_lines("src/a.rs", &source, &[3])?, vec![(1, "allow")]);
+    assert_eq!(scan_lines("src/a.rs", &source, &[1])?, vec![(1, "allow")]);
+    assert_eq!(scan_lines("src/a.rs", &source, &[4])?, vec![]);
+    assert_eq!(scan_lines("src/a.rs", &source, &[])?, vec![]);
+    Ok(())
+}
+
+#[test]
+fn a_later_line_added_to_an_attribute_below_other_code_keeps_the_attribute_line() -> Result<()> {
+    let source = text(&["fn a() {}", "#[allow(", "    x", ")]"]);
+    assert_eq!(scan_lines("src/a.rs", &source, &[3])?, vec![(2, "allow")]);
+    assert_eq!(scan_lines("src/a.rs", &source, &[1])?, vec![]);
+    Ok(())
+}
+
+#[test]
+fn a_later_line_added_to_an_inner_attribute_reports_its_first_line() -> Result<()> {
+    let source = text(&["#![expect(", "    unused", ")]"]);
+    assert_eq!(scan_lines("src/a.rs", &source, &[2])?, vec![(1, "expect")]);
+    Ok(())
+}
+
+#[test]
+fn only_the_line_of_a_nested_suppression_added_reports_that_line() -> Result<()> {
+    let source = text(&["#[cfg_attr(", "    test,", "    allow(x)", ")]"]);
+    check_lines(&source, &[3], &[(3, "allow")])
+}
+
+#[test]
+fn lines_of_an_attribute_outside_every_suppression_report_nothing() -> Result<()> {
+    let source = text(&["#[cfg_attr(", "    test,", "    allow(x)", ")]"]);
+    check_lines(&source, &[1], &[])?;
+    check_lines(&source, &[2], &[])?;
+    check_lines(&source, &[4], &[])?;
+    let split = text(&["#[", "allow(x)]"]);
+    check_lines(&split, &[1], &[])?;
+    check_lines(&split, &[2], &[(2, "allow")])
+}
+
+#[test]
+fn two_suppressions_on_different_lines_of_one_attribute_count_apart() -> Result<()> {
+    let source = text(&[
+        "#[cfg_attr(",
+        "    test,",
+        "    allow(a),",
+        "    expect(b)",
+        ")]",
+    ]);
+    check_lines(&source, &[3], &[(3, "allow")])?;
+    check_lines(&source, &[4], &[(4, "expect")])?;
+    check_lines(&source, &[3, 4], &[(3, "allow"), (4, "expect")])?;
+    check_lines(&source, &[2], &[])?;
+    check_lines(&source, &[5], &[])
+}
+
+#[test]
+fn a_multi_line_cfg_counts_from_its_word_to_its_closing_parenthesis() -> Result<()> {
+    let source = text(&["#[cfg(", "    clippy", ")]", "fn f() {}"]);
+    check_lines(&source, &[1], &[(1, "cfg-clippy")])?;
+    check_lines(&source, &[2], &[(1, "cfg-clippy")])?;
+    check_lines(&source, &[3], &[(1, "cfg-clippy")])?;
+    check_lines(&source, &[4], &[])
+}
+
+#[test]
+fn a_multi_line_cfg_attr_counts_from_its_word_to_its_closing_parenthesis() -> Result<()> {
+    let source = text(&[
+        "#[cfg_attr(",
+        "    clippy,",
+        "    allow(x)",
+        ")]",
+        "fn f() {}",
+    ]);
+    check_lines(&source, &[1], &[(1, "cfg-clippy")])?;
+    check_lines(&source, &[2], &[(1, "cfg-clippy")])?;
+    check_lines(&source, &[3], &[(1, "cfg-clippy"), (3, "allow")])?;
+    check_lines(&source, &[4], &[(1, "cfg-clippy")])?;
+    check_lines(&source, &[5], &[])
+}
+
+#[test]
+fn nested_parentheses_inside_the_arguments_stay_inside_the_suppression() -> Result<()> {
+    let source = text(&[
+        "#[allow(",
+        "    foo(",
+        "        bar",
+        "    ),",
+        "    baz",
+        ")]",
+        "fn f() {}",
+    ]);
+    for line in 1..=6 {
+        check_lines(&source, &[line], &[(1, "allow")])?;
+    }
+    check_lines(&source, &[7], &[])
+}
+
+#[test]
+fn lines_after_skip_do_not_belong_to_rustfmt_skip() -> Result<()> {
+    let source = text(&["#[rustfmt::skip::macros(", "    vec", ")]"]);
+    check_lines(&source, &[1], &[(1, "rustfmt-skip")])?;
+    check_lines(&source, &[2], &[])?;
+    check_lines(&source, &[3], &[])
+}
+
+#[test]
+fn only_a_later_line_of_a_split_rustfmt_skip_added_reports_the_first_token_line() -> Result<()> {
+    let source = text(&["#[rustfmt", "::skip]"]);
+    assert_eq!(
+        scan_lines("src/a.rs", &source, &[2])?,
+        vec![(1, "rustfmt-skip")]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_comment_line_inside_an_attribute_counts_for_the_comment_and_the_suppression() -> Result<()> {
+    let source = text(&["#[allow(", "    // why", "    x", ")]"]);
+    assert_eq!(
+        scan_lines("src/a.rs", &source, &[2])?,
+        vec![(1, "allow"), (2, "comment")]
+    );
+    Ok(())
+}
+
+#[test]
+fn an_attribute_on_lines_that_were_not_added_is_not_reported() -> Result<()> {
+    let source = text(&[
+        "#[allow(x)]",
+        "#[expect(y)]",
+        "#[rustfmt::skip]",
+        "#[mutants::skip]",
+        "#[cfg(not(clippy))]",
+        "fn b() {}",
+    ]);
+    assert_eq!(scan_lines("src/a.rs", &source, &[6])?, vec![]);
+    assert_eq!(
+        scan_lines("src/a.rs", &source, &[2, 4])?,
+        vec![(2, "expect"), (4, "mutants-skip")]
+    );
+    Ok(())
+}
+
+#[test]
+fn files_outside_the_closed_list_give_no_hits() -> Result<()> {
+    let source = text(&["#[allow(x)]", "// c", "# c", "/* c */", "x=1#c"]);
+    for path in [
+        "docs/a.md",
+        "notes/plain.txt",
+        "src/a.py",
+        "data/a.json",
+        "Cargo.lock",
+        "scripts/a.bash",
+        "src/a.rs.orig",
+        "src/a.c",
+    ] {
+        check(path, &source, &[])?;
+    }
+    Ok(())
+}
+
+#[test]
+fn suppression_kinds_do_not_apply_outside_rust_files() -> Result<()> {
+    check("scripts/a.sh", "echo \"#[allow(x)]\"\n", &[])?;
+    check("a.toml", "x = \"#[allow(y)]\"\n", &[])?;
+    check("scripts/a.sh", "# #[allow(x)]\n", &[(1, "comment")])
+}
+
+#[test]
+fn a_rust_attribute_is_not_a_hash_comment() -> Result<()> {
+    check_rust(&text(&["#[test]", "#[derive(Debug)]", "fn a() {}"]), &[])
+}
+
+#[test]
+fn rust_trailing_line_comment_is_reported() -> Result<()> {
+    check_rust("let n = 1; // count\n", &[(1, "comment")])
+}
+
+#[test]
+fn rust_doc_comments_are_reported() -> Result<()> {
+    check_rust("/// Returns the id.\n", &[(1, "comment")])?;
+    check_rust("//! Crate docs.\n", &[(1, "comment")])
+}
+
+#[test]
+fn rust_comment_attached_to_a_token_is_reported() -> Result<()> {
+    check_rust("x();//note\n", &[(1, "comment")])?;
+    check_rust("x/*note*/;\n", &[(1, "comment")])
+}
+
+#[test]
+fn rust_whole_line_block_comment_is_reported() -> Result<()> {
+    check_rust("/* note */\n", &[(1, "comment")])
+}
+
+#[test]
+fn rust_block_comment_over_several_lines_counts_at_its_first_line_only() -> Result<()> {
+    let source = text(&["/* a", "b", "c */"]);
+    assert_eq!(scan_lines("src/a.rs", &source, &[1])?, vec![(1, "comment")]);
+    assert_eq!(scan_lines("src/a.rs", &source, &[2])?, vec![]);
+    assert_eq!(scan_lines("src/a.rs", &source, &[3])?, vec![]);
+    Ok(())
+}
+
+#[test]
+fn rust_comment_after_a_block_comment_ends_counts_at_its_own_line() -> Result<()> {
+    let source = text(&["/* a", "b */ x(); // c"]);
+    assert_eq!(scan_lines("src/a.rs", &source, &[2])?, vec![(2, "comment")]);
+    assert_eq!(
+        scan_lines("src/a.rs", &source, &[1, 2])?,
+        vec![(1, "comment"), (2, "comment")]
+    );
+    Ok(())
+}
+
+#[test]
+fn rust_comment_on_a_line_that_was_not_added_is_not_reported() -> Result<()> {
+    let source = text(&["// a", "let x = 1;", "// b"]);
+    assert_eq!(scan_lines("src/a.rs", &source, &[2])?, vec![]);
+    assert_eq!(scan_lines("src/a.rs", &source, &[3])?, vec![(3, "comment")]);
+    Ok(())
+}
+
+#[test]
+fn rust_safety_note_is_not_reported() -> Result<()> {
+    check(
+        "crates/harness-os/src/job.rs",
+        "// SAFETY: the handle is owned by this struct\n",
+        &[],
+    )
+}
+
+#[test]
+fn rust_safety_note_without_text_after_it_is_reported() -> Result<()> {
+    check_rust("// SAFETY:\n", &[(1, "comment")])?;
+    check_rust("// SAFETY:   \n", &[(1, "comment")])
+}
+
+#[test]
+fn safety_exemption_is_for_rust_files_only() -> Result<()> {
+    check(
+        "scripts/a.sh",
+        "# SAFETY: the handle is owned\n",
+        &[(1, "comment")],
+    )?;
+    check(
+        "a.toml",
+        "# SAFETY: the handle is owned\n",
+        &[(1, "comment")],
+    )
+}
+
+#[test]
+fn external_note_with_a_link_is_not_reported_in_any_checked_type() -> Result<()> {
+    let note = "EXTERNAL: https://github.com/koalaman/shellcheck/issues/1 tar quirk";
+    check("src/a.rs", &format!("// {note}\n"), &[])?;
+    for path in [
+        "scripts/a.sh",
+        ".githooks/pre-commit",
+        "Cargo.toml",
+        ".github/workflows/ci.yml",
+        "a.yaml",
+        "justfile",
+        ".gitattributes",
+        ".gitignore",
+        ".config/pins.txt",
+    ] {
+        check(path, &format!("# {note}\n"), &[])?;
+    }
+    Ok(())
+}
+
+#[test]
+fn external_note_without_an_https_link_is_reported() -> Result<()> {
+    check_rust("// EXTERNAL: http://x y\n", &[(1, "comment")])?;
+    check_rust("// EXTERNAL: x\n", &[(1, "comment")])?;
+    check("scripts/a.sh", "# EXTERNAL: nothing\n", &[(1, "comment")])
+}
+
+#[test]
+fn a_url_in_a_string_is_not_a_comment() -> Result<()> {
+    check_rust("let url = \"https://x\";\n", &[])
+}
+
+#[test]
+fn rust_slashes_in_a_hash_file_are_not_a_comment() -> Result<()> {
+    check("scripts/a.sh", "ls //tmp\n", &[])?;
+    check("a.toml", "x = 1 // c\n", &[])
+}
+
+#[test]
+fn shell_trailing_comment_is_reported() -> Result<()> {
+    check("scripts/a.sh", "set -eu # strict\n", &[(1, "comment")])
+}
+
+#[test]
+fn shell_parameter_text_is_not_a_comment() -> Result<()> {
+    check_each(
+        "scripts/a.sh",
+        &[
+            "n=${#list}",
+            "[ \"$#\" -eq 1 ]",
+            "echo a#b",
+            "echo $#",
+            "echo $# $#",
+        ],
+        &[],
+    )
+}
+
+#[test]
+fn shell_comment_after_a_control_operator_is_reported() -> Result<()> {
+    check_each(
+        "scripts/a.sh",
+        &["true;#note", "true&&#note", "true||#note", "true|#note"],
+        &[(1, "comment")],
+    )
+}
+
+#[test]
+fn shell_comment_at_line_start_or_after_whitespace_is_reported() -> Result<()> {
+    check_each(
+        "scripts/a.sh",
+        &["# c", "  # c", "echo a # c", "echo a\t# c", "echo a   #c"],
+        &[(1, "comment")],
+    )
+}
+
+#[test]
+fn quoted_hash_in_shell_is_not_a_comment() -> Result<()> {
+    check_each(
+        "scripts/a.sh",
+        &[
+            "echo \"# x\"",
+            "echo '# x'",
+            "printf '%s\\n' \"# shellcheck\"",
+        ],
+        &[],
+    )
+}
+
+#[test]
+fn shebang_on_line_one_of_a_hook_is_not_reported() -> Result<()> {
+    check(".githooks/pre-commit", "#!/bin/sh\nset -eu\n", &[])
+}
+
+#[test]
+fn shebang_on_line_one_of_a_script_is_reported() -> Result<()> {
+    check("scripts/a.sh", "#!/bin/sh\nset -eu\n", &[(1, "comment")])
+}
+
+#[test]
+fn shebang_on_a_later_line_of_a_hook_is_reported() -> Result<()> {
+    check(
+        ".githooks/pre-commit",
+        "set -eu\n#!/bin/sh\n",
+        &[(2, "comment")],
+    )
+}
+
+#[test]
+fn a_different_shebang_on_line_one_of_a_hook_is_reported() -> Result<()> {
+    check(
+        ".githooks/pre-commit",
+        "#!/bin/bash\nset -eu\n",
+        &[(1, "comment")],
+    )
+}
+
+#[test]
+fn every_file_under_githooks_is_scanned_as_shell() -> Result<()> {
+    for path in [
+        ".githooks/pre-commit",
+        ".githooks/pre-push",
+        ".githooks/commit-msg",
+    ] {
+        check(path, "true # c\n", &[(1, "comment")])?;
+    }
+    Ok(())
+}
+
+#[test]
+fn shellcheck_directive_is_reported_once_as_its_own_kind() -> Result<()> {
+    check_each(
+        "scripts/a.sh",
+        &[
+            "# shellcheck disable=SC2086",
+            "  #shellcheck source=pins.sh",
+        ],
+        &[(1, "shellcheck-directive")],
+    )?;
+    check(
+        ".githooks/pre-commit",
+        "# shellcheck disable=SC2086\n",
+        &[(1, "shellcheck-directive")],
+    )
+}
+
+#[test]
+fn shellcheck_directive_after_code_is_reported() -> Result<()> {
+    check(
+        "scripts/a.sh",
+        "x=1 # shellcheck disable=SC2034\n",
+        &[(1, "shellcheck-directive")],
+    )
+}
+
+#[test]
+fn shellcheck_word_later_in_a_comment_is_a_plain_comment() -> Result<()> {
+    check("scripts/a.sh", "# see shellcheck docs\n", &[(1, "comment")])
+}
+
+#[test]
+fn toml_comment_attached_to_a_value_is_reported() -> Result<()> {
+    check("a.toml", "x=1#note\n", &[(1, "comment")])
+}
+
+#[test]
+fn toml_comments_after_a_value_and_on_their_own_line_are_reported() -> Result<()> {
+    check("Cargo.toml", "key = 1 # c\n", &[(1, "comment")])?;
+    check("Cargo.toml", "# c\n", &[(1, "comment")])
+}
+
+#[test]
+fn every_listed_hash_file_type_reports_a_comment() -> Result<()> {
+    for path in [
+        "scripts/a.sh",
+        ".githooks/pre-commit",
+        "Cargo.toml",
+        "crates/x/Cargo.toml",
+        ".github/workflows/ci.yml",
+        "a.yaml",
+        "justfile",
+        ".gitattributes",
+        ".gitignore",
+        ".config/pins.txt",
+    ] {
+        check(path, "# pinned 2026-12-01\n", &[(1, "comment")])?;
+    }
+    Ok(())
+}
+
+#[test]
+fn codeowners_is_not_a_scanned_file_type() -> Result<()> {
+    let source = text(&["# c", "/docs @o # c", "# shellcheck disable=SC2086"]);
+    check(".github/CODEOWNERS", &source, &[])
+}
+
+#[test]
+fn yaml_plain_value_with_an_attached_hash_is_not_a_comment() -> Result<()> {
+    check("a.yml", "key: a#b\n", &[])
+}
+
+#[test]
+fn rust_string_over_several_lines_hides_a_path_pattern_before_an_inner_attribute() -> Result<()> {
+    let source = text(&[
+        "const HELP: &str = \"usage: tool [OPTIONS]",
+        "    --glob PATTERN   files such as src/*.rs",
+        "    --skip PATTERN   paths such as tests/**/*.rs",
+        "\";",
+        "#![allow(dead_code)]",
+    ]);
+    check_rust(&source, &[(5, "allow")])
+}
+
+#[test]
+fn rust_string_over_several_lines_hides_comment_openers() -> Result<()> {
+    let source = text(&["let s = \"a // b", "c /* d", "e\"; // real"]);
+    check_rust(&source, &[(3, "comment")])
+}
+
+#[test]
+fn rust_escaped_quote_does_not_end_a_string() -> Result<()> {
+    let source = text(&[
+        "let a = \"x \\\" // y\";",
+        "let b = \"p \\\" /* q\";",
+        "#[allow(x)]",
+    ]);
+    check_rust(&source, &[(3, "allow")])
+}
+
+#[test]
+fn rust_string_ends_after_an_escaped_backslash() -> Result<()> {
+    check_rust("let b = \"z\\\\\"; // real\n", &[(1, "comment")])
+}
+
+#[test]
+fn rust_byte_string_follows_the_string_rules() -> Result<()> {
+    let source = text(&["let a = b\"x // y\";", "let b = b\"q\\\" // r\"; // s"]);
+    check_rust(&source, &[(2, "comment")])
+}
+
+#[test]
+fn rust_c_string_follows_the_string_rules() -> Result<()> {
+    let source = text(&["let a = c\"x /* y\";", "let b = c\"q\\\" // r\"; // s"]);
+    check_rust(&source, &[(2, "comment")])
+}
+
+#[test]
+fn rust_raw_string_backslash_is_an_ordinary_character() -> Result<()> {
+    check_rust("let a = r\"\\\"; // c\n", &[(1, "comment")])
+}
+
+#[test]
+fn rust_raw_string_with_one_hash_holds_quotes_and_comment_openers() -> Result<()> {
+    let source = text(&["let a = r#\"say \"hi\" // x /* y\"#;", "#[allow(x)]"]);
+    check_rust(&source, &[(2, "allow")])
+}
+
+#[test]
+fn rust_raw_string_with_two_hashes_holds_a_quote_and_one_hash() -> Result<()> {
+    let source = text(&["let a = r##\"a \"# // b\"##;", "#[allow(x)]"]);
+    check_rust(&source, &[(2, "allow")])
+}
+
+#[test]
+fn rust_raw_string_over_several_lines_hides_what_it_holds() -> Result<()> {
+    let source = text(&[
+        "let a = r#\"line one /*",
+        "line two \"quoted\" //",
+        "\"#; // after",
+    ]);
+    check_rust(&source, &[(3, "comment")])
+}
+
+#[test]
+fn rust_raw_byte_and_raw_c_strings_follow_the_raw_rules() -> Result<()> {
+    let source = text(&[
+        "let a = br#\"a \" // b\"#;",
+        "let b = cr\"x \\\"; // c",
+        "let d = cr#\"a /* b\"#;",
+        "#[allow(x)]",
+    ]);
+    check_rust(&source, &[(2, "comment"), (4, "allow")])
+}
+
+fn after_literal(literal: &str) -> String {
+    text(&[literal, "let c = 1; // real", "#[allow(x)]"])
+}
+
+#[test]
+fn rust_double_quote_character_literal_is_one_token() -> Result<()> {
+    check_rust(
+        &after_literal("let q = '\"';"),
+        &[(2, "comment"), (3, "allow")],
+    )
+}
+
+#[test]
+fn rust_escaped_double_quote_character_literal_is_one_token() -> Result<()> {
+    check_rust(
+        &after_literal("let q = '\\\"';"),
+        &[(2, "comment"), (3, "allow")],
+    )
+}
+
+#[test]
+fn rust_escaped_single_quote_character_literal_is_one_token() -> Result<()> {
+    check_rust(
+        &after_literal("let q = '\\'';"),
+        &[(2, "comment"), (3, "allow")],
+    )
+}
+
+#[test]
+fn rust_byte_double_quote_literal_is_one_token() -> Result<()> {
+    check_rust(
+        &after_literal("let q = b'\"';"),
+        &[(2, "comment"), (3, "allow")],
+    )
+}
+
+#[test]
+fn rust_lifetime_is_not_a_quote() -> Result<()> {
+    let source = text(&[
+        "fn f<'a>(x: &'a str) -> &'a str { x } // c",
+        "static S: &'static str = \"\";",
+        "#[allow(x)]",
+    ]);
+    check_rust(&source, &[(1, "comment"), (3, "allow")])
+}
+
+#[test]
+fn rust_lifetime_next_to_a_character_literal_is_not_a_quote() -> Result<()> {
+    let source = text(&["fn f<'a>(x: &'a str) { let c = 'x'; } // c", "#[allow(x)]"]);
+    check_rust(&source, &[(1, "comment"), (2, "allow")])
+}
+
+#[test]
+fn rust_comment_openers_inside_string_literals_start_nothing() -> Result<()> {
+    let source = text(&[
+        "let u = \"https://x\"; let v = \"/* y\"; let w = \"// z\";",
+        "#[allow(x)]",
+    ]);
+    check_rust(&source, &[(2, "allow")])
+}
+
+#[test]
+fn rust_attribute_after_a_string_on_the_same_line_is_reported() -> Result<()> {
+    check_rust(
+        "let s = \"x\"; #[allow(dead_code)] fn f() {}\n",
+        &[(1, "allow")],
+    )
+}
+
+#[test]
+fn rust_attribute_after_a_raw_string_on_the_same_line_is_reported() -> Result<()> {
+    check_rust(
+        "const A: &str = r#\"x\"#; #[allow(dead_code)] fn f() {}\n",
+        &[(1, "allow")],
+    )
+}
+
+#[test]
+fn rust_attribute_after_a_character_literal_on_the_same_line_is_reported() -> Result<()> {
+    check_rust(
+        "const A: char = '\"'; #[allow(dead_code)] fn f() {}\n",
+        &[(1, "allow")],
+    )
+}
+
+#[test]
+fn rust_attribute_after_a_multi_line_string_is_reported_at_its_own_line() -> Result<()> {
+    let source = text(&["let s = \"a", "b\"; #[allow(dead_code)] fn f() {}"]);
+    check_rust(&source, &[(2, "allow")])
+}
+
+#[test]
+fn rust_comment_right_after_a_string_ends_is_reported() -> Result<()> {
+    check_rust("let s = \"a\";// c\n", &[(1, "comment")])
+}
+
+#[test]
+fn rust_suppression_with_literal_arguments_is_found() -> Result<()> {
+    check_rust(
+        "#[cfg_attr(all(), doc = r\"\\\", allow(dead_code))]\n",
+        &[(1, "allow")],
+    )?;
+    check_rust(
+        "#[allow(dead_code, reason = \"a ) // b\")]\n",
+        &[(1, "allow")],
+    )?;
+    check_rust(
+        "#[allow(dead_code, reason = r#\"a \" /* b\"#)]\n",
+        &[(1, "allow")],
+    )
+}
+
+#[test]
+fn rust_suppression_text_inside_a_literal_is_not_reported() -> Result<()> {
+    check_each_rust(
+        &[
+            "let s = \"#[allow(x)]\";",
+            "let s = r#\"#[expect(y)]\"#;",
+            "let s = \"#[rustfmt::skip] #[mutants::skip] #[cfg(clippy)]\";",
+            "let s = \"a\n#![allow(x)]\n\";",
+        ],
+        &[],
+    )
+}
+
+#[test]
+fn rust_quote_inside_a_comment_does_not_open_a_string() -> Result<()> {
+    check_rust("// don't\n#[allow(x)]\n", &[(1, "comment"), (2, "allow")])?;
+    check_rust("/* \" */ #[allow(x)]\n", &[(1, "comment"), (1, "allow")])
+}
+
+#[test]
+fn rust_suppression_text_inside_a_comment_is_not_reported() -> Result<()> {
+    check_rust("// #[allow(x)]\n", &[(1, "comment")])?;
+    check_rust("/* #[expect(x)] */\n", &[(1, "comment")])
+}
+
+#[test]
+fn rust_comment_opener_inside_a_comment_hides_nothing() -> Result<()> {
+    check_rust("// /*\n#[allow(x)]\n", &[(1, "comment"), (2, "allow")])?;
+    check_rust("/* // */ #[allow(x)]\n", &[(1, "comment"), (1, "allow")])
+}
+
+#[test]
+fn rust_nested_block_comment_from_the_spec_is_one_comment_before_one_allow() -> Result<()> {
+    check_rust(
+        "/* a /* b */ \" */ #![allow(x)]\n",
+        &[(1, "comment"), (1, "allow")],
+    )?;
+    check_rust(
+        "/* a /* b */ \" */\n#![allow(x)]\n",
+        &[(1, "comment"), (2, "allow")],
+    )
+}
+
+#[test]
+fn rust_block_comment_nested_two_levels_ends_at_its_outermost_close() -> Result<()> {
+    check_rust(
+        "/* 1 /* 2 /* 3 */ // */ \" */ #[allow(x)]\n",
+        &[(1, "comment"), (1, "allow")],
+    )?;
+    check_rust("/* /* /* */ */ // */\n", &[(1, "comment")])
+}
+
+#[test]
+fn rust_suppression_after_a_nested_block_comment_is_reported() -> Result<()> {
+    check_rust(
+        "/* /* a */ // */ #[expect(y)]\n",
+        &[(1, "comment"), (1, "expect")],
+    )
+}
+
+#[test]
+fn rust_suppression_inside_a_nested_block_comment_is_not_reported() -> Result<()> {
+    check_each_rust(
+        &[
+            "/* /* a */ #[allow(x)] */",
+            "/* /* /* */ */ #[expect(y)] #[rustfmt::skip] #[mutants::skip] #[cfg(clippy)] */",
+        ],
+        &[(1, "comment")],
+    )
+}
+
+#[test]
+fn rust_quotes_inside_a_nested_block_comment_mean_nothing() -> Result<()> {
+    check_rust(
+        "/* /* \"*/\" */ #[allow(x)]\n",
+        &[(1, "comment"), (1, "allow")],
+    )?;
+    check_rust("/* \"/*\" */ #[allow(x)] */\n", &[(1, "comment")])?;
+    check_rust(
+        "/* /* ' r#\" */ b\" */ #[allow(x)]\n",
+        &[(1, "comment"), (1, "allow")],
+    )
+}
+
+#[test]
+fn rust_nested_block_comment_over_several_lines_counts_at_its_first_line_only() -> Result<()> {
+    let source = text(&[
+        "fn a() {}",
+        "/* one",
+        "/* two",
+        "*/",
+        "// still inside",
+        "*/ fn b() {}",
+        "// after",
+    ]);
+    check_rust(&source, &[(2, "comment"), (7, "comment")])?;
+    check_lines(&source, &[2], &[(2, "comment")])?;
+    check_lines(&source, &[3, 4, 5, 6], &[])
+}
+
+#[test]
+fn rust_block_comment_with_an_unclosed_inner_comment_runs_to_the_end_of_the_file() -> Result<()> {
+    let source = text(&["/* a /* b */", "#[allow(x)]", "// c", "#![expect(y)]"]);
+    check_rust(&source, &[(1, "comment")])?;
+    check_lines(&source, &[2, 3, 4], &[])
+}
+
+#[test]
+fn rust_comment_delimiters_in_strings_after_a_nested_block_comment_start_nothing() -> Result<()> {
+    let source = text(&[
+        "/* /* */ \" */ let a = \"/* x\";",
+        "let b = \"*/ /*\"; // real",
+        "#[allow(x)]",
+    ]);
+    check_rust(&source, &[(1, "comment"), (2, "comment"), (3, "allow")])
+}
+
+#[test]
+fn a_cfg_identifier_without_its_own_parentheses_is_not_cfg_clippy() -> Result<()> {
+    check_each_rust(
+        &[
+            "let cfg = load(); run(clippy);",
+            "let x = cfg + (clippy);",
+            "cfg.apply(clippy);",
+            "fn f(cfg: &Config) { tool(clippy) }",
+            "let cfg = clippy;",
+            "let cfg = load();\nrun(clippy);",
+        ],
+        &[],
+    )
+}
+
+#[test]
+fn a_cfg_attr_identifier_without_its_own_parentheses_is_not_cfg_clippy() -> Result<()> {
+    check_each_rust(
+        &[
+            "let cfg_attr = load(); run(clippy);",
+            "let x = cfg_attr + (clippy);",
+            "cfg_attr.apply(clippy);",
+            "fn f(cfg_attr: &Config) { tool(clippy) }",
+            "let cfg_attr = clippy;",
+            "let cfg_attr = load();\nrun(clippy);",
+        ],
+        &[],
+    )
+}
+
+#[test]
+fn shell_here_document_marker_with_an_underscore_hides_its_body() -> Result<()> {
+    for (opener, marker) in [
+        ("cat <<END_OF_TEXT", "END_OF_TEXT"),
+        ("cat <<'_ZZ'", "_ZZ"),
+        ("cat <<-Z_1", "Z_1"),
+    ] {
+        let source = text(&[opener, "# body", marker, "# real"]);
+        check("scripts/a.sh", &source, &[(4, "comment")])?;
+    }
+    Ok(())
+}
+
+#[test]
+fn shell_here_document_opener_inside_a_quote_left_open_hides_nothing() -> Result<()> {
+    let source = text(&["echo \"a <<ZZ", "b\"", "# real", "ZZ"]);
+    check("scripts/a.sh", &source, &[(3, "comment")])?;
+    let closed = text(&["echo \"a\" <<ZZ", "# body", "ZZ"]);
+    check("scripts/a.sh", &closed, &[])
+}
+
+#[test]
+fn shell_backslash_before_the_first_angle_stops_a_here_document() -> Result<()> {
+    let escaped = text(&["cat \\<<ZZ", "# real", "ZZ"]);
+    check("scripts/a.sh", &escaped, &[(2, "comment")])?;
+    let escaped_backslash = text(&["cat \\\\<<ZZ", "# body", "ZZ"]);
+    check("scripts/a.sh", &escaped_backslash, &[])
+}
+
+#[test]
+fn shell_quote_opens_anywhere_on_the_line() -> Result<()> {
+    check_each(
+        "scripts/a.sh",
+        &[
+            "echo a'b # c'd",
+            "echo a\"b # c\"d",
+            "echo a\"b # c\" 'd # e'",
+        ],
+        &[],
+    )?;
+    check("scripts/a.sh", "echo a'b # c'd # e\n", &[(1, "comment")])
+}
+
+#[test]
+fn shell_backslash_escapes_the_next_character_outside_single_quotes() -> Result<()> {
+    check_each("scripts/a.sh", &["echo \\# x", "echo \"a\\\"# b\""], &[])?;
+    check("scripts/a.sh", "echo a\\'b # c'd\n", &[(1, "comment")])
+}
+
+#[test]
+fn shell_backslash_does_not_escape_inside_single_quotes() -> Result<()> {
+    check("scripts/a.sh", "echo 'a\\' # c\n", &[(1, "comment")])
+}
+
+#[test]
+fn shell_here_document_hides_its_body() -> Result<()> {
+    let source = text(&["cat <<EOF", "# not a comment", "don't", "EOF", "# real"]);
+    check("scripts/a.sh", &source, &[(5, "comment")])
+}
+
+#[test]
+fn shell_here_document_marker_forms_hide_their_bodies() -> Result<()> {
+    for opener in [
+        "cat <<ZZ",
+        "cat << ZZ",
+        "cat <<'ZZ'",
+        "cat <<\"ZZ\"",
+        "cat <<-ZZ",
+    ] {
+        let source = text(&[opener, "# body", "ZZ", "# real"]);
+        check("scripts/a.sh", &source, &[(4, "comment")])?;
+    }
+    Ok(())
+}
+
+#[test]
+fn shell_comment_on_the_here_document_opener_line_is_reported() -> Result<()> {
+    let source = text(&["cat <<ZZ >f # note", "# body", "ZZ"]);
+    check("scripts/a.sh", &source, &[(1, "comment"), (2, "comment")])
+}
+
+#[test]
+fn shell_here_document_followed_by_a_redirection_scans_its_body() -> Result<()> {
+    for opener in ["cat <<ZZ >file", "cat <<'ZZ' >file", "cat <<-ZZ | grep a"] {
+        let source = text(&[opener, "# body", "ZZ", "# real"]);
+        check("scripts/a.sh", &source, &[(2, "comment"), (4, "comment")])?;
+    }
+    Ok(())
+}
+
+#[test]
+fn shell_here_document_without_a_later_marker_line_hides_nothing() -> Result<()> {
+    check(
+        "scripts/a.sh",
+        &text(&["cat <<ZZ", "# body"]),
+        &[(2, "comment")],
+    )
+}
+
+#[test]
+fn shell_quoted_here_document_marker_hides_nothing() -> Result<()> {
+    for line in ["echo \"<<ZZ\"", "echo '<<ZZ'"] {
+        let source = text(&[line, "# real", "ZZ"]);
+        check("scripts/a.sh", &source, &[(2, "comment")])?;
+    }
+    Ok(())
+}
+
+#[test]
+fn shell_here_document_marker_inside_a_comment_hides_nothing() -> Result<()> {
+    let source = text(&["# <<ZZ", "# real"]);
+    check("scripts/a.sh", &source, &[(1, "comment"), (2, "comment")])?;
+    let trailing = text(&["echo x # <<ZZ", "# real"]);
+    check("scripts/a.sh", &trailing, &[(1, "comment"), (2, "comment")])
+}
+
+#[test]
+fn justfile_follows_the_shell_quoting_rules() -> Result<()> {
+    check("justfile", "echo a'b # c'd\n", &[])?;
+    check("justfile", "echo 'a\\' # c\n", &[(1, "comment")])?;
+    let source = text(&["cat <<ZZ", "# body", "ZZ", "# real"]);
+    check("justfile", &source, &[(2, "comment"), (4, "comment")])
+}
+
+#[test]
+fn hook_files_follow_the_shell_quoting_rules() -> Result<()> {
+    check(
+        ".githooks/pre-commit",
+        "echo 'a # b' # c\n",
+        &[(1, "comment")],
+    )?;
+    check(
+        ".githooks/pre-commit",
+        "echo \"<<ZZ\"\n# real\n",
+        &[(2, "comment")],
+    )
+}
+
+#[test]
+fn toml_double_quoted_string_hides_a_hash() -> Result<()> {
+    check("a.toml", "name = \"a # b\"\n", &[])
+}
+
+#[test]
+fn toml_single_quoted_string_hides_a_hash() -> Result<()> {
+    check("a.toml", "name = 'a # b'\n", &[])
+}
+
+#[test]
+fn toml_backslash_escapes_a_quote_inside_double_quotes() -> Result<()> {
+    check("a.toml", "name = \"a\\\" # b\"\n", &[])?;
+    check("a.toml", "name = \"a\\\\\" # b\n", &[(1, "comment")])
+}
+
+#[test]
+fn toml_backslash_does_not_escape_inside_single_quotes() -> Result<()> {
+    check("a.toml", "name = 'a\\' # c\n", &[(1, "comment")])
+}
+
+#[test]
+fn toml_comment_after_a_closed_string_is_reported() -> Result<()> {
+    check("a.toml", "name = \"a\" # c\n", &[(1, "comment")])?;
+    check("a.toml", "name = \"\" # c\n", &[(1, "comment")])?;
+    check("a.toml", "name = \"a\"#c\n", &[(1, "comment")])
+}
+
+#[test]
+fn toml_quoted_table_key_hides_a_hash() -> Result<()> {
+    check("a.toml", "[a.\"b#c\"]\n", &[])
+}
+
+#[test]
+fn yaml_double_quote_at_the_start_of_a_value_hides_a_hash() -> Result<()> {
+    check("a.yml", "name: \"a # b\"\n", &[])
+}
+
+#[test]
+fn yaml_apostrophe_inside_a_plain_value_is_not_a_quote() -> Result<()> {
+    check("a.yml", "name: Owner's build # note\n", &[(1, "comment")])
+}
+
+#[test]
+fn yaml_doubled_single_quote_stays_inside_single_quotes() -> Result<()> {
+    check("a.yml", "name: 'it''s # b'\n", &[])?;
+    check("a.yml", "name: 'it''s # b' # c\n", &[(1, "comment")])
+}
+
+#[test]
+fn yaml_quote_first_on_the_line_opens_quoted_text() -> Result<()> {
+    check("a.yml", "\"a # b\": c\n", &[])?;
+    check("a.yml", "'a # b': c # d\n", &[(1, "comment")])
+}
+
+#[test]
+fn yaml_quote_after_a_dash_opens_quoted_text() -> Result<()> {
+    check("a.yml", "- 'a # b'\n", &[])?;
+    check("a.yml", "  - \"a # b\"\n", &[])
+}
+
+#[test]
+fn yaml_quote_after_a_flow_opener_or_comma_opens_quoted_text() -> Result<()> {
+    check("a.yml", "k: [ 'a # b' ]\n", &[])?;
+    check("a.yml", "k: {a: 'x # y'}\n", &[])?;
+    check("a.yml", "k: [a, 'b # c']\n", &[])?;
+    check("a.yml", "k: {'a # b': 1}\n", &[])
+}
+
+#[test]
+fn yaml_quote_directly_after_a_colon_opens_quoted_text() -> Result<()> {
+    check("a.yml", "k:'a # b'\n", &[])
+}
+
+#[test]
+fn yaml_quote_in_the_middle_of_a_value_does_not_open_quoted_text() -> Result<()> {
+    check("a.yml", "k: say \"x\" now # c\n", &[(1, "comment")])?;
+    check("a.yml", "k: it's # c\n", &[(1, "comment")])
+}
+
+#[test]
+fn yaml_comment_after_a_closed_quote_is_reported() -> Result<()> {
+    check("a.yml", "name: \"a\" # note\n", &[(1, "comment")])
+}
+
+#[test]
+fn other_hash_files_open_quotes_only_at_the_start_of_a_value() -> Result<()> {
+    check(".gitattributes", "\"a # b\" binary\n", &[])?;
+    check(".gitignore", "/a # b\n", &[(1, "comment")])?;
+    check(".config/pins.txt", "it's # c\n", &[(1, "comment")])
+}
+
+#[test]
+fn lint_levels_reads_quoted_string_levels_of_the_workspace_tables() -> Result<()> {
+    let manifest = text(&[
+        "[workspace.lints.rust]",
+        "unsafe_code = \"forbid\"",
+        "",
+        "[workspace.lints.clippy]",
+        "unwrap_used = \"allow\"",
+        "todo = \"deny\"",
+        "dbg_macro = \"warn\"",
+    ]);
+    check_lint(
+        &manifest,
+        &[
+            ("workspace.rust.unsafe_code", "forbid"),
+            ("workspace.clippy.unwrap_used", "allow"),
+            ("workspace.clippy.todo", "deny"),
+            ("workspace.clippy.dbg_macro", "warn"),
+        ],
+    )
+}
+
+#[test]
+fn lint_levels_reads_quoted_string_levels_of_the_member_tables() -> Result<()> {
+    let manifest = text(&[
+        "[package]",
+        "name = \"m\"",
+        "",
+        "[lints.rust]",
+        "unsafe_code = \"forbid\"",
+        "",
+        "[lints.clippy]",
+        "todo = \"deny\"",
+    ]);
+    check_lint(
+        &manifest,
+        &[
+            ("member.rust.unsafe_code", "forbid"),
+            ("member.clippy.todo", "deny"),
+        ],
+    )
+}
+
+#[test]
+fn lint_levels_reads_inline_table_levels() -> Result<()> {
+    let manifest = text(&[
+        "[workspace.lints.clippy]",
+        "pedantic = { level = \"allow\", priority = -1 }",
+        "",
+        "[lints.clippy]",
+        "nursery = { level = \"warn\" }",
+    ]);
+    check_lint(
+        &manifest,
+        &[
+            ("workspace.clippy.pedantic", "allow"),
+            ("member.clippy.nursery", "warn"),
+        ],
+    )
+}
+
+#[test]
+fn lint_levels_reads_dotted_level_keys() -> Result<()> {
+    let manifest = text(&[
+        "[lints.clippy]",
+        "expect_used.level = \"allow\"",
+        "expect_used.priority = 1",
+        "",
+        "[workspace.lints.rust]",
+        "unused.level = \"deny\"",
+    ]);
+    check_lint(
+        &manifest,
+        &[
+            ("member.clippy.expect_used", "allow"),
+            ("workspace.rust.unused", "deny"),
+        ],
+    )
+}
+
+#[test]
+fn lint_levels_reads_nested_level_tables() -> Result<()> {
+    let manifest = text(&[
+        "[lints.clippy.panic]",
+        "level = \"allow\"",
+        "priority = 1",
+        "",
+        "[workspace.lints.clippy.todo]",
+        "level = \"forbid\"",
+    ]);
+    check_lint(
+        &manifest,
+        &[
+            ("member.clippy.panic", "allow"),
+            ("workspace.clippy.todo", "forbid"),
+        ],
+    )
+}
+
+#[test]
+fn lint_levels_reads_every_known_level_name() -> Result<()> {
+    let manifest = text(&[
+        "[lints.clippy]",
+        "a = \"allow\"",
+        "b = \"warn\"",
+        "c = \"deny\"",
+        "d = \"forbid\"",
+    ]);
+    check_lint(
+        &manifest,
+        &[
+            ("member.clippy.a", "allow"),
+            ("member.clippy.b", "warn"),
+            ("member.clippy.c", "deny"),
+            ("member.clippy.d", "forbid"),
+        ],
+    )
+}
+
+#[test]
+fn lint_levels_ignores_the_workspace_flag_of_a_member() -> Result<()> {
+    check_lint(
+        "[package]\nname = \"m\"\n\n[lints]\nworkspace = true\n",
+        &[],
+    )
+}
+
+#[test]
+fn lint_levels_of_a_manifest_without_lints_is_empty() -> Result<()> {
+    check_lint("", &[])?;
+    check_lint("[package]\nname = \"m\"\n", &[])?;
+    check_lint("[workspace]\nmembers = []\n", &[])
+}
+
+#[test]
+fn lint_levels_keeps_member_and_workspace_tables_apart() -> Result<()> {
+    let manifest = text(&[
+        "[workspace.lints.clippy]",
+        "todo = \"deny\"",
+        "",
+        "[lints.clippy]",
+        "todo = \"allow\"",
+    ]);
+    check_lint(
+        &manifest,
+        &[
+            ("workspace.clippy.todo", "deny"),
+            ("member.clippy.todo", "allow"),
+        ],
+    )
+}
+
+#[test]
+fn lint_levels_rejects_an_array_level() {
+    assert!(lint_levels("[lints.clippy]\nunwrap_used = [\"allow\"]\n").is_err());
+}
+
+#[test]
+fn lint_levels_rejects_an_integer_level() {
+    assert!(lint_levels("[lints.clippy]\nunwrap_used = 1\n").is_err());
+}
+
+#[test]
+fn lint_levels_rejects_a_boolean_level() {
+    assert!(lint_levels("[lints.clippy]\nunwrap_used = true\n").is_err());
+}
+
+#[test]
+fn lint_levels_rejects_a_boolean_for_a_member_group() {
+    assert!(lint_levels("[lints]\nrust = true\n").is_err());
+    assert!(lint_levels("[lints]\nclippy = false\n").is_err());
+}
+
+#[test]
+fn lint_levels_rejects_a_string_for_the_workspace_key() {
+    assert!(lint_levels("[lints]\nworkspace = \"true\"\n").is_err());
+    assert!(lint_levels("[lints]\nworkspace = \"deny\"\n").is_err());
+}
+
+#[test]
+fn lint_levels_rejects_an_unknown_level_name() {
+    assert!(lint_levels("[lints.clippy]\nunwrap_used = \"loud\"\n").is_err());
+    assert!(lint_levels("[workspace.lints.rust]\nunused = { level = \"loud\" }\n").is_err());
+}
+
+#[test]
+fn lint_levels_rejects_an_inline_table_without_a_level() {
+    assert!(lint_levels("[lints.clippy]\npedantic = { priority = -1 }\n").is_err());
+}
+
+#[test]
+fn lint_levels_rejects_a_nested_table_without_a_level() {
+    assert!(lint_levels("[lints.clippy.panic]\npriority = 1\n").is_err());
+}
+
+#[test]
+fn lint_levels_rejects_a_level_key_that_is_not_a_string() {
+    assert!(lint_levels("[lints.clippy]\npedantic = { level = 1 }\n").is_err());
+    assert!(lint_levels("[lints.clippy]\npanic.level = [\"allow\"]\n").is_err());
+}
+
+#[test]
+fn lint_levels_rejects_text_that_is_not_toml() {
+    assert!(lint_levels("[lints.clippy\nx = \n").is_err());
+}
+
+#[derive(Debug)]
+struct Occurrence {
+    kind: &'static str,
+    first: usize,
+    last: usize,
+}
+
+fn start_line(tree: &TokenTree) -> usize {
+    tree.span().start().line
+}
+
+fn end_line(tree: &TokenTree) -> usize {
+    tree.span().end().line
+}
+
+fn is_punct(tree: Option<&TokenTree>, wanted: char) -> bool {
+    matches!(tree, Some(TokenTree::Punct(punct)) if punct.as_char() == wanted)
+}
+
+fn is_ident(tree: Option<&TokenTree>, wanted: &str) -> bool {
+    matches!(tree, Some(TokenTree::Ident(ident)) if ident == wanted)
+}
+
+fn before(trees: &[TokenTree], index: usize) -> Option<&TokenTree> {
+    index
+        .checked_sub(1)
+        .and_then(|previous| trees.get(previous))
+}
+
+fn children(tree: &TokenTree) -> Option<Vec<TokenTree>> {
+    match tree {
+        TokenTree::Group(group) => Some(group.stream().into_iter().collect()),
+        TokenTree::Ident(_) | TokenTree::Punct(_) | TokenTree::Literal(_) => None,
+    }
+}
+
+fn call_occurrence(trees: &[TokenTree], index: usize, kind: &'static str) -> Option<Occurrence> {
+    let open = trees.get(index + 1)?;
+    let is_call =
+        matches!(open, TokenTree::Group(group) if group.delimiter() == Delimiter::Parenthesis);
+    let member = is_punct(before(trees, index), '.') || is_punct(before(trees, index), ':');
+    let word = trees.get(index)?;
+    (is_call && !member).then(|| Occurrence {
+        kind,
+        first: start_line(word),
+        last: end_line(open),
+    })
+}
+
+fn path_occurrence(trees: &[TokenTree], index: usize, kind: &'static str) -> Option<Occurrence> {
+    let separated = is_punct(trees.get(index + 1), ':') && is_punct(trees.get(index + 2), ':');
+    let word = trees.get(index)?;
+    let tail = trees.get(index + 3)?;
+    (separated && is_ident(Some(tail), "skip")).then(|| Occurrence {
+        kind,
+        first: start_line(word),
+        last: end_line(tail),
+    })
+}
+
+fn mentions_clippy(trees: &[TokenTree]) -> bool {
+    trees.iter().enumerate().any(|(index, tree)| {
+        let bare = is_ident(Some(tree), "clippy") && !is_punct(trees.get(index + 1), ':');
+        bare || children(tree).is_some_and(|inner| mentions_clippy(&inner))
+    })
+}
+
+fn cfg_occurrence(trees: &[TokenTree], index: usize) -> Option<Occurrence> {
+    let word = trees.get(index)?;
+    let open = trees.get(index + 1)?;
+    let inner = match open {
+        TokenTree::Group(group) if group.delimiter() == Delimiter::Parenthesis => {
+            group.stream().into_iter().collect::<Vec<_>>()
+        }
+        TokenTree::Group(_) | TokenTree::Ident(_) | TokenTree::Punct(_) | TokenTree::Literal(_) => {
+            return None;
+        }
+    };
+    mentions_clippy(&inner).then(|| Occurrence {
+        kind: "cfg-clippy",
+        first: start_line(word),
+        last: end_line(open),
+    })
+}
+
+fn word_occurrence(trees: &[TokenTree], index: usize) -> Option<Occurrence> {
+    let word = trees.get(index)?;
+    let name = match word {
+        TokenTree::Ident(ident) => ident.to_string(),
+        TokenTree::Group(_) | TokenTree::Punct(_) | TokenTree::Literal(_) => return None,
+    };
+    match name.as_str() {
+        "allow" => call_occurrence(trees, index, "allow"),
+        "expect" => call_occurrence(trees, index, "expect"),
+        "rustfmt_skip" => Some(Occurrence {
+            kind: "rustfmt-skip",
+            first: start_line(word),
+            last: end_line(word),
+        }),
+        "rustfmt" => path_occurrence(trees, index, "rustfmt-skip"),
+        "mutants" => path_occurrence(trees, index, "mutants-skip"),
+        "cfg" | "cfg_attr" => cfg_occurrence(trees, index),
+        _ => None,
+    }
+}
+
+fn attribute_occurrences(trees: &[TokenTree], found: &mut Vec<Occurrence>) {
+    for (index, tree) in trees.iter().enumerate() {
+        found.extend(word_occurrence(trees, index));
+        if let Some(inner) = children(tree) {
+            attribute_occurrences(&inner, found);
+        }
+    }
+}
+
+fn attribute_body(trees: &[TokenTree], index: usize) -> Option<Vec<TokenTree>> {
+    if !is_punct(trees.get(index), '#') {
+        return None;
+    }
+    let after = if is_punct(trees.get(index + 1), '!') {
+        index + 2
+    } else {
+        index + 1
+    };
+    match trees.get(after)? {
+        TokenTree::Group(group) if group.delimiter() == Delimiter::Bracket => {
+            Some(group.stream().into_iter().collect())
+        }
+        TokenTree::Group(_) | TokenTree::Ident(_) | TokenTree::Punct(_) | TokenTree::Literal(_) => {
+            None
+        }
+    }
+}
+
+fn find_attributes(trees: &[TokenTree], found: &mut Vec<Occurrence>) {
+    for (index, tree) in trees.iter().enumerate() {
+        if let Some(body) = attribute_body(trees, index) {
+            attribute_occurrences(&body, found);
+        }
+        if let Some(inner) = children(tree) {
+            find_attributes(&inner, found);
+        }
+    }
+}
+
+fn token_occurrences(source: &str) -> Result<Vec<Occurrence>> {
+    let stream = TokenStream::from_str(source)?;
+    let trees: Vec<TokenTree> = stream.into_iter().collect();
+    let mut found = Vec::new();
+    find_attributes(&trees, &mut found);
+    Ok(found)
+}
+
+fn expected_suppressions(source: &str, added: &BTreeSet<usize>) -> Result<Hits> {
+    let mut want: Hits = token_occurrences(source)?
+        .into_iter()
+        .filter(|found| (found.first..=found.last).any(|line| added.contains(&line)))
+        .map(|found| (found.first, found.kind))
+        .collect();
+    want.sort_unstable();
+    Ok(want)
+}
+
+fn actual_suppressions(source: &str, added: &BTreeSet<usize>) -> Result<Hits> {
+    let mut got = scan("src/a.rs", source, added)?;
+    got.retain(|hit| hit.1 != "comment");
+    Ok(got)
+}
+
+fn fail(error: impl std::fmt::Display) -> TestCaseError {
+    TestCaseError::fail(error.to_string())
+}
+
+const PLAIN_PIECES: &[&str] = &[
+    "a",
+    " ",
+    "//",
+    "/*",
+    "*/",
+    "#[allow(x)]",
+    "'",
+    "\n",
+    "\\\"",
+    "\\\\",
+    "allow(",
+    "#![expect(y)]",
+    "https://x",
+    "src/*.rs",
+];
+
+const RAW_PIECES: &[&str] = &[
+    "a",
+    " ",
+    "//",
+    "/*",
+    "*/",
+    "#[allow(x)]",
+    "'",
+    "\n",
+    "\\",
+    "allow(",
+    "src/*.rs",
+];
+
+const RAW_QUOTED: &[&str] = &["a \"q\" b", " \"x /* y\" "];
+
+const RAW_HASHED: &[&str] = &[" \"# x "];
+
+const CHARS: &[&str] = &[
+    "'a'", "'\"'", "'\\\"'", "'\\''", "b'\"'", "'\\\\'", "'/'", "'*'", "'#'",
+];
+
+const LIFETIMES: &[&str] = &[
+    "fn f<'a>(x: &'a str) -> &'a str { x }",
+    "static S: &'static str = \"s\";",
+    "impl<'a, 'b: 'a> T for U<'a, 'b> {}",
+];
+
+const COMMENT_PIECES: &[&str] = &[
+    "note",
+    " ",
+    "\"",
+    "'",
+    "#[allow(x)]",
+    "//",
+    "it's",
+    "src/*.rs",
+    "https://x",
+];
+
+const BLOCK_PIECES: &[&str] = &[
+    "note",
+    " ",
+    "\"",
+    "'",
+    "#[allow(x)]",
+    "//",
+    "it's",
+    "r#\"",
+    " * / ",
+    " / * ",
+    " ** ",
+    "expect(y)",
+    "rustfmt::skip",
+    "mutants::skip",
+    "cfg(clippy)",
+];
+
+const NESTED_EDGES: &[&str] = &[
+    " /**/ ",
+    " /*/ x */ ",
+    " /* x **/ ",
+    " \"/*\" */ ",
+    " /* \"*/\" ",
+    " '/*' */ ",
+    " /* // */ ",
+];
+
+fn joined(set: Vec<&'static str>, most: usize) -> BoxedStrategy<String> {
+    prop::collection::vec(prop::sample::select(set), 0..most)
+        .prop_map(|parts| parts.concat())
+        .boxed()
+}
+
+fn plain_string() -> BoxedStrategy<String> {
+    let prefix = prop::sample::select(vec!["", "b", "c"]);
+    (prefix, joined(PLAIN_PIECES.to_vec(), 6))
+        .prop_map(|(prefix, body)| format!("{prefix}\"{body}\""))
+        .boxed()
+}
+
+fn raw_string() -> BoxedStrategy<String> {
+    let prefix = prop::sample::select(vec!["r", "br", "cr"]);
+    let hashes = 0usize..3;
+    (prefix, hashes)
+        .prop_flat_map(|(prefix, count)| {
+            let mut set = RAW_PIECES.to_vec();
+            if count >= 1 {
+                set.extend_from_slice(RAW_QUOTED);
+            }
+            if count == 2 {
+                set.extend_from_slice(RAW_HASHED);
+            }
+            joined(set, 6).prop_map(move |body| {
+                let marks = "#".repeat(count);
+                format!("{prefix}{marks}\"{body}\"{marks}")
+            })
+        })
+        .boxed()
+}
+
+fn character() -> BoxedStrategy<String> {
+    prop::sample::select(CHARS.to_vec())
+        .prop_map(str::to_string)
+        .boxed()
+}
+
+fn literal() -> BoxedStrategy<String> {
+    prop_oneof![
+        3 => plain_string(),
+        3 => raw_string(),
+        2 => character(),
+    ]
+    .boxed()
+}
+
+fn line_comment() -> BoxedStrategy<String> {
+    let lead = prop::sample::select(vec!["// ", "//", "/// ", "//! "]);
+    (lead, joined(COMMENT_PIECES.to_vec(), 5))
+        .prop_map(|(lead, body)| format!("{lead}{body}"))
+        .boxed()
+}
+
+fn block_word() -> BoxedStrategy<String> {
+    prop::sample::select(BLOCK_PIECES.to_vec())
+        .prop_map(str::to_string)
+        .boxed()
+}
+
+fn nested_around(piece: BoxedStrategy<String>) -> BoxedStrategy<String> {
+    prop::collection::vec(piece, 0..4)
+        .prop_map(|parts| format!("/* {} */", parts.concat()))
+        .boxed()
+}
+
+fn block_piece() -> BoxedStrategy<String> {
+    let inner = prop_oneof![
+        3 => block_word(),
+        1 => nested_around(block_word()),
+    ]
+    .boxed();
+    prop_oneof![
+        12 => block_word(),
+        1 => nested_around(inner),
+        1 => prop::sample::select(NESTED_EDGES.to_vec()).prop_map(str::to_string),
+    ]
+    .boxed()
+}
+
+fn block_body() -> BoxedStrategy<String> {
+    prop::collection::vec(block_piece(), 0..5)
+        .prop_map(|parts| parts.concat())
+        .boxed()
+}
+
+fn block_comment() -> BoxedStrategy<String> {
+    block_body()
+        .prop_map(|body| format!("/* {body} */"))
+        .boxed()
+}
+
+fn block_comment_over_lines() -> BoxedStrategy<String> {
+    (block_body(), block_body())
+        .prop_map(|(first, second)| format!("/* {first}\n{second} */"))
+        .boxed()
+}
+
+const SEPARATORS: &[&str] = &[
+    " ",
+    "",
+    "\n",
+    "\n    ",
+    " /* c */ ",
+    " // c\n",
+    "/*c\nd*/",
+    " /* c /* d */ \" */ ",
+    "/*c /* d\n*/ ' e*/",
+];
+
+const ARGUMENTS: &[&str] = &[
+    "x",
+    "dead_code",
+    "clippy::x",
+    "clippy :: x",
+    "unused, dead_code",
+    "reason = \"why\"",
+    "reason = \"a ) // b\"",
+    "reason = r\"\\\"",
+    "reason = r#\"a \"b\" /* c\"#",
+    "Policy::allow(x)",
+    "perms.expect(y)",
+    "doc = '\"'",
+    "x = \"allow(y)\"",
+    "f(g(h))",
+    "f(\n    g\n)",
+];
+
+fn separator() -> impl Strategy<Value = &'static str> {
+    prop::sample::select(SEPARATORS.to_vec())
+}
+
+fn argument() -> impl Strategy<Value = &'static str> {
+    prop::sample::select(ARGUMENTS.to_vec())
+}
+
+fn wrapped(core: &str, wrap: usize, bang: bool, lead: &str) -> String {
+    let body = match wrap {
+        0 => core.to_string(),
+        1 => format!("cfg_attr(test, {core})"),
+        _ => format!("cfg_attr(a, cfg_attr(b, {core}))"),
+    };
+    let mark = if bang { "!" } else { "" };
+    format!("#{mark}[{lead}{body}]")
+}
+
+fn call_attribute() -> BoxedStrategy<String> {
+    let word = prop::sample::select(vec!["allow", "expect"]);
+    let seps = (separator(), separator(), separator(), separator());
+    let args = (argument(), argument());
+    (word, seps, args, 0usize..3, any::<bool>(), separator())
+        .prop_map(|(word, (s1, s2, s3, s4), (a1, a2), wrap, bang, lead)| {
+            let core = format!("{word}{s1}({s2}{a1},{s3}{a2}{s4})");
+            wrapped(&core, wrap, bang, lead)
+        })
+        .boxed()
+}
+
+fn path_attribute() -> BoxedStrategy<String> {
+    let word = prop::sample::select(vec!["rustfmt", "mutants"]);
+    (
+        word,
+        separator(),
+        separator(),
+        0usize..3,
+        any::<bool>(),
+        separator(),
+    )
+        .prop_map(|(word, s1, s2, wrap, bang, lead)| {
+            wrapped(&format!("{word}{s1}::{s2}skip"), wrap, bang, lead)
+        })
+        .boxed()
+}
+
+fn fixed_attribute() -> BoxedStrategy<String> {
+    let core = prop::sample::select(vec![
+        "rustfmt_skip",
+        "rustfmt::skip::macros(vec)",
+        "doc = \"x\"",
+        "test",
+        "derive(Debug)",
+    ]);
+    (core, 0usize..3, any::<bool>(), separator())
+        .prop_map(|(core, wrap, bang, lead)| wrapped(core, wrap, bang, lead))
+        .boxed()
+}
+
+const CLIPPY_ATTRIBUTES: &[&str] = &[
+    "#[cfg(not(clippy))]",
+    "#[cfg(clippy)]",
+    "#![cfg_attr(clippy, allow(x))]",
+    "#[cfg_attr(clippy, expect(x))]",
+    "#[cfg_attr(clippy, rustfmt::skip)]",
+    "#[cfg(all(test, clippy))]",
+    "#[cfg_attr(test, allow(clippy::x))]",
+    "#[cfg_attr(test, expect(clippy :: x))]",
+    "#[cfg(test)]",
+    "#[allow(clippy::x)]",
+    "#[cfg_attr(test, allow(clippy))]",
+    "#[cfg(any(windows, clippy))]",
+];
+
+fn clippy_attribute() -> BoxedStrategy<String> {
+    let gap = prop_oneof![
+        3 => Just(" "),
+        2 => Just(" /* c */ "),
+        1 => Just(" /* c /* d */ \" */ "),
+    ];
+    (prop::sample::select(CLIPPY_ATTRIBUTES.to_vec()), gap)
+        .prop_map(|(attribute, gap)| attribute.replace(' ', gap))
+        .boxed()
+}
+
+fn cfg_attribute() -> BoxedStrategy<String> {
+    let head = prop::sample::select(vec![
+        ("cfg", "clippy"),
+        ("cfg", "not(clippy)"),
+        ("cfg", "all(test, clippy)"),
+        ("cfg_attr", "clippy, allow(x)"),
+        ("cfg_attr", "test, expect(clippy)"),
+        ("cfg_attr", "test, allow(clippy::x)"),
+    ]);
+    (head, separator(), separator(), separator(), any::<bool>())
+        .prop_map(|((word, inner), s1, s2, s3, bang)| {
+            let mark = if bang { "!" } else { "" };
+            format!("#{mark}[{word}{s1}({s2}{inner}{s3})]")
+        })
+        .boxed()
+}
+
+fn attribute_prefix() -> BoxedStrategy<String> {
+    prop_oneof![
+        4 => Just(String::new()),
+        2 => literal().prop_map(|lit| format!("let _ = {lit}; ")),
+        1 => block_comment().prop_map(|comment| format!("{comment} ")),
+        1 => block_comment_over_lines().prop_map(|comment| format!("{comment} ")),
+    ]
+    .boxed()
+}
+
+fn attribute_fragment() -> BoxedStrategy<String> {
+    let attribute = prop_oneof![
+        4 => call_attribute(),
+        2 => path_attribute(),
+        1 => fixed_attribute(),
+        3 => clippy_attribute(),
+        3 => cfg_attribute(),
+    ];
+    let suffix = prop::sample::select(vec!["", " fn f() {}"]);
+    (attribute_prefix(), attribute, suffix)
+        .prop_map(|(prefix, attribute, suffix)| format!("{prefix}{attribute}{suffix}\n"))
+        .boxed()
+}
+
+const CODE_LINES: &[&str] = &[
+    "fn f() {}",
+    "x.allow(y);",
+    "p.expect(\"m\");",
+    "Policy::allow(x);",
+    "skip_whitespace();",
+    "let n = 1;",
+    "perms.allow (x);",
+    "Option::expect(v, \"m\");",
+    "",
+];
+
+fn filler_fragment() -> BoxedStrategy<String> {
+    prop_oneof![
+        3 => prop::sample::select(CODE_LINES.to_vec()).prop_map(|line| format!("{line}\n")),
+        2 => literal().prop_map(|lit| format!("let _ = {lit};\n")),
+        1 => prop::sample::select(LIFETIMES.to_vec()).prop_map(|line| format!("{line}\n")),
+        1 => line_comment().prop_map(|comment| format!("{comment}\n")),
+        1 => block_comment().prop_map(|comment| format!("{comment}\n")),
+        1 => block_comment_over_lines().prop_map(|comment| format!("{comment}\n")),
+    ]
+    .boxed()
+}
+
+fn rust_source() -> BoxedStrategy<String> {
+    let fragment = prop_oneof![
+        3 => attribute_fragment(),
+        2 => filler_fragment(),
+    ];
+    prop::collection::vec(fragment, 1..8)
+        .prop_map(|parts| parts.concat())
+        .boxed()
+}
+
+fn added_lines() -> impl Strategy<Value = BTreeSet<usize>> {
+    prop::collection::btree_set(1usize..40, 0..10)
+}
+
+fn compare_suppressions(source: &str, added: &BTreeSet<usize>) -> Case {
+    let want = expected_suppressions(source, added).map_err(fail)?;
+    let got = actual_suppressions(source, added).map_err(fail)?;
+    prop_assert_eq!(got, want, "source: {:?} added: {:?}", source, added);
+    Ok(())
+}
+
+proptest! {
+    #![proptest_config(config(11, 300))]
+
+    #[test]
+    fn random_rust_suppressions_match_the_token_stream_when_every_line_is_added(source in rust_source()) {
+        let added: BTreeSet<usize> = (1..=source.split('\n').count()).collect();
+        compare_suppressions(&source, &added)?;
+    }
+
+    #[test]
+    fn random_rust_suppressions_match_the_token_stream_for_random_added_lines(
+        source in rust_source(),
+        added in added_lines(),
+    ) {
+        compare_suppressions(&source, &added)?;
+    }
+}
+
+struct Built {
+    source: String,
+    comments: Vec<usize>,
+}
+
+#[derive(Clone, Debug)]
+enum Tail {
+    Nothing,
+    Line(String),
+    Attached(String),
+    Inline(String),
+    Over(String),
+    Safety,
+    BlankSafety,
+    External,
+}
+
+fn tail() -> BoxedStrategy<Tail> {
+    prop_oneof![
+        2 => Just(Tail::Nothing),
+        3 => line_comment().prop_map(Tail::Line),
+        2 => line_comment().prop_map(Tail::Attached),
+        2 => block_comment().prop_map(Tail::Inline),
+        1 => block_comment_over_lines().prop_map(Tail::Over),
+        1 => Just(Tail::Safety),
+        1 => Just(Tail::BlankSafety),
+        1 => Just(Tail::External),
+    ]
+    .boxed()
+}
+
+fn comment_prefix() -> BoxedStrategy<String> {
+    prop_oneof![
+        3 => Just(String::new()),
+        2 => Just("x();".to_string()),
+        3 => literal().prop_map(|lit| format!("let _ = {lit};")),
+        1 => prop::sample::select(LIFETIMES.to_vec()).prop_map(str::to_string),
+    ]
+    .boxed()
+}
+
+fn counted(tail: &Tail) -> bool {
+    match tail {
+        Tail::Nothing | Tail::Safety | Tail::External => false,
+        Tail::Line(_) | Tail::Attached(_) | Tail::Inline(_) | Tail::Over(_) | Tail::BlankSafety => {
+            true
+        }
+    }
+}
+
+fn tail_text(tail: &Tail) -> String {
+    match tail {
+        Tail::Nothing => String::new(),
+        Tail::Line(comment) | Tail::Inline(comment) | Tail::Over(comment) => comment.clone(),
+        Tail::Attached(comment) => comment.trim_end().to_string(),
+        Tail::Safety => "// SAFETY: why".to_string(),
+        Tail::BlankSafety => "// SAFETY:".to_string(),
+        Tail::External => "// EXTERNAL: https://x y".to_string(),
+    }
+}
+
+fn build_comments(parts: &[(String, Tail)]) -> Built {
+    let mut source = String::new();
+    let mut comments = Vec::new();
+    for (prefix, tail) in parts {
+        let line = source.matches('\n').count() + 1 + prefix.matches('\n').count();
+        let joiner = match tail {
+            Tail::Attached(_) | Tail::Nothing => "",
+            Tail::Line(_)
+            | Tail::Inline(_)
+            | Tail::Over(_)
+            | Tail::Safety
+            | Tail::BlankSafety
+            | Tail::External => {
+                if prefix.is_empty() {
+                    ""
+                } else {
+                    " "
+                }
+            }
+        };
+        if counted(tail) {
+            comments.push(line);
+        }
+        source.extend([prefix.as_str(), joiner, tail_text(tail).as_str(), "\n"]);
+    }
+    Built { source, comments }
+}
+
+fn comment_parts() -> impl Strategy<Value = Vec<(String, Tail)>> {
+    prop::collection::vec((comment_prefix(), tail()), 1..8)
+}
+
+fn compare_comments(parts: &[(String, Tail)], subset: Option<&BTreeSet<usize>>) -> Case {
+    let built = build_comments(parts);
+    let added: BTreeSet<usize> = subset
+        .cloned()
+        .unwrap_or_else(|| (1..=built.source.split('\n').count()).collect());
+    let want: Hits = built
+        .comments
+        .iter()
+        .filter(|line| added.contains(line))
+        .map(|line| (*line, "comment"))
+        .collect();
+    let got = scan("src/a.rs", &built.source, &added).map_err(fail)?;
+    prop_assert_eq!(got, want, "source: {:?} added: {:?}", built.source, added);
+    Ok(())
+}
+
+proptest! {
+    #![proptest_config(config(12, 300))]
+
+    #[test]
+    fn random_rust_comments_match_the_generated_lines_when_every_line_is_added(parts in comment_parts()) {
+        compare_comments(&parts, None)?;
+    }
+
+    #[test]
+    fn random_rust_comments_match_the_generated_lines_for_random_added_lines(
+        parts in comment_parts(),
+        added in added_lines(),
+    ) {
+        compare_comments(&parts, Some(&added))?;
+    }
+}
+
+enum Step {
+    Next,
+    Skip,
+    Comment,
+}
+
+fn runs_into_comment(
+    line: &str,
+    mut step: impl FnMut(char, Option<char>, Option<char>) -> Step,
+) -> bool {
+    let chars: Vec<char> = line.chars().collect();
+    let mut index = 0;
+    while let Some(&current) = chars.get(index) {
+        let previous = index
+            .checked_sub(1)
+            .and_then(|back| chars.get(back))
+            .copied();
+        let next = chars.get(index + 1).copied();
+        match step(current, previous, next) {
+            Step::Comment => return true,
+            Step::Skip => index += 2,
+            Step::Next => index += 1,
+        }
+    }
+    false
+}
+
+fn shell_step(current: char, previous: Option<char>, quote: &mut Option<char>) -> Step {
+    match *quote {
+        Some(open) if current == open => {
+            *quote = None;
+            Step::Next
+        }
+        Some('"') | None if current == '\\' => Step::Skip,
+        None if current == '\'' || current == '"' => {
+            *quote = Some(current);
+            Step::Next
+        }
+        None if current == '#' && starts_shell_comment(previous) => Step::Comment,
+        Some(_) | None => Step::Next,
+    }
+}
+
+fn shell_comment_line(line: &str) -> bool {
+    let mut quote = None;
+    runs_into_comment(line, |current, previous, _| {
+        shell_step(current, previous, &mut quote)
+    })
+}
+
+fn starts_shell_comment(previous: Option<char>) -> bool {
+    previous.is_none_or(|before| before.is_whitespace() || ";&|(".contains(before))
+}
+
+const SHELL_WORDS: &[&str] = &[
+    "echo",
+    "a",
+    "a#b",
+    "$#",
+    "${#list}",
+    "\"x # y\"",
+    "'p # q'",
+    "\"it's\"",
+    "'say \"hi\"'",
+    "\\#",
+    "\"a\\\"# b\"",
+    "'a\\'",
+    "x=1",
+    "[",
+    "-eq",
+    ";",
+];
+
+const SHELL_ENDINGS: &[&str] = &[
+    "", "# note", "#note", ";#note", "&&#note", "||#note", "|#note", "; # note", ";",
+];
+
+fn shell_line() -> BoxedStrategy<String> {
+    let words = prop::collection::vec(prop::sample::select(SHELL_WORDS.to_vec()), 0..6);
+    let sep = prop::sample::select(vec![" ", "  ", "\t"]);
+    (words, sep, prop::sample::select(SHELL_ENDINGS.to_vec()))
+        .prop_map(|(words, sep, ending)| {
+            let mut parts: Vec<&str> = words;
+            if !ending.is_empty() {
+                parts.push(ending);
+            }
+            parts.join(sep)
+        })
+        .boxed()
+}
+
+fn compare_lines(
+    path: &str,
+    lines: &[String],
+    is_comment: fn(&str) -> bool,
+    subset: &BTreeSet<usize>,
+) -> Case {
+    let source = format!("{}\n", lines.join("\n"));
+    let want: Hits = lines
+        .iter()
+        .enumerate()
+        .filter(|(index, line)| is_comment(line) && subset.contains(&(index + 1)))
+        .map(|(index, _)| (index + 1, "comment"))
+        .collect();
+    let got = scan(path, &source, subset).map_err(fail)?;
+    prop_assert_eq!(got, want, "source: {:?} added: {:?}", source, subset);
+    Ok(())
+}
+
+fn lines_added(count: usize, mask: &[bool]) -> BTreeSet<usize> {
+    (1..=count)
+        .filter(|line| mask.get(line - 1).copied().unwrap_or(true))
+        .collect()
+}
+
+fn masked_lines(line: BoxedStrategy<String>) -> impl Strategy<Value = (Vec<String>, Vec<bool>)> {
+    (
+        prop::collection::vec(line, 1..8),
+        prop::collection::vec(any::<bool>(), 8),
+    )
+}
+
+proptest! {
+    #![proptest_config(config(13, 300))]
+
+    #[test]
+    fn random_shell_lines_match_the_comment_reference((lines, mask) in masked_lines(shell_line())) {
+        let added = lines_added(lines.len(), &mask);
+        compare_lines("scripts/a.sh", &lines, shell_comment_line, &added)?;
+    }
+}
+
+#[derive(Clone, Debug)]
+enum Block {
+    Plain(String),
+    Hidden {
+        opener: &'static str,
+        body: Vec<String>,
+    },
+    Scanned {
+        opener: &'static str,
+        ending: &'static str,
+        body: Vec<String>,
+    },
+    Quoted(&'static str),
+}
+
+const OPENERS: &[&str] = &[
+    "cat <<ZZ",
+    "cat << ZZ",
+    "cat <<'ZZ'",
+    "cat <<\"ZZ\"",
+    "cat <<-ZZ",
+];
+
+const OPENER_ENDINGS: &[&str] = &[" | grep a", " > f", " >f", " 2>&1"];
+
+const QUOTED_MARKERS: &[&str] = &[
+    "echo \"<<ZZ\"",
+    "echo '<<ZZ'",
+    "echo x # <<ZZ",
+    "echo \"a\" '<<ZZ' # note",
+    "echo \"<<ZZ\" # note",
+];
+
+fn body_line() -> BoxedStrategy<String> {
+    prop_oneof![
+        3 => shell_line(),
+        1 => Just("don't".to_string()),
+        1 => Just("\"unterminated".to_string()),
+        1 => Just("# comment".to_string()),
+    ]
+    .boxed()
+}
+
+fn scanned_body_line() -> BoxedStrategy<String> {
+    prop_oneof![
+        3 => shell_line(),
+        1 => Just("# comment".to_string()),
+    ]
+    .boxed()
+}
+
+fn block() -> BoxedStrategy<Block> {
+    prop_oneof![
+        3 => shell_line().prop_map(Block::Plain),
+        2 => (
+            prop::sample::select(OPENERS.to_vec()),
+            prop::collection::vec(body_line(), 0..4),
+        )
+            .prop_map(|(opener, body)| Block::Hidden { opener, body }),
+        2 => (
+            prop::sample::select(OPENERS.to_vec()),
+            prop::sample::select(OPENER_ENDINGS.to_vec()),
+            prop::collection::vec(scanned_body_line(), 0..4),
+        )
+            .prop_map(|(opener, ending, body)| Block::Scanned { opener, ending, body }),
+        2 => prop::sample::select(QUOTED_MARKERS.to_vec()).prop_map(Block::Quoted),
+    ]
+    .boxed()
+}
+
+fn flatten(blocks: &[Block]) -> (Vec<String>, Vec<usize>) {
+    let mut lines: Vec<String> = Vec::new();
+    let mut scanned = Vec::new();
+    for item in blocks {
+        let start = lines.len() + 1;
+        match item {
+            Block::Plain(line) => {
+                scanned.push(start);
+                lines.push(line.clone());
+            }
+            Block::Quoted(line) => {
+                scanned.push(start);
+                lines.push((*line).to_string());
+            }
+            Block::Hidden { opener, body } => {
+                scanned.push(start);
+                lines.push((*opener).to_string());
+                lines.extend(body.iter().cloned());
+                lines.push("ZZ".to_string());
+            }
+            Block::Scanned {
+                opener,
+                ending,
+                body,
+            } => {
+                lines.push(format!("{opener}{ending}"));
+                lines.extend(body.iter().cloned());
+                lines.push("ZZ".to_string());
+                scanned.extend(start..=lines.len());
+            }
+        }
+    }
+    (lines, scanned)
+}
+
+fn compare_documents(blocks: &[Block], mask: &[bool]) -> Case {
+    let (lines, scanned) = flatten(blocks);
+    let added = lines_added(lines.len(), mask);
+    let want: Hits = scanned
+        .iter()
+        .filter(|line| {
+            added.contains(line)
+                && lines
+                    .get(*line - 1)
+                    .is_some_and(|text| shell_comment_line(text))
+        })
+        .map(|line| (*line, "comment"))
+        .collect();
+    let source = format!("{}\n", lines.join("\n"));
+    let got = scan("scripts/a.sh", &source, &added).map_err(fail)?;
+    prop_assert_eq!(got, want, "source: {:?} added: {:?}", source, added);
+    Ok(())
+}
+
+proptest! {
+    #![proptest_config(config(14, 300))]
+
+    #[test]
+    fn random_shell_texts_with_real_and_quoted_here_documents_match_the_reference(
+        blocks in prop::collection::vec(block(), 1..6),
+        mask in prop::collection::vec(any::<bool>(), 32),
+    ) {
+        compare_documents(&blocks, &mask)?;
+    }
+}
+
+fn toml_step(current: char, quote: &mut Option<char>) -> Step {
+    match *quote {
+        Some(open) if current == open => {
+            *quote = None;
+            Step::Next
+        }
+        Some('"') if current == '\\' => Step::Skip,
+        None if current == '\'' || current == '"' => {
+            *quote = Some(current);
+            Step::Next
+        }
+        None if current == '#' => Step::Comment,
+        Some(_) | None => Step::Next,
+    }
+}
+
+fn toml_comment_line(line: &str) -> bool {
+    let mut quote = None;
+    runs_into_comment(line, |current, _, _| toml_step(current, &mut quote))
+}
+
+const TOML_ATOMS: &[&str] = &[
+    "a",
+    "1",
+    "=",
+    "\"s # t\"",
+    "'s # t'",
+    "\"a\\\"#b\"",
+    "'a\\'",
+    "\"a\\\\\"",
+    "[t]",
+    "x=1",
+    "\"\"",
+    "[a.\"b#c\"]",
+];
+
+const TOML_ENDINGS: &[&str] = &["", " # note", "#note", " #note", "  # note"];
+
+fn toml_line() -> BoxedStrategy<String> {
+    let atoms = prop::collection::vec(prop::sample::select(TOML_ATOMS.to_vec()), 0..6);
+    (atoms, prop::sample::select(TOML_ENDINGS.to_vec()))
+        .prop_map(|(atoms, ending)| format!("{}{ending}", atoms.join(" ")))
+        .boxed()
+}
+
+proptest! {
+    #![proptest_config(config(15, 300))]
+
+    #[test]
+    fn random_toml_lines_match_the_comment_reference((lines, mask) in masked_lines(toml_line())) {
+        let added = lines_added(lines.len(), &mask);
+        compare_lines("a.toml", &lines, toml_comment_line, &added)?;
+    }
+}
+
+struct YamlState {
+    quote: Option<char>,
+    value_start: bool,
+}
+
+fn yaml_step(
+    current: char,
+    previous: Option<char>,
+    next: Option<char>,
+    state: &mut YamlState,
+) -> Step {
+    match state.quote {
+        Some('\'') if current == '\'' && next == Some('\'') => Step::Skip,
+        Some(open) if current == open => {
+            state.quote = None;
+            state.value_start = false;
+            Step::Next
+        }
+        None if current == '#' && previous.is_none_or(char::is_whitespace) => Step::Comment,
+        None if (current == '\'' || current == '"') && state.value_start => {
+            state.quote = Some(current);
+            state.value_start = false;
+            Step::Next
+        }
+        None if current.is_whitespace() => Step::Next,
+        None => {
+            state.value_start = ":-[{,".contains(current);
+            Step::Next
+        }
+        Some(_) => Step::Next,
+    }
+}
+
+fn yaml_comment_line(line: &str) -> bool {
+    let mut state = YamlState {
+        quote: None,
+        value_start: true,
+    };
+    runs_into_comment(line, |current, previous, next| {
+        yaml_step(current, previous, next, &mut state)
+    })
+}
+
+const YAML_PREFIXES: &[&str] = &[
+    "", "  ", "- ", "  - ", "key: ", "- key: ", "[", "{k: ", "key: [", "[a, ", "key:",
+];
+
+const YAML_VALUES: &[&str] = &[
+    "plain",
+    "Owner's build",
+    "it's",
+    "a#b",
+    "say \"x\" now",
+    "\"q # r\"",
+    "'q # r'",
+    "'it''s # b'",
+    "\"\"",
+    "''",
+];
+
+const YAML_TAILS: &[&str] = &["", "]", "}", ", 'b # c'", ", plain", ", \"d # e\"]"];
+
+const YAML_ENDINGS: &[&str] = &["", " # note", "  # note", " #note", "#note"];
+
+fn yaml_line() -> BoxedStrategy<String> {
+    (
+        prop::sample::select(YAML_PREFIXES.to_vec()),
+        prop::sample::select(YAML_VALUES.to_vec()),
+        prop::sample::select(YAML_TAILS.to_vec()),
+        prop::sample::select(YAML_ENDINGS.to_vec()),
+    )
+        .prop_map(|(prefix, value, tail, ending)| format!("{prefix}{value}{tail}{ending}"))
+        .boxed()
+}
+
+proptest! {
+    #![proptest_config(config(16, 300))]
+
+    #[test]
+    fn random_yaml_lines_match_the_comment_reference((lines, mask) in masked_lines(yaml_line())) {
+        let added = lines_added(lines.len(), &mask);
+        compare_lines("ci.yml", &lines, yaml_comment_line, &added)?;
+    }
+}

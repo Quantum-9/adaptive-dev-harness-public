@@ -1,0 +1,454 @@
+use crate::{
+    Result,
+    history::{blob, patch},
+};
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
+
+pub type Hits = Vec<(usize, &'static str)>;
+pub(crate) type SourceHits = Vec<(usize, &'static str, String)>;
+type Spans<'a> = Vec<(usize, usize, &'static str, Place<'a>)>;
+
+#[derive(Clone, Default, Eq, Ord, PartialEq, PartialOrd)]
+struct Place<'a> {
+    column: usize,
+    tokens: Vec<&'a str>,
+}
+
+fn hunk_range(field: Option<&str>, sign: char) -> Result<Range<usize>> {
+    let range = field.and_then(|s| s.strip_prefix(sign)).ok_or("bad hunk")?;
+    let (first, len) = range.split_once(',').unwrap_or((range, "1"));
+    let len = len.parse::<usize>()?;
+    let start = first.parse::<usize>()? + usize::from(len == 0);
+    Ok(start..start.checked_add(len).ok_or("invalid hunk length")?)
+}
+
+fn changed_lines(
+    p: &str,
+    c: &str,
+    path: &str,
+) -> Result<(BTreeSet<usize>, BTreeMap<usize, usize>)> {
+    let diff = String::from_utf8(patch(&["-U0"], p, c, &format!(":(literal){path}"))?)?;
+    let mut added = BTreeSet::new();
+    let mut unchanged_from = BTreeMap::from([(1, 1)]);
+    for hunk in diff.lines().filter(|s| s.starts_with("@@ ")) {
+        let mut fields = hunk.split_whitespace().skip(1);
+        let old = hunk_range(fields.next(), '-')?;
+        let new = hunk_range(fields.next(), '+')?;
+        unchanged_from.insert(new.end, old.end);
+        added.extend(new);
+    }
+    Ok((added, unchanged_from))
+}
+
+pub fn lint_levels(manifest: &str) -> Result<BTreeMap<String, String>> {
+    let manifest = manifest.parse::<toml::Table>()?;
+    let mut values = BTreeMap::new();
+    for (prefix, table) in [
+        ("member", manifest.get("lints")),
+        (
+            "workspace",
+            manifest.get("workspace").and_then(|v| v.get("lints")),
+        ),
+    ] {
+        let Some(table) = table else { continue };
+        for (group, lints) in table.as_table().ok_or("invalid lint group")? {
+            if group == "workspace" && lints.is_bool() {
+                continue;
+            }
+            for (name, v) in lints.as_table().ok_or("invalid lint table")? {
+                let level = v
+                    .get("level")
+                    .unwrap_or(v)
+                    .as_str()
+                    .ok_or("unsupported lint syntax")?;
+                if !matches!(level, "allow" | "warn" | "deny" | "forbid" | "expect") {
+                    return Err("unsupported lint level".into());
+                }
+                values.insert(format!("{prefix}.{group}.{name}"), level.to_owned());
+            }
+        }
+    }
+    Ok(values)
+}
+
+fn lint_changes(old: &str, new: &str, hits: &mut SourceHits) -> Result<()> {
+    let before = lint_levels(old)?;
+    let after = lint_levels(new)?;
+    for key in before.keys().chain(after.keys()).collect::<BTreeSet<_>>() {
+        let left = before.get(key).map(String::as_str);
+        let right = after.get(key).map(String::as_str);
+        if left != right && (right == Some("allow") || matches!(left, Some("deny" | "forbid"))) {
+            let text = if right.is_none() { old } else { new };
+            let name = key.rsplit('.').next().ok_or("invalid lint name")?;
+            let (index, source) = text
+                .lines()
+                .enumerate()
+                .find(|(_, s)| s.contains(name))
+                .ok_or("missing lint location")?;
+            hits.push((index + 1, "lint-level", source.to_owned()));
+        }
+    }
+    Ok(())
+}
+
+fn comment(text: &str, rust: bool, shell: bool) -> Option<&'static str> {
+    let body = text.trim_start();
+    if body.starts_with("EXTERNAL: https://")
+        || rust
+            && body
+                .strip_prefix("SAFETY: ")
+                .is_some_and(|s| !s.trim().is_empty())
+    {
+        return None;
+    }
+    if shell && body.starts_with("shellcheck") {
+        Some("shellcheck-directive")
+    } else {
+        Some("comment")
+    }
+}
+
+enum LineEnd<'a> {
+    Code,
+    Quoted,
+    Comment(&'a str),
+}
+
+fn line_end(line: &str, syntax: Syntax) -> LineEnd<'_> {
+    let shell = matches!(syntax, Syntax::Shell | Syntax::Justfile);
+    let mut quote = None;
+    let mut escaped = false;
+    let mut boundary = true;
+    for (i, c) in line.char_indices() {
+        let (before, rest) = line.split_at_checked(i).unwrap_or_default();
+        if escaped {
+            escaped = false;
+        } else if c == '\\' && (quote == Some('"') || shell && quote.is_none())
+            || syntax == Syntax::Yaml && quote == Some('\'') && rest.starts_with("''")
+        {
+            escaped = true;
+        } else if quote == Some(c) {
+            quote = None;
+        } else if quote.is_none() {
+            let before = before.trim_end();
+            let opens = shell
+                || syntax == Syntax::Toml
+                || before.is_empty()
+                || before.ends_with([':', '-', '[', '{', ',']);
+            if opens && matches!(c, '\'' | '"') {
+                quote = Some(c);
+            } else if c == '#' && (syntax == Syntax::Toml || boundary) {
+                return LineEnd::Comment(rest.strip_prefix('#').unwrap_or(rest));
+            }
+        }
+        boundary = c.is_whitespace() || ";|&()<>".contains(c);
+    }
+    if escaped || quote.is_some() {
+        LineEnd::Quoted
+    } else {
+        LineEnd::Code
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Token<'a> {
+    text: &'a str,
+    line: usize,
+    column: usize,
+}
+
+fn literal_len(s: &str) -> Option<usize> {
+    let body = s.strip_prefix(['b', 'c']).unwrap_or(s);
+    if let Some(raw) = body.strip_prefix('r') {
+        let open = raw.trim_start_matches('#');
+        let inner = open.strip_prefix('"')?;
+        let close = format!("\"{}", "#".repeat(raw.len() - open.len()));
+        let end = inner.find(&close).map_or(inner.len(), |i| i + close.len());
+        return Some(s.len() - inner.len() + end);
+    }
+    let quote = body.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+    let inner = body.strip_prefix(quote)?;
+    let mut escaped = false;
+    let close = inner.find(|c| {
+        let closes = !escaped && c == quote;
+        escaped = !escaped && c == '\\';
+        closes
+    });
+    if quote == '\'' {
+        let value = inner.get(..close?)?;
+        if !value.starts_with('\\') && value.chars().count() != 1 {
+            return None;
+        }
+    }
+    Some(s.len() - inner.len() + close.map_or(inner.len(), |i| i + 1))
+}
+
+fn token_len(s: &str) -> usize {
+    if s.starts_with("//") {
+        return s.find('\n').unwrap_or(s.len());
+    }
+    if let Some(body) = s.strip_prefix("/*") {
+        let mut rest = body.as_bytes();
+        let mut depth = 1;
+        while depth > 0 {
+            let (step, tail) = match rest {
+                [b'/', b'*', tail @ ..] => (1, tail),
+                [b'*', b'/', tail @ ..] => (-1, tail),
+                [_, tail @ ..] => (0, tail),
+                [] => break,
+            };
+            depth += step;
+            rest = tail;
+        }
+        return s.len() - rest.len();
+    }
+    if let Some(len) = literal_len(s) {
+        return len;
+    }
+    if s.starts_with("::") {
+        return 2;
+    }
+    match s.find(|c: char| !c.is_alphanumeric() && c != '_') {
+        Some(0) => s.chars().next().map_or(0, char::len_utf8),
+        end => end.unwrap_or(s.len()),
+    }
+}
+
+fn group<'t, 'a>(tokens: &'t [Token<'a>], open: &str, close: &str) -> &'t [Token<'a>] {
+    let mut depth = 0;
+    for (i, t) in tokens.iter().enumerate() {
+        if t.text == open {
+            depth += 1;
+        } else if t.text == close {
+            depth -= 1;
+            if depth == 0 {
+                return tokens.get(..=i).unwrap_or(tokens);
+            }
+        }
+    }
+    tokens
+}
+
+fn suppression(tokens: &[Token], prev: &str) -> Option<(&'static str, usize)> {
+    let word = tokens.first()?;
+    let rest = tokens.get(1..)?;
+    let next = rest.first().map(|t| t.text);
+    let call = || group(rest, "(", ")");
+    let kind =
+        match word.text {
+            "allow" | "expect" if next == Some("(") && !matches!(prev, "." | ":" | "::") => {
+                return Some((
+                    if word.text == "allow" {
+                        "allow"
+                    } else {
+                        "expect"
+                    },
+                    call().len() + 1,
+                ));
+            }
+            "cfg" | "cfg_attr" if next == Some("(") => {
+                let body = call();
+                if body.iter().enumerate().any(|(i, t)| {
+                    t.text == "clippy" && body.get(i + 1).is_none_or(|n| n.text != "::")
+                }) {
+                    return Some(("cfg-clippy", body.len() + 1));
+                }
+                return None;
+            }
+            "rustfmt_skip" => return Some(("rustfmt-skip", 1)),
+            "rustfmt" => "rustfmt-skip",
+            "mutants" => "mutants-skip",
+            _ => return None,
+        };
+    (next == Some("::") && rest.get(1)?.text == "skip").then_some((kind, 3))
+}
+
+fn rust_hits(text: &str) -> Result<Spans<'_>> {
+    let mut hits = Spans::new();
+    let mut tokens = Vec::new();
+    let mut line = 1;
+    let mut column = 0;
+    let mut tail = text;
+    while !tail.is_empty() {
+        let (word, rest) = tail
+            .split_at_checked(token_len(tail))
+            .ok_or("invalid token boundary")?;
+        if let Some(body) = word.strip_prefix("//").or_else(|| word.strip_prefix("/*")) {
+            let first = body.lines().next().unwrap_or_default();
+            if let Some(kind) = comment(first, true, false) {
+                hits.push((line, line, kind, Place::default()));
+            }
+        } else if !word.trim().is_empty() {
+            tokens.push(Token {
+                text: word,
+                line,
+                column,
+            });
+        }
+        line += word.matches('\n').count();
+        column = word
+            .rfind('\n')
+            .map_or(column + word.len(), |i| word.len() - i - 1);
+        tail = rest;
+    }
+    let mut prev = "";
+    let mut rest = tokens.as_slice();
+    let mut attribute = rest;
+    let mut inside = 0;
+    while let Some((token, tail)) = rest.split_first() {
+        if inside == 0
+            && token.text == "#"
+            && tail.iter().find(|t| t.text != "!").map(|t| t.text) == Some("[")
+        {
+            attribute = group(rest, "[", "]");
+            inside = attribute.len();
+        }
+        if let Some((kind, len)) = suppression(rest, prev) {
+            let own = rest.get(..len).unwrap_or(rest);
+            let scope = if inside > 0 { attribute } else { own };
+            let place = Place {
+                column: token.column,
+                tokens: scope.iter().map(|t| t.text).collect(),
+            };
+            let end = own.last().map_or(token.line, |t| t.line);
+            hits.push((token.line, end, kind, place));
+        }
+        inside = inside.saturating_sub(1);
+        prev = token.text;
+        rest = tail;
+    }
+    Ok(hits)
+}
+
+fn hash_hits(text: &str, hook: bool, syntax: Syntax) -> Spans<'_> {
+    let mut hits = Spans::new();
+    let shell = syntax == Syntax::Shell;
+    let mut delimiter = None;
+    for (i, line) in text.lines().enumerate() {
+        if let Some(end) = delimiter {
+            if line.trim_start_matches('\t') == end {
+                delimiter = None;
+            }
+            continue;
+        }
+        if shell
+            && let Some((prefix, marker)) = line.rsplit_once("<<")
+            && !prefix.ends_with('<')
+            && matches!(line_end(prefix, syntax), LineEnd::Code)
+        {
+            let word = marker.strip_prefix('-').unwrap_or(marker).trim();
+            let end = ['\'', '"']
+                .into_iter()
+                .find_map(|q| word.strip_prefix(q)?.strip_suffix(q))
+                .unwrap_or(word);
+            if !end.is_empty()
+                && end.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                && text
+                    .lines()
+                    .skip(i + 1)
+                    .any(|s| s.trim_start_matches('\t') == end)
+            {
+                delimiter = Some(end);
+            }
+        }
+        if !(hook && i == 0 && line == "#!/bin/sh")
+            && let LineEnd::Comment(body) = line_end(line, syntax)
+            && let Some(kind) = comment(body, false, shell)
+        {
+            hits.push((i + 1, i + 1, kind, Place::default()));
+        }
+    }
+    hits
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Syntax {
+    Rust,
+    Shell,
+    Justfile,
+    Toml,
+    Yaml,
+    Other,
+}
+
+fn syntax(path: &str) -> Option<Syntax> {
+    let extension = std::path::Path::new(path)
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    Some(match extension.as_str() {
+        "rs" => Syntax::Rust,
+        _ if path.starts_with(".githooks/") => Syntax::Shell,
+        "sh" => Syntax::Shell,
+        "toml" => Syntax::Toml,
+        "yml" | "yaml" => Syntax::Yaml,
+        "txt" if path.starts_with(".config/") => Syntax::Other,
+        _ => match path {
+            "justfile" => Syntax::Justfile,
+            ".gitattributes" | ".gitignore" => Syntax::Other,
+            _ => return None,
+        },
+    })
+}
+
+fn spans<'a>(path: &str, text: &'a str) -> Result<Spans<'a>> {
+    match syntax(path) {
+        None => Ok(Spans::new()),
+        Some(Syntax::Rust) => rust_hits(text),
+        Some(syntax) => Ok(hash_hits(text, path.starts_with(".githooks/"), syntax)),
+    }
+}
+
+pub fn hits(path: &str, text: &str, added: &BTreeSet<usize>) -> Result<Hits> {
+    Ok(spans(path, text)?
+        .into_iter()
+        .filter(|(line, end, ..)| added.range(line..=end).next().is_some())
+        .map(|(line, _, kind, _)| (line, kind))
+        .collect())
+}
+
+pub(crate) fn content(parent: &str, sha: &str, path: &str, status: &str) -> Result<SourceHits> {
+    let mut sourced = SourceHits::new();
+    if syntax(path).is_none() {
+        return Ok(sourced);
+    }
+    let (added, unchanged_from) = changed_lines(parent, sha, path)?;
+    let text = if status == "D" {
+        String::new()
+    } else {
+        blob(sha, path)?
+    };
+    let (mut counted, unchanged): (Spans, Spans) = spans(path, &text)?
+        .into_iter()
+        .partition(|(line, end, ..)| added.range(line..=end).next().is_some());
+    if !unchanged.is_empty() {
+        let parent_text = blob(parent, path)?;
+        let before: BTreeSet<_> = spans(path, &parent_text)?
+            .into_iter()
+            .map(|(line, _, kind, place)| (line, kind, place))
+            .collect();
+        counted.extend(unchanged.into_iter().filter(|(line, _, kind, place)| {
+            unchanged_from
+                .range(..=line)
+                .next_back()
+                .is_none_or(|(new, old)| {
+                    !before.contains(&(old + (line - new), *kind, place.clone()))
+                })
+        }));
+    }
+    for (line, _, kind, _) in counted {
+        let source = text.lines().nth(line - 1).ok_or("missing finding line")?;
+        sourced.push((line, kind, source.to_owned()));
+    }
+    if path.rsplit('/').next() == Some("Cargo.toml") {
+        let old = if status == "A" {
+            String::new()
+        } else {
+            blob(parent, path)?
+        };
+        lint_changes(&old, &text, &mut sourced)?;
+    }
+    Ok(sourced)
+}

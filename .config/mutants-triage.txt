@@ -1,0 +1,2 @@
+crates/judge/src/json.rs: replace <impl Visitor<'de> for Strict>::expecting -> fmt::Result with Ok(Default::default())	no input can show it: serde asks for this text only when a visit method is missing, and Strict has one for every kind of value serde_json can produce (null, bool, u64, i64, f64, string, array, object)
+crates/judge/src/scan.rs: replace + with * in hash_hits	equivalent: the search for the closing marker then starts on the opening line itself, which contains << and so never equals a marker made of letters, digits and _

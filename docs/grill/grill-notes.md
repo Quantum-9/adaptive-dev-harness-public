@@ -1,0 +1,108 @@
+# Adaptive Dev Harness: design decisions
+
+This is a technical digest, not a transcript, a live configuration, or a release certificate. Decision numbers preserve references used by the specifications. Milestones describe intended behavior. In this snapshot the Harness executable is still a stub; the Judge and its tests exist, with [open defects](judge-bootstrap.md#open-judge-bugs). A clean export does not transfer review approvals, branch protections, identities, CI runs, or operational history.
+
+Start with the [glossary](../../GLOSSARY.md), [quality rules](../good-code.md), [Rust enforcement](../rust.md), [shell enforcement](../shell.md) and [isolation contract](../agent-isolation.md). [ADR-0001](../adr/0001-hand-built-judge.md) records the initial Judge decision. [ADR-0002](../adr/0002-second-supervised-judge-session.md) records the second session proposal. Status is preserved; a proposal is not approval.
+
+## Product boundary
+
+The Product is the software being delivered. A Rust Harness drives coding Engines from outside them, rather than depending on the prompt, filesystem or lifetime of any one Engine. A deterministic controller owns state, execution order, evidence, budget, termination and promotion. Models propose plans, designs and bounded judgments. They do not grade their own work. For a case the controller cannot classify, one logged triage step can select from retry, escalation, replanning or asking the owner. It cannot invent an action.
+
+### Engines and routing
+
+The adapter surface has seven operations: run, stream events, return result and usage, resume, stop, enumerate inventory and provision role-specific context. Native drivers provide depth; ACP provides breadth. A skills-only export is not a full Engine. A client that calls the Harness is not itself an Engine. Capability and authentication health are observed, not inferred from labels. The controller selects only from approved capabilities and data policies. It pauses when no permitted model fits; a model substitution is never implicit permission.
+
+The eventual routing design starts with a plausible model and uses held-out performance to calibrate cost, limits and one attempt per rung. Failed work is discarded; only permitted lessons cross into a fresh attempt. Exploration of a cheaper rung is bounded (a 10% target), not a mandate to override a pinned deployment policy. Rate limits and context pressure trigger a handoff before capacity runs out. Routing and budgets are not M0 features.
+
+### Roles and review
+
+A role is a fresh instance with a manifest of readable inputs, writable outputs, tools, objective, required result and minimum capability. Product design combines architecture and specification ownership. For construction of the Harness, a coordinator owns the build spec. A Tester or implementer requests a change rather than rewriting that spec. Independent reviewers see the diff, spec and relevant evidence, not author reasoning. Only the evaluator holds held-out data. The controller owns the Vault outside the repository. Hidden checks and role-specific artifacts stay on their side of the boundary.
+
+No global memory flows between calls. Controller facts come from observed events, diffs, test results and usage, projected into deterministic role-specific summaries. Label model-written lessons separately. Record component, role, attempt, time, status, observed failures and pointers to active decisions. A crash must still yield a controller-generated handoff. Temporary handoffs are consumed, not accumulated. A pause preserves branches and freezes the queue. The DAG and approved specification, rather than a model-generated summary, determine what runs next.
+
+### Build and proof
+
+Break the design into interface-testable components (default depth cap four). For nontrivial work, prove one thin path through the system before freezing interfaces or parallelizing. Repeat that step for new subsystems. A disputed interface goes through a spec-change request; escalate after three rounds. For hard-to-reverse choices, compare viable prototypes under announced criteria and preserve rejected options in an ADR.
+
+Use separate working areas, build targets and ports for independent work. Assign files by component and schedule ready tasks from a DAG. Change cross-cutting interfaces by expansion and contraction. A parallelism-induced break halves concurrency; two clean tasks allow one more worker within budget. A task failure is not evidence that concurrency caused it. A merge queue reruns the complete suite and contracts.
+
+A component needs applicable red-first, blind seam, consumer contract and mutation evidence, the quality gate, architecture checks, deletion rationale, independent review and working behavior from its entry point. The merge check is separate. A milestone also needs end-to-end acceptance derived from the original request, a real running demo, drift review and applicable Product metrics. Tests alone do not certify a live system. Use property tests, deterministic seeded simulations for concurrent state, differential checks for algorithms, metamorphic checks for model behavior and Miri for applicable unsafe code. Triaging a survivor requires a reason; do not replace this with a percentage.
+
+## Bootstrap and milestones
+
+Build the Judge under supervision, then the smallest walking skeleton. A previous known-good binary (stage0) may drive development only after verified promotion. Build-system success is not a working Product. Each milestone must demonstrate its own behavior.
+
+| Stage | Required result |
+| --- | --- |
+| M0 | CLI, one fresh worker in an isolated worktree, a headless adapter, controller-run tests and gate, SQLite records, process supervision, timeouts, structured logs and recovery. No auto-merge, routing budget or provisioning. |
+| M1 | Enforce role isolation for users, reverify M0, protect secrets and untrusted inputs, and exercise integrity checking and restore. |
+| M2 | Inventory-aware routing, budgets, additional native adapters, replay controls, version pins and compatibility canaries. |
+| M3 | Parallel task DAG, tracer-to-wide delivery, merge queue and performance regression checks. |
+| M4 | First representative working Product and guarded Product optimization. |
+| M5 | Harness improvement against benchmarks, anomaly controls, backlog and feature flags. |
+| M6 | Broader adapters and clients, dashboard, service management and distribution. |
+| M7 | Separately approved deployment, real monitoring and continuing Product evaluation. |
+
+Begin with a stub Engine end-to-end acceptance check. Keep one slice per session, each in a reviewed, independently green PR. CLI and confined workspace come before worker integration. A stub can exercise the contract, but the live worker requires a supervised launch, durable run records, recovery and the same contract checks. The original plan names Claude Code first and Codex and OpenCode later. These are architectural choices, not operational permission or proof of a live adapter. The process supervisor alone may stop its own process tree. Enforce command, inactivity and wall-clock limits independently (design defaults 10, 10 and 60 minutes). Interrupt, allow a bounded grace period, then terminate only the owned tree. A timeout is a failed task, not success on retry.
+
+Require locked builds, tests for forward database migrations, backups, resumable idempotent steps and recorded failure causes. Recheck jobs in a clean environment from a narrow allowlist with a per-worker build destination. The first real task on the Harness, successful independent checks and owner promotion precede stage0. A new binary must pass gates, a real task and staged rollout before it replaces a known-good version. Rollback must retain the last good state. The Harness may propose changes to its Judge, policy, metric, stage0, Vault or kill switch; it cannot alter these by itself.
+
+### Governance and retention
+
+A layered versioned policy (organization, project, user) defines budgets, model and data permissions, network limits, retention, dependency review, stop conditions and external-account boundaries. Keep storage behind an interface and record an actor per run. This is local-first architecture, not a claim that a team service exists. Use structured local diagnostics with no default external telemetry. Optional exported observability uses OpenTelemetry. Prompt and code capture is opt-in and redacted. Raw detail is controller-only, not agent-searchable, and expires after 14 days. Preserve minimal failure facts separately. Promote useful lessons to a test, rule or skill; expire unused lessons after 30 tasks.
+
+Ordinary scoped work may proceed with notice. The first metric and top-level architecture have a 15-minute veto window. Spending, public deployment, deletion of data, credentials or external accounts, changes to an existing improvement metric, policy or protected area require explicit approval without a timeout. A veto pauses the affected subtree. A real contradiction, correctness blocker or consequential drift is not an ordinary scheduling choice.
+
+### Learning without losing the objective
+
+Loop A evaluates the Harness against a plain-Engine baseline, representative products and rotating held-out work. Run within budget, measure success beyond noise and compare cost, first-pass rate, rework, escapes, mutation triage, lead time and rollbacks. Loop A cannot change its own scoring. Test removals per model rather than deleting support needed by others. SkillOpt is an external optimizer for reviewed skill or prompt artifacts, not authority to edit Product code. Loop B tests the Product against its metric, per-change non-inferiority margins and a cumulative cap against a fixed baseline. Held-out data stays in the Vault.
+
+Treat external sources as data, not authority. Use official publications first, corroborate curated research, and treat social posts only as leads. Vet licenses and pin sources. Scout proposals require validation, not automatic installation. The dependency update cooldown is seven days. Use deterministic architecture checks, an effort-versus-plan check and fresh intent review to detect drift. Compare real worker turns and product-versus-document work. Do not count a longer paper trail as progress toward a runnable milestone.
+
+### Context and rationale
+
+Keep one home per fact and link to it. Review freshness, duplication, size and pointer triggers. Keep durable design, glossary and ADRs separate from short-lived handoffs and private run evidence. Record an explicit reason for each change. Before removing a fence, find its rationale, map affected behavior and verify the protective test. An accepted decision is extended or superseded by pointer, not silently rewritten. Historical review references belong in the private archive, not in a clean distribution.
+
+The design draws on the vertical-slice and domain-modeling practice of Matt Pocock, the pstack maintainability approach, John Ousterhout's deep modules, Michael Nygard's decision records, and Microsoft's SkillOpt research. This digest records design influences, not bundled third-party code or a project license.
+
+## Judge reference decisions
+
+These headings retain the original citation anchors. Dates identify the decisions, not an installation, deployment or new validation run.
+
+### Round 54: judge-session pre-flight (2026-12-10, fresh-eyes grill before bootstrap step 1)
+
+Q2: require a current PR, linear history, no force pushes or branch deletion, and independent CI on Linux, Windows and macOS, including administrators. Rebase merge preserves each reason and red-first commit. Early supervised bootstrap review is not code-owner enforcement. At step 7, separate author identity and required code-owner review are mandatory. Q3: build the gate and smoke proof first, then diff audit, red-first, mutation, dependency and OS-boundary fitness and command timeout checks. The original Engine guard proposal is superseded by round 60.
+
+Use LF, pinned tools, three committed hooks and explicit staging. Pre-commit checks formatting and lints; commit-msg requires a nonempty `Why:`; pre-push runs `just check`. PR branches must be current at merge. Keep reviewer decisions separate from model assertions. No attribution trailers. Validate tool provenance at pin changes, following [the update procedure](../rust.md#updating-a-tool-pin).
+
+### Round 55: drift check (2026-12-10, independently reviewed; owner's fixes)
+
+Items 2–3: Engine-level command settings, hand-built controls and OS-enforced role separation have different jobs. Timeout settings remain, but prompts and hooks do not establish isolation. Use lint inheritance and an explicit, capped OS boundary. Keep deliberately failing proof categories independent so a formatting failure cannot conceal a test failure.
+
+### Round 56: gate and repository policy
+
+The tip after an independently green, reviewed merge is the known-good point; a red-first commit inside the range must still compile and lint. Check formatter, lints and tests separately. One reason per commit and one check per reported outcome make failures attributable. Preserve the shell and Rust enforcement pages for exact settings, setup proofs, environment and tool limitations.
+
+### Round 57: owner decisions (2026-12-10, closing the first judge session)
+
+Q3: [ADR-0001](../adr/0001-hand-built-judge.md) covers initial supervised Judge construction. Later Judge changes each need an applicable ADR and explicit owner approval. Keep accepted ADR text intact other than pointers to later decisions. Handoffs are temporary and replaced, not appended. Pin decisions belong with their reviewed changes.
+
+### Round 58: environment checks and size accounting
+
+Q1, Q2, Q21, Q23 and Q24: keep installation minimal. Verify setup tools by full path, pinned release and checksum. The M0 Rust preflight must reject unexpected environment, configuration and override sources, check tool identity rather than version strings alone, validate host and compiler relationships and investigate per-user nextest configuration. See [pending controls](judge-bootstrap.md#cases-reserved-for-m0). Q19 counts nonblank lines separately for the Judge, shell and tests; exclude generated lockfiles and documentation. Q20 applies ShellCheck and shfmt to production and test scripts. Keep test-only findings on the Tester side. CI checks workflow syntax separately.
+
+### Round 59: supervision and test ownership
+
+Q1 moves the full preflight to M0. Q2 requires an independent red-first Tester for logic and direct runtime proof for configuration, workflow and hook changes. Q3 permits batching only within approved scope. Q7, Q8 and Q18 require fresh independent testing and dual review before dogfooding. Cross-family separation is the baseline; exceptions must be separately authorized, bounded and recorded. No exception is bundled in this export. Neither party may inspect the other's work. Test code and logs stay hidden from the implementer. Q15 makes about 700 nonblank lines a review alarm, not a reason to cut checks or compress code. Q19 keeps proof ownership with Testers. Q22–23 protect quality rules and Judge files as well as implementation.
+
+### Round 60: second Judge session plan decisions
+
+D1–D4: every introduced audit finding needs its own reviewed `Audit: KIND PATH — REASON` line. For protected paths the reason identifies the relevant ADR, present in the baseline or change. The owner decides its substance. Undeclared findings and incomplete audits fail; the historical bootstrap allowance cannot be reused. The introducing commit identifies regressions via `Red: <binary-id> <test-name>` and records passing controls separately. Verify new tests at introduction and at the final revision. Shell evidence remains independently reviewed. Re-evaluate changed suppressions and enforce the [Git input contract](../../tests/shell/audit.spec.md#git-settings).
+
+D5–D6: check both directions of resolved dependency edges, lint inheritance and the single fenced OS boundary. The source ceiling for `harness-os` is 500 nonblank lines, excluding tests. D7 was superseded by decision A: use isolated workspaces, not an in-Engine guard. D8 retains the [command limits](../../tests/shell/claude-guard.spec.md#project-settings). D9 requires three-platform audit, red-first and fitness. Mutation CI runs on Linux, with a mandatory review when Windows-only code appears. Check actual test failures and survivor triage, and preserve the [strict empty inventory exception](../../tests/shell/mutants.spec.md#outcomes).
+
+Decision A: separate disposable sandboxes for Testers and implementers while building this project. A coordinator transfers only approved, role-specific material. A role brief, separate chat or clean worktree is not isolation. The Windows user procedure was withdrawn from this build; M1 product isolation remains separate. The [thirteen named defects](judge-bootstrap.md#open-judge-bugs) are outstanding work, not relaxed rules. Resolve every one before stage0.
+
+## Publication boundary
+
+Release follows completion and testing, owner approval, project licensing, dependency and attribution review, a real independent maintenance identity, enforceable ownership and CI. Verify external contributions, documentation, disclosure and conduct processes, release signing, provenance, and secret-free fork handling before publication. The [development snapshot policy](../../README.md#review-and-release-boundary) distinguishes public source visibility from a tested release. This sanitized design record does not authorize a release.

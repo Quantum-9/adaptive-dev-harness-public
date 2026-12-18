@@ -1,0 +1,143 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "23 4 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  ci:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(github.event_name == 'schedule' && '["ubuntu-latest"]' || '["ubuntu-latest", "macos-latest", "windows-latest"]') }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Fresh install folders
+        run: sh scripts/ci-env.sh
+      - name: Setup
+        run: sh scripts/setup.sh
+      - name: Daily advisories and bans
+        if: github.event_name == 'schedule'
+        run: just deny
+      - name: Gate, shell tests and proofs
+        if: github.event_name != 'schedule'
+        run: just ci
+      - name: No skipped shell tests
+        if: github.event_name != 'schedule' && runner.os != 'Windows'
+        run: just no-skips
+
+  audit:
+    if: github.event_name == 'pull_request'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      BASE: ${{ github.event.pull_request.base.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha }}
+      - name: Fresh install folders
+        run: sh scripts/ci-env.sh
+      - name: Setup
+        run: sh scripts/setup.sh
+      - name: Audit tests
+        run: just shell-case audit
+      - name: Diff audit
+        if: ${{ !cancelled() }}
+        run: just audit "$BASE"
+
+  red-first:
+    if: github.event_name == 'pull_request'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    outputs:
+      Linux: ${{ steps.red.outputs.Linux }}
+      Windows: ${{ steps.red.outputs.Windows }}
+      macOS: ${{ steps.red.outputs.macOS }}
+    env:
+      BASE: ${{ github.event.pull_request.base.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha }}
+      - name: Fresh install folders
+        run: sh scripts/ci-env.sh
+      - name: Setup
+        run: sh scripts/setup.sh
+      - name: Red-first tests
+        run: just shell-case red_first
+      - name: Bisect tests
+        run: just shell-case bisect
+      - name: Red-first check
+        id: red
+        run: just red-first "$BASE"
+
+  red-first-combined:
+    if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+    needs: red-first
+    runs-on: ubuntu-latest
+    env:
+      BASE: ${{ github.event.pull_request.base.sha }}
+      RED_LINUX: ${{ needs.red-first.outputs.Linux }}
+      RED_WINDOWS: ${{ needs.red-first.outputs.Windows }}
+      RED_MACOS: ${{ needs.red-first.outputs.macOS }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha }}
+      - name: Fresh install folders
+        run: sh scripts/ci-env.sh
+      - name: Setup
+        run: sh scripts/setup.sh
+      - name: Combine the three runners
+        run: just red-matrix "$BASE"
+
+  mutants:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    env:
+      BASE: ${{ github.event.pull_request.base.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha }}
+      - name: Fresh install folders
+        run: sh scripts/ci-env.sh
+      - name: Setup
+        run: sh scripts/setup.sh
+      - name: Mutation tests
+        run: just shell-case mutants
+      - name: Mutation testing
+        if: ${{ !cancelled() }}
+        run: just mutants "$BASE"

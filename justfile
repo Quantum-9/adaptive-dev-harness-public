@@ -1,0 +1,44 @@
+lint: (gate "shellcheck") (gate "shfmt") (gate "actionlint") (gate "fmt") (gate "clippy")
+
+check: (gate "shellcheck") (gate "shfmt") (gate "actionlint") (gate "deny") (gate "fmt") (gate "clippy") (gate "nextest")
+
+deny: (gate "deny")
+
+ci: check shell-tests proofs
+
+judge-tools:
+    @cargo build --locked --quiet --target-dir target -p judge
+
+[positional-arguments]
+audit base: judge-tools
+    @sh scripts/audit.sh "$1"
+
+[positional-arguments]
+red-first base: judge-tools
+    @sh scripts/red-first.sh "$1"
+
+[positional-arguments]
+red-matrix base: judge-tools
+    @sh scripts/red-first.sh --combine "$1"
+
+[positional-arguments]
+mutants base: judge-tools
+    @sh scripts/mutants.sh "$1"
+
+[positional-arguments]
+shell-case name: judge-tools
+    @sh "tests/shell/${1}_test.sh"
+
+shell-tests: judge-tools
+    @sh scripts/shell-tests.sh run
+
+proofs:
+    @sh tests/proof/run.sh
+
+no-skips:
+    @sh scripts/shell-tests.sh no-skips
+
+[positional-arguments]
+[private]
+gate name:
+    @sh scripts/gate.sh "$1"
