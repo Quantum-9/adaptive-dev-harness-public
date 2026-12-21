@@ -153,9 +153,9 @@ pub(super) fn wait(mut command: Command, stage: &Stage<'_>, temp: &Path) -> io::
         }
     }
     stage.check()?;
-    let child = stage
-        .run
-        .launch(Some(stop), || LinuxProcess::spawn(&mut command))?;
+    let child = stage.run.launch(Some(stop), |deadline| {
+        LinuxProcess::spawn(&mut command, deadline)
+    })?;
     let mut identity = None;
     await_verdict(&child, stage, &ready, &go, &mut identity)?;
     stage.run.quiet(child)?.reap()
@@ -229,10 +229,8 @@ pub(super) fn domain_active(domain: &Path) -> io::Result<bool> {
             Ok(identity) if identity == domain => return Ok(true),
             Ok(_) => {}
             Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
-                ) => {}
+                if LinuxProcess::vanished(&error)
+                    || error.kind() == io::ErrorKind::PermissionDenied => {}
             Err(error) => return Err(error),
         }
     }
