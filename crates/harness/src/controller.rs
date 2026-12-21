@@ -30,6 +30,8 @@ pub(super) fn execute(task: &OsStr, lifecycle: &Lifecycle) -> io::Result<bool> {
         return Ok(false);
     }
     let reservation = Arc::new(reservation);
+    #[cfg(windows)]
+    let lifecycle = &lifecycle.pinned(&reservation);
     lifecycle.remaining()?;
     let root = reservation.db.parent().ok_or(io::ErrorKind::InvalidInput)?;
     let home = root.join("home");

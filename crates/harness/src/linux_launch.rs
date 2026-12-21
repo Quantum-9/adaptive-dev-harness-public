@@ -28,8 +28,8 @@ pub(super) fn run_policy(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    let child = lifecycle.launch(Some(root.join("engine.stop")), || {
-        LinuxProcess::spawn(&mut command)
+    let child = lifecycle.launch(Some(root.join("engine.stop")), |deadline| {
+        LinuxProcess::spawn(&mut command, deadline)
     })?;
     crate::fixture_stream::monitor(stream, child, lifecycle)
 }
@@ -57,7 +57,7 @@ pub(super) fn live_group(group: i32) -> io::Result<bool> {
         }
         let status = match fs::read(entry.path().join("stat")) {
             Ok(value) => value,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) if LinuxProcess::vanished(&error) => continue,
             Err(error) => return Err(error),
         };
         let end = status

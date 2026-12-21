@@ -99,13 +99,14 @@ pub(super) fn run_policy(
     let cwd_z = wide_z(cwd.as_os_str())?;
     let mut arguments = command_line(executable.as_os_str(), task)?;
     let environment = private_environment(home, temp)?;
-    let job = lifecycle.launch(Some(root.join("engine.stop")), || {
+    let job = lifecycle.launch(Some(root.join("engine.stop")), |_| {
         harness_os::start_windows_wide(
             &executable_z,
             &mut arguments,
             &cwd_z,
             &environment,
             None,
+            lifecycle.epoch_file()?,
             || lifecycle.remaining().map(drop),
         )
     })?;
@@ -147,10 +148,16 @@ pub(super) fn run_judge_process(
         return Err(io::Error::other("Judge stop path is already occupied"));
     }
     stage.check()?;
-    let job = stage.run.launch(Some(marker), || {
-        harness_os::start_windows_wide(&executable, &mut line, &cwd, &environment, None, || {
-            stage.check()
-        })
+    let job = stage.run.launch(Some(marker), |_| {
+        harness_os::start_windows_wide(
+            &executable,
+            &mut line,
+            &cwd,
+            &environment,
+            None,
+            stage.run.epoch_file()?,
+            || stage.check(),
+        )
     })?;
     wait(job, stage)
 }
@@ -199,13 +206,14 @@ pub(super) fn git(
     }
     environment.push(0);
     let (reader, writer) = std::io::pipe()?;
-    let child = stage.run.launch(None, || {
+    let child = stage.run.launch(None, |_| {
         harness_os::start_windows_wide(
             &executable,
             &mut line,
             &cwd,
             &environment,
             Some(writer),
+            stage.run.epoch_file()?,
             || stage.check(),
         )
     })?;
