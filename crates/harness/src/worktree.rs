@@ -298,3 +298,21 @@ fn linked(metadata: &fs::Metadata) -> bool {
 fn invalid(reason: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason)
 }
+
+pub(crate) fn verify_frozen(
+    target: &Worktree,
+    git: &Path,
+    home: &Path,
+    temp: &Path,
+) -> io::Result<()> {
+    let client = Git {
+        executable: git,
+        home,
+        temp,
+        hooks: home.join("hooks"),
+    };
+    if client.revision(&target.path)? != target.revision {
+        return Err(invalid("offline Judge reference revision changed"));
+    }
+    client.clean(&target.path)
+}

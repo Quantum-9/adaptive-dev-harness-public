@@ -9,8 +9,6 @@ use std::io;
 #[cfg(not(windows))]
 use std::io::Write;
 use std::path::Path;
-use std::time::Duration;
-
 const ATTEMPT: &str = "offline-m0";
 
 pub(crate) fn run(task: &OsStr) -> io::Result<bool> {
@@ -57,21 +55,70 @@ pub(crate) fn run(task: &OsStr) -> io::Result<bool> {
     {
         return Ok(false);
     }
-    let timeout = Duration::from_secs(8);
+    #[cfg(windows)]
+    let _engine = boundary.confirm_engine(engine)?;
+    run_and_grade(&mut store, task, engine, git, &target, &home, &temp)
+}
+
+fn run_and_grade(
+    store: &mut Store,
+    task: &OsStr,
+    engine: &Path,
+    git: &Path,
+    target: &worktree::Worktree,
+    home: &Path,
+    temp: &Path,
+) -> io::Result<bool> {
+    #[cfg(any(windows, target_os = "linux"))]
+    let mut deadline = None;
+    #[cfg(windows)]
+    let outcome =
+        crate::native_launch::run_policy(engine, task, &target.path, home, temp, &mut deadline);
     #[cfg(target_os = "linux")]
-    let outcome = crate::linux_launch::run(engine, task, &target.path, &home, &temp, timeout);
-    #[cfg(not(any(target_os = "linux", windows)))]
+    let outcome =
+        crate::linux_launch::run_policy(engine, task, &target.path, home, temp, &mut deadline);
+    #[cfg(not(any(windows, target_os = "linux")))]
     let outcome: io::Result<Outcome> = {
-        let _timeout = timeout;
+        let _inputs = (task, engine);
         Err(io::ErrorKind::Unsupported.into())
     };
+    #[cfg(any(windows, target_os = "linux"))]
+    if let (Ok(Outcome::TimedOut), Some(deadline)) = (&outcome, deadline) {
+        use crate::timeout_policy::Deadline;
+        let hold_reason = match deadline {
+            Deadline::Command => HoldReason::CommandTimeout,
+            Deadline::Inactivity => HoldReason::InactivityTimeout,
+            Deadline::Wall => HoldReason::WallTimeout,
+        };
+        hold(store, hold_reason)?;
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "sealed fixture timeout; reconcile",
+        ));
+    }
+    if !matches!(outcome, Ok(Outcome::Exited(0))) {
+        return finish(store, outcome);
+    }
+    match grade(target, git, home, temp) {
+        Ok(true) => finish(store, Ok(Outcome::Exited(0))),
+        Ok(false) => {
+            store.reject_judge(ATTEMPT).map_err(io::Error::other)?;
+            Ok(false)
+        }
+        Err(error) => finish(store, Err(error)),
+    }
+}
+
+fn grade(target: &worktree::Worktree, git: &Path, home: &Path, temp: &Path) -> io::Result<bool> {
+    #[cfg(target_os = "linux")]
+    if option_env!("ADH_M0_BUILD_TRUSTED_JUST").is_some() {
+        return crate::reference_judge::on_success(target, git, home, temp);
+    }
     #[cfg(windows)]
-    let outcome = boundary.confirm_engine(engine).and_then(|held| {
-        let result = crate::native_launch::run(engine, task, &target.path, &home, &temp, timeout);
-        drop(held);
-        result
-    });
-    finish(&mut store, outcome)
+    if option_env!("ADH_M0_BUILD_WINDOWS_JUDGE_SCRIPT").is_some() {
+        return crate::windows_judge::on_success(target, git, home, temp);
+    }
+    crate::inner_judge::accepts(target, git, home, temp)
 }
 
 #[cfg(windows)]
