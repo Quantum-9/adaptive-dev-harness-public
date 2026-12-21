@@ -113,3 +113,14 @@ Release follows completion and testing, owner approval, project licensing, depen
 - **M0 scope.** Prove two rules: (1) no task dispatch before durable authorization; (2) no second dispatch for the same attempt after a crash or restart. If the earlier outcome is unknown, pause and reconcile rather than retry. This makes round 40’s SQLite run record and round 43’s idempotent, resumable task steps precise. State the launcher assumptions; a proof about the controller alone does not establish what the launcher did.
 - **Evidence.** Require an independently reviewed mathematical proof that states its assumptions and shows the rules hold initially and that each allowed transition, including recovery, preserves them. Require automated checks against the actual Rust implementation. Bounded model checking may support the proof but is not, on its own, a general proof. Verify Docker and OS isolation separately on the real runtime.
 - **Later milestones.** Apply the same proof-and-test requirement to safety-critical rules added or changed in M1, M2 or M3. Do not require new proofs for unrelated components.
+
+## Offline M0 deadline and recovery (owner decision, 2026-12-21)
+
+[ADR 0017](../adr/0017-whole-run-deadline.md) extends Round 61 for the disposable offline fixture. First failure wins. Under the Supervisor state lock resolve due limits, then latch a nonzero Engine exit or Judge rejection before either store write. A delayed write cannot turn that cause into timeout. Require separate red-first regressions for both, controlled deadline and real contention checks, Supervisor properties, seeded replay and at least 100 real Controller kills with restarts per OS.
+
+Two limits are accepted for offline M0 only.
+
+- **Stalled disk** — A nonreturning OS disk write may delay CLI exit. Revisit in M1 with process isolation.
+- **Windows descendants after a controller crash** — Windows kills the Job on last handle close, but restart cannot prove all descendants gone. Restart still refuses dispatch. Close this gap before any real agent on Windows.
+
+Neither exception permits false success or a second dispatch. Keep all other evidence, severity and acceptance gates unchanged.

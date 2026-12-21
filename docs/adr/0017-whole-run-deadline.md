@@ -1,7 +1,7 @@
 # ADR 0017: Enforce one deadline through terminal publication
 
-Proposed for disposable offline M0 on native Windows and Linux. Extends
-[ADR 0016](0016-managed-candidate-run-lifecycle.md) to cover blocking I/O.
+Owner decision, 2026-12-21, disposable offline M0 on native Windows and Linux.
+Extends [ADR 0016](0016-managed-candidate-run-lifecycle.md) to blocking I/O.
 Keep all existing specs, Judge checks, hooks, isolation and Round 61 gates.
 
 ## Decision
@@ -14,13 +14,45 @@ command and inactivity limits. Latch the earliest cause, wall first on ties.
 For success, terminal publication means the durable result commit **and**
 its timely confirmation below. Attestation records that completed decision.
 
-Bound every wait, including blocked I/O, retries, joins and close. Checking
-only on return is insufficient. At expiry outstanding work loses authority
-to dispatch or publish. Allow only bounded shutdown and evidence recording.
+Bound waits including blocked I/O, retries, joins and close, subject only
+to the two limits below. Checking only on return is insufficient. At expiry
+outstanding work loses authority to dispatch or publish. Allow only bounded
+shutdown and evidence recording.
 Preserve cooperative stop, bounded grace, Supervisor-only forced termination
 of the owned family and bounded quiescence checks. Quarantine uncertainty.
-Assume a schedulable Supervisor and working OS containment. Refusal cannot
-depend on a stalled syscall returning.
+Assume a schedulable Supervisor and working OS containment.
+
+### First failure wins
+
+On observing a nonzero Engine exit or a definitive Judge rejection, take
+the Supervisor state lock, sample the clock and resolve any already due
+limit. If pending, latch `EngineExit(code)` or `JudgeRejected` respectively
+**before** calling `Store::finish(ATTEMPT, false)` or `Store::reject_judge`.
+Use the same lock for expiry, launch authority and confirmation. A remaining
+time check alone leaves a race. A prior cause or timely decision stands.
+
+Release the lock before I/O. Stop granting work and allow bounded recording
+of the winning failure across D. Neither a timer, worker return nor cleanup
+may replace it or race its write with a hold. On an unheld claim record
+`failed` alone for Engine failure, or atomically `failed` and
+`judge-rejection` for rejection. Refuse either way. If persistence is
+uncertain, preserve committed evidence and apply the unresolved-claim
+rules below after writer quiescence. Never infer a timeout from write delay.
+
+### Accepted limits for offline M0 only
+
+* **Stalled disk** — A nonreturning OS disk write may delay CLI exit.
+  Revisit in M1 with process isolation. D still revokes pending authority.
+  Git, SQLite lock contention and ordinary slow writes remain bounded.
+* **Windows descendants after a controller crash** — Windows kills the Job
+  on last handle close. Restart cannot prove all descendants gone. Keep
+  kill-on-close and native cleanup checks. For this inert fixture only,
+  restart still refuses dispatch and may record the guarded hold after
+  excluding live owners and confirming writers and launchers are quiet.
+  Close this gap before any real agent on Windows.
+
+Neither exception permits false success or a second dispatch. All other
+requirements, evidence gates and finding severities stand.
 
 ## Success and recovery
 
@@ -77,29 +109,58 @@ completion under [ADR 0012](0012-hold-unknown-outcomes-and-surgical-hook-fixture
 
 On either OS a repeat run refuses. Before returning, perform bounded
 recovery on the existing verified database only, without creation, once
-exclusive ownership and quiescence are established. Windows requires the
-locked, pinned spent `S` slot. Linux requires the stable private root and
-spent `attempt.reserved` marker with exclusion against a live owner.
+exclusive ownership and quiescence are established subject to the Windows
+limit above. Windows requires the locked, pinned spent `S` slot. Linux
+requires the stable private root and spent `attempt.reserved` marker
+with exclusion against a live owner.
 Refusing at marker creation alone leaves recovery incomplete. Never reset
 the reservation, authorize, claim, launch or finish a proposal on reopen.
 If safety or storage cannot be established, refuse and keep the epoch
 fenced for reconciliation.
+
+## Shared test interfaces
+
+Keep blind Tester and implementer work separate. Share only this contract.
+Use the production transitions and store, with no new framework, CLI switch,
+runtime environment override or substitute verdict.
+
+* Under `cfg(test)` expose crate-private `supervisor::Probe::new(wall_ns: u64)`
+  and `step(&mut self, event: Event, elapsed_ns: u64) -> Decision` from
+  zero. Measure ns from run start. Exercise real locked
+  transitions with a controlled monotone clock. Production reads time
+  inside the lock. `Event` covers `Limit(Deadline, u64)`, `EngineExit(u32)`,
+  `JudgeRejected`, `Poll`, `WriteReturned` and `Confirm`. Return `Pending`,
+  `EngineExit(u32)`, `JudgeRejected`, `Expired(Deadline)`, `Indeterminate`
+  or `Timely(u64)`. Drive the same failure path up to store entry, then
+  resume on write return. A separate model cannot stand in for that path.
+* Only in the pinned inert fixture build, bind `ADH_M0_BUILD_TEST_PROBE` to a
+  fresh private directory outside inventoried trees. Publish one marker
+  per event by atomic rename to its name. Write one ASCII line with
+  space-separated elapsed ns, wall ns and Rust debug decision from the
+  guarded snapshot. For `proposal-returned` emit
+  just the event name to avoid a clock read before confirmation. No task,
+  path or other private payload. Precreated `pause-<event>` waits for
+  `release-<event>` only at the write and crash barriers below. Bound waits
+  and fail closed. Never wait or perform file I/O under the state lock.
+  Probes cannot change a result or extend a budget.
 
 ## Public acceptance contract
 
 On each platform use a fresh [pinned fixture](../../tests/proof/m0-fake-engine.spec.md)
 per case, including the Windows epoch where applicable. Run the real
 `harness run "deadline check"` from the seed. Pin the green edit
-with `ADH_M0_BUILD_CANDIDATE_FILE=src/lib.rs` and real Rustfmt with
-`ADH_M0_BUILD_INNER_RUSTFMT`. Seal wall 10 s, command and inactivity 30 s
-each, grace 500 ms via `ADH_M0_BUILD_TEST_TIMEOUT_POLICY` for these tests only.
+except in the two failure cases. Use `ADH_M0_BUILD_CANDIDATE_FILE=src/lib.rs`
+and pin real Rustfmt with `ADH_M0_BUILD_INNER_RUSTFMT`. Seal wall 10 s,
+command and inactivity 30 s each, grace 500 ms via
+`ADH_M0_BUILD_TEST_TIMEOUT_POLICY` for these tests only.
 
 Pin a native forwarder via `ADH_M0_BUILD_GIT` with fixed absolute real Git,
 case and private barriers outside inventoried trees. Preserve arguments,
 cwd, environment, output and status. No PATH override, hooks, schema edits
 or fake verdicts. On the driver's monotonic clock measure T immediately
 before spawn and F on first Git entry signal. Require F within 500 ms of T.
-Then T + 10 s and F + 10 s bracket D.
+Use these times only to schedule the fixture and bound exit. Establish
+ordering against D from the program's own events.
 
 * **Blocked Git** — After dispatch, signal entry to the seed's replay
   `rev-parse --show-object-format` and withhold return past the test limit.
@@ -112,21 +173,17 @@ Then T + 10 s and F + 10 s bracket D.
   T + 10 s. Roll back the empty writer at F + 10.25 s to permit hold recording.
 * **In-time control** — Repeat the writer barrier and Git release, rolling
   back at T + 8.25 s instead.
-* **Stalled sync** — Without a competing writer, externally stall the
-  provisional commit's real WAL sync before T + 10 s. Keep it blocked
-  through CLI exit or Supervisor termination of the writer. Keep subsequent
-  database writes blocked through exit so no hold can persist. Leave the
-  Supervisor runnable. Restore storage after exit and verify quiescence
-  before inspection.
 
-Require timestamped evidence of each barrier and scheduled release.
-For both lock cases trace the actual proposal writer entering contention
-before rollback and before T + 10 s. Git exit alone is insufficient.
-For sync identify the writer, WAL file and flush call and prove the
-stall spans D with no return before refusal or forced termination.
-Missed synchronization, startup errors or driver kills invalidate the case.
+For both lock cases require `proposal-busy` on actual SQLite contention
+for the proposal transaction before D and before rollback. In the blocked
+case require `wall-expired` at or after D while the lock is still held.
+Emit it for this case only on expiry with that same wait outstanding.
+In the control require `proposal-acquired` after rollback and before D.
+Git exit or intent to write alone proves neither.
+Keep timestamped barrier and release evidence. Missed synchronization,
+startup errors or driver kills outside the crash cases invalidate the run.
 Require CLI exit by T + 18 s including shutdown and scheduling allowance
-even with Git or storage blocked. This allowance never extends D.
+even with Git or the lock blocked. This allowance never extends D.
 
 Capture exit and streams first, then reopen independently before restart
 or repair. Require empty stdout, one exact task witness, quiescence and
@@ -136,38 +193,65 @@ revision and pinned Engine.
 | Case | Exit | Stderr | State | All `attempt_observations` rows |
 | --- | --- | --- | --- | --- |
 | Blocked Git or final write | 1 | `harness: execution unavailable` plus newline | `claimed` | `(offline-m0, wall-timeout)` |
-| Stalled sync | 1 | Same refusal | `claimed` | None |
 | Control | 0 | Empty | `succeeded` | None |
+| Delayed Engine failure | 1 | Same refusal | `failed` | None |
+| Delayed Judge rejection | 1 | Same refusal | `failed` | `(offline-m0, judge-rejection)` |
 
-On first run require no attestation in the three expiry cases. Require
-one matching durable attestation in the control with a post-commit
-reading strictly before its sealed deadline.
-Repeat each case on the spent epoch with writable storage. Require refusal,
-no second dispatch and unchanged evidence except for stalled sync. There,
-the proposal may or may not survive. Require the same claim, no attestation
-and exactly `(offline-m0, indeterminate)` on first recovery. Repeat to
-verify stable refusal and evidence. Never reconstruct a lost timeout.
+Only the control has an attestation. Require one exact durable pair and
+`0 <= confirmed_ns < deadline_ns` matching the sealed epoch budget.
+Repeat each case on the spent epoch with writable storage. Require exit 1,
+empty stdout, exact refusal stderr, no second dispatch and unchanged evidence.
 
-### Interruption before confirmation
+### Red-first delayed writes
 
-On each OS use a fresh control fixture. Identify every process and thread
-able to decide or write, including delegated writers. Externally stop the
-Controller and all such actors at successful provisional commit return,
-before any deciding read or notification can race ahead. For example, use
-a native execution breakpoint on the real commit return path with peers
-already stopped. Capture timestamped evidence of complete coverage, the
-commit, successful return and stopped instructions before T + 10 s.
-While stopped, independently read the matching committed proposal, the
-single bound `claimed` row, no attestation and no observations. A poll,
-sleep or missing attestation alone cannot establish the interruption
-point. No test branch, patched result, substitute clock or database edit.
+Run two independent regressions on each OS. Use the pinned Engine with
+a known nonzero exit, then a zero exit with an allowed unformatted edit
+rejected by real Rustfmt. Pause at `engine-write` or `judge-write` on
+entry to the corresponding store method before any SQL. Reach it shortly
+before D by delaying Engine return or the post-Rustfmt Git return. Require
+the exact cause already latched before D. Keep the worker paused through
+a Supervisor poll at or after D (`write-delayed`), then release promptly
+within the evidence budget. Require the same cause throughout and the
+rows above. Collect the full sequence even on red. With observation and
+barriers alone the old code must expose the missing latch and wrong timeout
+for each path. Require both to pass after repair. Setup failures never count.
 
-Only in this crash case terminate all stopped processes without resuming
-any. Record abnormal exits and streams, verify quiescence and one
-exact task witness, then independently reopen before recovery and require
-the same database evidence. Run the identical CLI on the spent epoch
-with writable storage. Require exit 1, empty stdout and the exact refusal
-stderr above. Independently reopen and require the same `claimed` row,
-no attestation and exactly `(offline-m0, indeterminate)` in observations.
-Repeat once more and require identical refusal and unchanged evidence.
-Neither restart may dispatch again.
+### Clock and ordering
+
+After the real proposal commit, drive the first guarded confirmation at
+D − 1 ns, D and D + 1 ns in separate tests, including a late timer. Require
+attested success at D − 1 ns even if recording finishes after D. At and
+after D keep the claim and record wall timeout after cleanup. Check both
+failures first observed at or after D also lose to expiry.
+
+Use `proptest` 1.12.0 on Supervisor state sequences. Compare every prefix
+with an independent first-cause rule, including active command and inactivity
+limits, ties, late callbacks and irrevocable decisions. Also run a small
+seeded simulation interleaving worker and Supervisor steps in per-thread
+order. Always include both failure → write blocked → expiry poll → write
+return schedules and the reverse winner. Compare the actual cause at write
+entry and after every step, even when both outcomes refuse. Report seed and
+ordered steps for exact replay. Require detection of moving either latch
+after its write so expiry wins incorrectly.
+
+### Crash and restart
+
+On **each** OS kill at least 100 real Controller processes in fresh control
+fixtures, distributing kills across all four barriers. Pause immediately
+before proposal commit (`proposal-commit`), after successful commit return
+before confirmation (`proposal-returned`), after timely confirmation before
+attestation (`decided`) and after durable attestation before CLI return
+(`attested`). Kill while paused. Count only confirmed abnormal exits at
+the intended barrier. At `proposal-returned` independently verify the
+committed proposal and unheld claim while paused. Capture events, streams,
+quiescence and one exact task witness. Independently reopen before recovery
+and after each restart.
+
+Require the single bound claim, no observations and no attestation in the
+first three cases, with a matching proposal only in the second and third.
+For the fourth require the control's exact attested success, including
+timing. Restart the identical CLI twice on the spent epoch with writable
+storage. Each must refuse exactly as above without another dispatch. First
+recovery adds only `(offline-m0, indeterminate)` to an unresolved claim.
+Preserve attested success unchanged. Second recovery changes nothing.
+No restart may infer a decision or accept success without durable timing.
