@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 pub(crate) struct Worktree {
+    lifecycle: crate::lifecycle::Lifecycle,
     pub(crate) path: PathBuf,
     pub(crate) revision: String,
     pub(crate) base_revision: String,
@@ -14,6 +15,7 @@ pub(crate) struct Worktree {
 }
 
 struct Git<'a> {
+    lifecycle: &'a crate::lifecycle::Lifecycle,
     executable: &'a Path,
     home: &'a Path,
     temp: &'a Path,
@@ -52,11 +54,13 @@ impl Git<'_> {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        let output = command.output()?;
-        if !output.status.success() {
-            return Err(invalid("private Git command refused"));
-        }
-        Ok(output.stdout)
+        let stage = self.lifecycle.stage(std::time::Duration::MAX)?;
+        #[cfg(windows)]
+        let output = crate::native_launch::git(&command, &stage)?;
+        #[cfg(target_os = "linux")]
+        let output = linux_git(command, &stage)?;
+        stage.check()?;
+        Ok(output)
     }
 
     fn text(&self, directory: &Path, arguments: &[&str]) -> io::Result<String> {
@@ -115,12 +119,43 @@ impl Git<'_> {
     }
 }
 
+pub(super) fn drain(reader: impl io::Read) -> io::Result<Vec<u8>> {
+    use io::Read;
+    let mut bytes = Vec::new();
+    if reader.take(MAX_FIXTURE_BYTES + 1).read_to_end(&mut bytes)?
+        > usize::try_from(MAX_FIXTURE_BYTES).map_err(io::Error::other)?
+    {
+        return Err(invalid("Git output exceeded its bound"));
+    }
+    Ok(bytes)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_git(mut command: Command, stage: &crate::lifecycle::Stage<'_>) -> io::Result<Vec<u8>> {
+    let (reader, writer) = io::pipe()?;
+    command.stdout(writer);
+    let child = stage
+        .run
+        .launch(None, || harness_os::LinuxProcess::spawn(&mut command))?;
+    drop(command);
+    let bytes = drain(reader)?;
+    while !child.exited()? || crate::linux_launch::live_group(child.group_id()?)? {
+        stage.check()?;
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    if !stage.run.quiet(child)?.reap()?.success() {
+        return Err(invalid("private Git command refused"));
+    }
+    Ok(bytes)
+}
+
 pub(crate) fn prepare(
     root: &Path,
     seed: &Path,
     git: &Path,
     home: &Path,
     temp: &Path,
+    lifecycle: &crate::lifecycle::Lifecycle,
 ) -> io::Result<Worktree> {
     let root = ordinary_directory(root)?;
     let seed = expected_directory(seed, &root, "repo")?;
@@ -135,6 +170,7 @@ pub(crate) fn prepare(
     }
     let executable = tool_path(git)?;
     let client = Git {
+        lifecycle,
         executable: &executable,
         home: &home,
         temp: &temp,
@@ -149,17 +185,11 @@ pub(crate) fn prepare(
     let index_before = optional_bytes(&index_path)?;
     client.clean(&seed)?;
 
-    client.run(
-        &seed,
-        &[
-            OsStr::new("worktree"),
-            OsStr::new("add"),
-            OsStr::new("--detach"),
-            OsStr::new("--"),
-            destination.as_os_str(),
-            OsStr::new(&revision),
-        ],
-    )?;
+    let mut args = ["worktree", "add", "--detach", "--"]
+        .map(OsStr::new)
+        .to_vec();
+    args.extend([destination.as_os_str(), OsStr::new(&revision)]);
+    client.run(&seed, &args)?;
     let path = ordinary_directory(&destination)?;
     client.verify_metadata(&path, &common)?;
     client.clean(&path)?;
@@ -177,6 +207,7 @@ pub(crate) fn prepare(
         .map(|witness| Capture::seal(&client, &path, &seed, &home, witness))
         .transpose()?;
     Ok(Worktree {
+        lifecycle: lifecycle.clone(),
         path,
         base_revision: revision.clone(),
         revision,
@@ -324,6 +355,7 @@ pub(crate) fn verify_frozen(
     temp: &Path,
 ) -> io::Result<()> {
     let client = Git {
+        lifecycle: &target.lifecycle,
         executable: git,
         home,
         temp,
@@ -511,6 +543,7 @@ pub(crate) fn replay_candidate(
     let bytes = capture.take_witness(&source.path, home)?;
     let base_revision = &source.base_revision;
     let client = Git {
+        lifecycle: &source.lifecycle,
         executable: git,
         home,
         temp,
@@ -538,6 +571,7 @@ pub(crate) fn replay_candidate(
     fs::write(&file, &bytes)?;
     let revision = commit_witness(&client, &path, capture.witness, base_revision, &bytes)?;
     Ok(Worktree {
+        lifecycle: source.lifecycle.clone(),
         path,
         revision,
         base_revision: base_revision.clone(),
