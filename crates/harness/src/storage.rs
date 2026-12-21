@@ -72,9 +72,15 @@ impl HoldReason {
     }
 }
 
+enum Access {
+    Legacy,
+    Bound(Instant),
+    Recovery,
+}
+
 pub(crate) struct Store {
     connection: Connection,
-    wall: Option<Instant>,
+    access: Access,
 }
 
 impl Store {
@@ -84,7 +90,7 @@ impl Store {
 
     pub(crate) fn open_existing(path: &Path, epoch: &str) -> Result<Self> {
         use rusqlite::OpenFlags;
-        let connection = Connection::open_with_flags(
+        let mut connection = Connection::open_with_flags(
             path,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
@@ -97,24 +103,24 @@ impl Store {
         if mode != "wal" || durability != 2 {
             return Err(Error::InvalidQuery);
         }
-        match shape(&connection)? {
-            (3, 2) => verify_base(&connection)?,
-            (4, 5) => {
-                verify_extended(&connection)?;
-                connection.query_row("SELECT 1 FROM run_epoch WHERE epoch=?1", [epoch], |_| {
-                    Ok(())
-                })?;
-            }
-            _ => return Err(Error::InvalidQuery),
-        }
+        migrate(&mut connection, Some(epoch))?;
         Ok(Self {
             connection,
-            wall: None,
+            access: Access::Recovery,
         })
     }
 
+    fn wall(&self) -> Result<Option<Instant>> {
+        match self.access {
+            Access::Legacy => Ok(None),
+            Access::Bound(wall) => Ok(Some(wall)),
+            Access::Recovery => Err(Error::InvalidQuery),
+        }
+    }
+
     fn operation(&mut self) -> Result<rusqlite::Transaction<'_>> {
-        if let Some(wall) = self.wall {
+        let deadline = self.wall()?;
+        if let Some(wall) = deadline {
             let left = wall
                 .checked_duration_since(Instant::now())
                 .ok_or(Error::InvalidQuery)?;
@@ -124,13 +130,16 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        check_wall(self.wall)?;
+        check_wall(deadline)?;
         Ok(tx)
     }
 
     pub(crate) fn bind(&mut self, epoch: &str, deadline: i64, wall: Instant) -> Result<()> {
-        self.wall = Some(wall);
-        let wall = self.wall;
+        if !matches!(self.access, Access::Legacy) {
+            return Err(Error::InvalidQuery);
+        }
+        self.access = Access::Bound(wall);
+        let wall = self.wall()?;
         let transaction = self.operation()?;
         for schema in [EPOCH, PROPOSALS, ATTESTATIONS] {
             transaction.execute_batch(schema)?;
@@ -151,7 +160,7 @@ impl Store {
         epoch: &str,
         revision: &str,
     ) -> Result<Proposal> {
-        let wall = self.wall;
+        let wall = self.wall()?;
         let transaction = self.operation()?;
         let commit_id = transaction.query_row(
             "INSERT INTO attempt_proposals (id, epoch, commit_id, revision, result)
@@ -175,6 +184,9 @@ impl Store {
         confirmed: i64,
         deadline: i64,
     ) -> Result<()> {
+        if !matches!(self.access, Access::Bound(_)) {
+            return Err(Error::InvalidQuery);
+        }
         self.connection.busy_timeout(Duration::from_secs(2))?;
         let transaction = self
             .connection
@@ -200,7 +212,7 @@ impl Store {
     fn configure(mut connection: Connection) -> Result<Self> {
         connection.pragma_update(None, "foreign_keys", "ON")?;
         connection.pragma_update(None, "synchronous", "FULL")?;
-        migrate(&mut connection)?;
+        migrate(&mut connection, None)?;
         let mode: String =
             connection.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
         let durability: i64 =
@@ -210,7 +222,7 @@ impl Store {
         }
         Ok(Self {
             connection,
-            wall: None,
+            access: Access::Legacy,
         })
     }
 
@@ -221,7 +233,7 @@ impl Store {
         worktree: &str,
         engine: &str,
     ) -> Result<bool> {
-        let wall = self.wall;
+        let wall = self.wall()?;
         let transaction = self.operation()?;
         let changed = transaction.execute(
             "INSERT INTO attempts (id, task, worktree, engine, state)
@@ -234,7 +246,7 @@ impl Store {
     }
 
     pub(crate) fn claim(&mut self, attempt: &str) -> Result<Claim> {
-        let wall = self.wall;
+        let wall = self.wall()?;
         let transaction = self.operation()?;
         let changed = transaction.execute(
             "UPDATE attempts SET state = 'claimed' WHERE id = ?1 AND state = 'ready'",
@@ -253,19 +265,6 @@ impl Store {
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if shape(&transaction)? == (4, 5) {
-            transaction.execute(
-                "UPDATE attempts SET state='claimed' WHERE id=?1 AND state='succeeded'
-                AND (EXISTS (SELECT 1 FROM attempt_observations WHERE id=?1)
-                OR NOT EXISTS (
-                    SELECT 1 FROM attempt_attestations a
-                    JOIN attempt_proposals p USING(epoch,id,commit_id)
-                    JOIN run_epoch e USING(epoch,deadline_ns)
-                    WHERE a.id=?1 AND a.confirmed_ns>=0 AND a.confirmed_ns<e.deadline_ns
-                    AND p.result='accepted'))",
-                [attempt],
-            )?;
-        }
         let changed = transaction.execute(
             "INSERT INTO attempt_observations (id, reason)
              SELECT id, ?2 FROM attempts WHERE id = ?1 AND state = 'claimed'
@@ -277,7 +276,7 @@ impl Store {
     }
 
     pub(crate) fn reject_judge(&mut self, attempt: &str) -> Result<()> {
-        let wall = self.wall;
+        let wall = self.wall()?;
         let transaction = self.operation()?;
         let recorded = transaction.execute(
             "INSERT INTO attempt_observations (id, reason)
@@ -298,12 +297,17 @@ impl Store {
     }
 
     pub(crate) fn finish(&mut self, attempt: &str, good: bool) -> Result<bool> {
-        if good && shape(&self.connection)? != (3, 2) {
-            return Err(Error::InvalidQuery);
-        }
-        let state = if good { "succeeded" } else { "failed" };
-        let wall = self.wall;
+        let wall = self.wall()?;
         let transaction = self.operation()?;
+        let state = if good {
+            if wall.is_some() || shape(&transaction)? != (3, 2) {
+                return Err(Error::InvalidQuery);
+            }
+            verify_base(&transaction)?;
+            "succeeded"
+        } else {
+            "failed"
+        };
         let changed = transaction.execute(
             "UPDATE attempts SET state = ?2 WHERE id = ?1 AND state = 'claimed'
              AND NOT EXISTS (SELECT 1 FROM attempt_observations WHERE id = ?1)",
@@ -322,27 +326,52 @@ fn check_wall(wall: Option<Instant>) -> Result<()> {
     Ok(())
 }
 
-fn migrate(connection: &mut Connection) -> Result<()> {
+fn migrate(connection: &mut Connection, epoch: Option<&str>) -> Result<()> {
     let migration = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let (version, objects) = shape(&migration)?;
     match (version, objects) {
-        (0, 0) => migration.execute_batch(SCHEMA)?,
+        (0, 0) if epoch.is_none() => migration.execute_batch(SCHEMA)?,
         (1, 1) => require_schema(&migration, "attempts", SCHEMA)?,
         (2, 2) => {
             require_schema(&migration, "attempts", SCHEMA)?;
             require_schema(&migration, "attempt_observations", OBSERVATIONS_SCHEMA)?;
-            migration
-                .execute_batch("ALTER TABLE attempt_observations RENAME TO old_observations")?;
         }
-        (3, 2) => {
-            verify_base(&migration)?;
-            return migration.commit();
-        }
+        (3, 2) => verify_base(&migration)?,
         (4, 5) => {
             verify_extended(&migration)?;
+            if let Some(epoch) = epoch {
+                migration.query_row(
+                    "SELECT 1 FROM run_epoch e WHERE e.epoch=?1 AND NOT EXISTS (
+                     SELECT 1 FROM attempts t WHERE t.state='succeeded' AND (
+                        EXISTS (SELECT 1 FROM attempt_observations WHERE id=t.id)
+                        OR NOT EXISTS (
+                            SELECT 1 FROM attempt_attestations a
+                            JOIN attempt_proposals p USING(epoch,id,commit_id)
+                            WHERE a.id=t.id AND a.epoch=e.epoch AND a.deadline_ns=e.deadline_ns
+                            AND a.confirmed_ns>=0 AND a.confirmed_ns<e.deadline_ns
+                            AND p.result='accepted')))",
+                    [epoch],
+                    |_| Ok(()),
+                )?;
+            }
             return migration.commit();
         }
         _ => return Err(Error::InvalidQuery),
+    }
+    if epoch.is_some()
+        && migration.query_row(
+            "SELECT EXISTS(SELECT 1 FROM attempts WHERE state='succeeded')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?
+    {
+        return Err(Error::InvalidQuery);
+    }
+    if version == 3 {
+        return migration.commit();
+    }
+    if version == 2 {
+        migration.execute_batch("ALTER TABLE attempt_observations RENAME TO old_observations")?;
     }
     migration.execute_batch(POLICY_OBSERVATIONS_SCHEMA)?;
     if version == 2 {

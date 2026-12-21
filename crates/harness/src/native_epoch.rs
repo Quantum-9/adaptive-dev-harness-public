@@ -3,12 +3,11 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::Path;
 
-const FILE_SHARE_READ_WRITE: u32 = 3;
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 const FILE_FLAG_WRITE_THROUGH: u32 = 0x8000_0000;
 
 pub(super) struct NativeEpoch {
-    file: File,
+    pub(super) file: File,
 }
 
 impl NativeEpoch {
@@ -16,7 +15,7 @@ impl NativeEpoch {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
-            .share_mode(FILE_SHARE_READ_WRITE)
+            .share_mode(0)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_WRITE_THROUGH)
             .open(root.join("native-epoch.slot"))?;
         crate::native_acl::ensure_private(&file, false)?;

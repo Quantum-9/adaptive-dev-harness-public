@@ -11,7 +11,7 @@ pub(super) struct Reservation {
     pub(super) epoch: String,
     pub(super) db: PathBuf,
     #[cfg(windows)]
-    _slot: crate::native_epoch::NativeEpoch,
+    pub(super) slot: crate::native_epoch::NativeEpoch,
     #[cfg(windows)]
     pub(super) boundary: crate::native_boundary::NativeBoundary,
     #[cfg(target_os = "linux")]
@@ -29,7 +29,7 @@ impl Reservation {
             Self {
                 epoch: id.to_owned(),
                 db: boundary.root.join("attempts.sqlite3"),
-                _slot: slot,
+                slot,
                 boundary,
             },
             fresh,
