@@ -16,6 +16,12 @@ pub(crate) enum Claim {
     Unavailable,
 }
 
+#[cfg(test)]
+pub(crate) enum HoldReason {
+    WallTimeout,
+    Indeterminate,
+}
+
 pub(crate) struct Store {
     connection: Connection,
 }
@@ -68,6 +74,11 @@ impl Store {
         } else {
             Claim::Unavailable
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_hold(&mut self, _attempt: &str, _reason: HoldReason) -> Result<bool> {
+        self.connection.query_row("SELECT 0", [], |row| row.get(0))
     }
 
     pub(crate) fn finish(&mut self, attempt: &str, good: bool) -> Result<bool> {
