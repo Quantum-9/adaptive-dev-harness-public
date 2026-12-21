@@ -53,7 +53,18 @@ gate name:
 m0-acceptance:
     @sh scripts/m0-acceptance-prepare.sh
 
-ci-offline snapshot: (gate "shellcheck") (gate "shfmt") (gate "actionlint") (m0-offline-deny snapshot) (gate "fmt") (gate "clippy") m0-acceptance shell-tests proofs (shell-case "m0_judge_wiring") no-skips
+ci-offline snapshot: (check-offline snapshot) shell-tests (m0-offline-proofs snapshot) (shell-case "m0_judge_wiring") m0-offline-hook-routing no-skips
+
+check-offline snapshot: (gate "shellcheck") (gate "shfmt") (gate "actionlint") (m0-offline-deny snapshot) (gate "fmt") (gate "clippy") m0-acceptance
+
+[positional-arguments]
+[private]
+m0-offline-proofs snapshot:
+    @sh tests/proof/run.sh --offline-snapshot "$1"
+
+[private]
+m0-offline-hook-routing:
+    @sh tests/shell/m0_offline_hook_test.sh "$PWD/.githooks/pre-push"
 
 [positional-arguments]
 [private]

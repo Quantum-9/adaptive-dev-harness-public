@@ -6,6 +6,18 @@ unset GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_CONFIG GIT_CONFIG_COUN
 
 hooks_failed=0
 hooks_done=
+
+offline_snapshot=
+case $# in
+0) ;;
+1)
+	case $1 in
+	/*) offline_snapshot=$1 ;;
+	*) exit 2 ;;
+	esac
+	;;
+*) exit 2 ;;
+esac
 hooks_tmp=
 hooks_finish() {
 	hooks_status=$?
@@ -187,7 +199,7 @@ for hooks_line_ending in lf crlf; do
 	fi
 done
 
-if ! git push -q "$hooks_tmp/remote.git" HEAD:refs/heads/proof >"$hooks_tmp/out" 2>&1; then
+if ! ADH_OFFLINE_PROOF_ROOT=${offline_snapshot:+"$hooks_tmp"} ADH_CI_OFFLINE_SNAPSHOT=$offline_snapshot git push -q "$hooks_tmp/remote.git" HEAD:refs/heads/proof >"$hooks_tmp/out" 2>&1; then
 	hooks_fail pre_push_runs_check "the push was rejected"
 elif grep -q '^pass deny$' "$hooks_tmp/out" && grep -q '^pass nextest$' "$hooks_tmp/out"; then
 	printf 'ok pre_push_runs_check\n'
@@ -206,7 +218,7 @@ if ! git commit -q --allow-empty -m 'Mark the clean baseline' -m 'Why: step 14 b
 	hooks_fail "$hooks_case" "the baseline commit was rejected"
 elif ! hooks_base=$(git rev-parse HEAD); then
 	hooks_fail "$hooks_case" "cannot read the baseline commit"
-elif ! git push -q "$hooks_remote" HEAD:refs/heads/step14-smoke >"$hooks_tmp/out" 2>&1; then
+elif ! ADH_OFFLINE_PROOF_ROOT=${offline_snapshot:+"$hooks_tmp"} ADH_CI_OFFLINE_SNAPSHOT=$offline_snapshot git push -q "$hooks_remote" HEAD:refs/heads/step14-smoke >"$hooks_tmp/out" 2>&1; then
 	hooks_fail "$hooks_case" "the baseline push was rejected"
 elif ! hooks_dest=$(git -C "$hooks_remote" rev-parse --verify -q refs/heads/step14-smoke); then
 	hooks_fail "$hooks_case" "the destination ref is missing"
@@ -303,7 +315,7 @@ else
 		hooks_fail "$hooks_case" "cannot read the branch tip"
 	elif [ "$hooks_tip" = "$hooks_base" ]; then
 		hooks_fail "$hooks_case" "the commit did not advance the branch"
-	elif git push -q "$hooks_remote" HEAD:refs/heads/step14-smoke >"$hooks_tmp/out" 2>&1; then
+	elif ADH_OFFLINE_PROOF_ROOT=${offline_snapshot:+"$hooks_tmp"} ADH_CI_OFFLINE_SNAPSHOT=$offline_snapshot git push -q "$hooks_remote" HEAD:refs/heads/step14-smoke >"$hooks_tmp/out" 2>&1; then
 		hooks_fail "$hooks_case" "the push was accepted"
 	elif ! hooks_dest=$(git -C "$hooks_remote" rev-parse --verify -q refs/heads/step14-smoke); then
 		hooks_fail "$hooks_case" "the destination ref is missing"

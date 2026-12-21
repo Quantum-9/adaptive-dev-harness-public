@@ -1,3 +1,43 @@
 #!/bin/sh
 set -eu
+
+offline_root=${ADH_OFFLINE_PROOF_ROOT:-}
+if [ -n "$offline_root" ] && [ "$#" -eq 2 ] &&
+	[ "$1" = "$offline_root/remote.git" ] && [ "$2" = "$offline_root/remote.git" ]; then
+	refuse() {
+		printf 'offline pre-push: %s\n' "$1" >&2
+		exit 1
+	}
+
+	platform=$(uname -s) || refuse 'cannot determine cleanroom platform'
+	[ "$platform" = Linux ] || refuse 'requires the disposable Linux cleanroom'
+	parent=$(CDPATH='' cd -P -- "${TMPDIR:-/tmp}" && pwd -P) || refuse 'private temp parent unavailable'
+	case $offline_root in
+	"$parent"/tmp.*) ;;
+	*) refuse 'not a private proof scratch directory' ;;
+	esac
+	[ "${offline_root%/*}" = "$parent" ] || refuse 'not an immediate scratch child'
+	root_path=$(CDPATH='' cd -P -- "$offline_root" && pwd -P) || refuse 'cannot resolve proof root'
+	[ "$root_path" = "$offline_root" ] ||
+		refuse 'noncanonical proof root'
+	owner=$(id -u) || refuse 'cannot identify scratch owner'
+	root_identity=$(stat -c '%u:%a' -- "$offline_root") || refuse 'cannot inspect proof root ownership'
+	[ "$root_identity" = "$owner:700" ] || refuse 'proof root is not private'
+	worktree=$(pwd -P) || refuse 'cannot resolve proof worktree'
+	[ "$worktree" = "$offline_root/ws" ] && [ ! -L "$offline_root/ws" ] ||
+		refuse 'wrong proof worktree'
+	[ -d "$offline_root/remote.git" ] && [ ! -L "$offline_root/remote.git" ] ||
+		refuse 'proof bare repository is not a local ordinary directory'
+	bare=$(env -i PATH="$PATH" LC_ALL=C GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git -C "$offline_root/remote.git" rev-parse --is-bare-repository) ||
+		refuse 'cannot verify the local proof repository'
+	[ "$bare" = true ] || refuse 'proof destination is not bare'
+	snapshot=${ADH_CI_OFFLINE_SNAPSHOT:-}
+	case $snapshot in
+	/*) ;;
+	*) refuse 'missing absolute pinned snapshot' ;;
+	esac
+	[ -f "$snapshot" ] && [ ! -L "$snapshot" ] || refuse 'pinned snapshot is not a regular file'
+	exec just check-offline "$snapshot"
+fi
+
 exec just check

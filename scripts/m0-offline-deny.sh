@@ -69,3 +69,4 @@ registry=/home/agent/.cargo/registry
 ln -s -- "$registry" "$cargo_home/registry"
 printf 'offline-ci: verified RustSec snapshot %s (offline evidence only)\n' "$head"
 CARGO_HOME=$cargo_home cargo deny --offline --locked check -D warnings
+printf 'pass deny\n'

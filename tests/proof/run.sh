@@ -15,6 +15,19 @@ esac
 runner_tmp=$(mktemp -d "$temp_base/proofs.XXXXXXXX")
 trap 'rm -rf "$runner_tmp"' EXIT
 
+offline_snapshot=
+case $# in
+0) ;;
+2)
+	[ "$1" = --offline-snapshot ] || exit 2
+	case $2 in
+	/*) offline_snapshot=$2 ;;
+	*) exit 2 ;;
+	esac
+	;;
+*) exit 2 ;;
+esac
+
 parts='status tracked untracked ignored index HEAD refs config'
 
 snapshot_part() {
@@ -84,7 +97,11 @@ for proof in panic_safety hooks containment; do
 	snapshot "$before"
 	if ! (
 		cd "$proof_work" || exit 1
-		sh "$proof_dir/$proof.sh"
+		if [ "$proof" = hooks ] && [ -n "$offline_snapshot" ]; then
+			sh "$proof_dir/$proof.sh" "$offline_snapshot"
+		else
+			sh "$proof_dir/$proof.sh"
+		fi
 	); then
 		proof_failed=yes
 	fi
