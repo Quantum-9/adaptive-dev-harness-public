@@ -42,7 +42,18 @@ pub(crate) struct Store {
 
 impl Store {
     pub(crate) fn open(path: &Path) -> Result<Self> {
-        let mut connection = Connection::open(path)?;
+        Self::configure(Connection::open(path)?)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn open_existing(path: &Path) -> Result<Self> {
+        Self::configure(Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )?)
+    }
+
+    fn configure(mut connection: Connection) -> Result<Self> {
         connection.pragma_update(None, "foreign_keys", "ON")?;
         connection.pragma_update(None, "synchronous", "FULL")?;
         migrate(&mut connection)?;
