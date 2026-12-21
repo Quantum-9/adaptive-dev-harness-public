@@ -52,3 +52,10 @@ gate name:
 [private]
 m0-acceptance:
     @sh scripts/m0-acceptance-prepare.sh
+
+ci-offline snapshot: (gate "shellcheck") (gate "shfmt") (gate "actionlint") (m0-offline-deny snapshot) (gate "fmt") (gate "clippy") m0-acceptance shell-tests proofs (shell-case "m0_judge_wiring") no-skips
+
+[positional-arguments]
+[private]
+m0-offline-deny snapshot:
+    @sh scripts/m0-offline-deny.sh "$1"
