@@ -138,9 +138,135 @@ fn storage_initializes_versioned_wal_schema() -> TestResult {
     let _store = Store::open(&path)?;
     let inspector = Connection::open(&path)?;
     let version: i64 = inspector.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    assert_eq!(version, 1, "M0_STORAGE_SCHEMA_VERSION_MISSING");
+    assert_eq!(version, 2, "M0_STORAGE_SCHEMA_VERSION_MISSING");
     let journal: String = inspector.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
     assert_eq!(journal, "wal");
+    Ok(())
+}
+
+use super::storage::HoldReason;
+
+#[test]
+fn storage_persists_the_first_timeout_hold_and_blocks_ordinary_completion() -> TestResult {
+    let scratch = Scratch::new()?;
+    let path = scratch.db_path();
+    let mut store = Store::open(&path)?;
+    assert!(store.authorize("timed", "inert task", "worktree", "fake-engine")?);
+    assert_eq!(store.claim("timed")?, Claim::Granted);
+    assert!(
+        store.record_hold("timed", HoldReason::WallTimeout)?,
+        "M0_DURABLE_HOLD_MISSING"
+    );
+    assert!(!store.record_hold("timed", HoldReason::Indeterminate)?);
+    assert!(!store.finish("timed", true)?);
+    drop(store);
+
+    let mut reopened = Store::open(&path)?;
+    assert_eq!(reopened.claim("timed")?, Claim::Unavailable);
+    assert!(!reopened.finish("timed", false)?);
+    assert!(!reopened.record_hold("timed", HoldReason::WallTimeout)?);
+    let reader = Connection::open(&path)?;
+    let observed = reader.query_row(
+        "SELECT attempts.state, o.reason, (SELECT count(*) FROM attempt_observations)
+        FROM attempts JOIN attempt_observations AS o ON o.id = attempts.id WHERE attempts.id = 'timed'",
+        [],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)?)),
+    )?;
+    assert_eq!(
+        observed,
+        ("claimed".to_owned(), "wall-timeout".to_owned(), 1)
+    );
+    Ok(())
+}
+
+#[test]
+fn storage_holds_only_claimed_attempts_and_preserves_an_indeterminate_result() -> TestResult {
+    let scratch = Scratch::new()?;
+    let path = scratch.db_path();
+    let mut store = Store::open(&path)?;
+    assert!(!store.record_hold("unknown", HoldReason::Indeterminate)?);
+    assert!(store.authorize("ready", "inert task", "worktree", "fake-engine")?);
+    assert!(!store.record_hold("ready", HoldReason::Indeterminate)?);
+    assert!(store.authorize("terminal", "inert task", "worktree", "fake-engine")?);
+    assert_eq!(store.claim("terminal")?, Claim::Granted);
+    assert!(store.finish("terminal", false)?);
+    assert!(!store.record_hold("terminal", HoldReason::Indeterminate)?);
+    assert!(store.authorize("uncertain", "inert task", "worktree", "fake-engine")?);
+    assert_eq!(store.claim("uncertain")?, Claim::Granted);
+    assert!(
+        store.record_hold("uncertain", HoldReason::Indeterminate)?,
+        "M0_DURABLE_HOLD_MISSING"
+    );
+    assert!(!store.record_hold("uncertain", HoldReason::WallTimeout)?);
+    drop(store);
+    let reader = Connection::open(&path)?;
+    let observed = reader.query_row(
+        "SELECT id, reason, (SELECT count(*) FROM attempt_observations) FROM attempt_observations",
+        [],
+        |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        },
+    )?;
+    assert_eq!(
+        observed,
+        ("uncertain".to_owned(), "indeterminate".to_owned(), 1)
+    );
+    Ok(())
+}
+
+#[test]
+fn storage_migrates_legacy_claims_to_v2_without_reissuing_them() -> TestResult {
+    let scratch = Scratch::new()?;
+    let path = scratch.db_path();
+    let legacy = Connection::open(&path)?;
+    legacy.execute_batch(
+        "CREATE TABLE attempts (
+    id TEXT PRIMARY KEY NOT NULL,
+    task TEXT NOT NULL,
+    worktree TEXT NOT NULL,
+    engine TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('ready', 'claimed', 'succeeded', 'failed'))
+) STRICT;
+        INSERT INTO attempts VALUES ('legacy', 'inert task', 'legacy-tree', 'fake-engine', 'claimed');
+        PRAGMA user_version = 1;",
+    )?;
+    drop(legacy);
+
+    let mut store = Store::open(&path)?;
+    let reader = Connection::open(&path)?;
+    let version: i64 = reader.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    assert_eq!(version, 2, "M0_SCHEMA_V2_MIGRATION_MISSING");
+    assert_eq!(store.claim("legacy")?, Claim::Unavailable);
+    let observed = reader.query_row(
+        "SELECT state, task, worktree, engine FROM attempts WHERE id = 'legacy'",
+        [],
+        |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        },
+    )?;
+    assert_eq!(
+        observed,
+        (
+            "claimed".to_owned(),
+            "inert task".to_owned(),
+            "legacy-tree".to_owned(),
+            "fake-engine".to_owned()
+        )
+    );
+    let observations: i64 =
+        reader.query_row("SELECT count(*) FROM attempt_observations", [], |row| {
+            row.get(0)
+        })?;
+    assert_eq!(observations, 0, "migration must not invent an observation");
     Ok(())
 }
 
