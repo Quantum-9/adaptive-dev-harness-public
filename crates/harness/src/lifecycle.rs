@@ -1,72 +1,169 @@
 use super::timeout_policy::{Deadline, Policy};
+use crate::reservation::Reservation;
+use crate::supervisor::{Family, Process, State};
 use std::fmt;
 use std::io;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+#[derive(Clone)]
 pub(super) struct Lifecycle {
     started: Instant,
-    policy: Policy,
+    pub(super) policy: Policy,
+    state: Arc<Mutex<State>>,
 }
 
 impl Lifecycle {
     pub(super) fn begin() -> io::Result<Self> {
         let started = Instant::now();
+        let policy = Policy::sealed()?;
+        let wall = started
+            .checked_add(policy.wall)
+            .ok_or(io::ErrorKind::InvalidInput)?;
         Ok(Self {
             started,
-            policy: Policy::sealed()?,
+            policy,
+            state: Arc::new(Mutex::new(State::new(wall))),
         })
+    }
+
+    pub(super) fn state(&self) -> MutexGuard<'_, State> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     pub(super) fn remaining(&self) -> io::Result<Duration> {
-        self.policy
-            .wall
-            .checked_sub(self.started.elapsed())
-            .filter(|remaining| !remaining.is_zero())
-            .ok_or_else(|| expired(Deadline::Wall))
+        self.state().remaining(Instant::now())
     }
 
-    pub(super) fn engine_policy(&self) -> io::Result<Policy> {
-        Ok(Policy {
-            wall: self.remaining()?,
-            ..self.policy
-        })
+    pub(super) fn claim(&self, reservation: Arc<Reservation>) -> io::Result<()> {
+        let mut state = self.state();
+        state.remaining(Instant::now())?;
+        state.claim = Some(reservation);
+        Ok(())
+    }
+
+    pub(super) fn wall(&self) -> Instant {
+        self.state().wall.0
+    }
+
+    pub(super) fn deadline_ns(&self) -> io::Result<i64> {
+        i64::try_from(self.policy.wall.as_nanos()).map_err(io::Error::other)
+    }
+
+    #[inline(never)]
+    pub(super) fn confirm(&self) -> io::Result<i64> {
+        let now = Instant::now();
+        let mut state = self.state();
+        state.remaining(now)?;
+        if state.family.is_some() || state.launching {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        state.decision = Some(now);
+        i64::try_from(now.duration_since(self.started).as_nanos()).map_err(io::Error::other)
+    }
+
+    pub(super) fn launch(
+        &self,
+        stop: Option<PathBuf>,
+        spawn: impl FnOnce() -> io::Result<Process>,
+    ) -> io::Result<Arc<Process>> {
+        {
+            let mut state = self.state();
+            state.remaining(Instant::now())?;
+            if state.family.is_some() || state.launching {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            state.launching = true;
+        }
+        let result = spawn();
+        let mut state = self.state();
+        state.launching = false;
+        let child = Arc::new(result?);
+        state.family = Some(Family {
+            child: Arc::clone(&child),
+            stop,
+            #[cfg(target_os = "linux")]
+            domain: None,
+        });
+        state.remaining(Instant::now())?;
+        Ok(child)
+    }
+
+    pub(super) fn quiet(&self, child: Arc<Process>) -> io::Result<Process> {
+        let mut state = self.state();
+        state.remaining(Instant::now())?;
+        if !state
+            .family
+            .as_ref()
+            .is_some_and(|f| Arc::ptr_eq(&f.child, &child))
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        state.family = None;
+        Arc::try_unwrap(child).map_err(|_| io::ErrorKind::InvalidData.into())
+    }
+
+    pub(super) fn engine_limit(
+        &self,
+        clock: Instant,
+        budget: &crate::timeout_policy::Budget,
+    ) -> io::Result<()> {
+        let (after, reason) = budget.next_limit();
+        let mut state = self.state();
+        state.remaining(Instant::now())?;
+        state.limit = state.wall;
+        if let Some(end) = clock.checked_add(after)
+            && end < state.limit.0
+        {
+            state.limit = (end, reason);
+        }
+        state.remaining(Instant::now()).map(drop)
+    }
+
+    pub(super) fn engine_done(&self) -> io::Result<()> {
+        let mut state = self.state();
+        state.remaining(Instant::now())?;
+        state.limit = state.wall;
+        Ok(())
     }
 
     pub(super) fn stage(&self, ceiling: Duration) -> io::Result<Stage<'_>> {
-        self.remaining()?;
+        let mut state = self.state();
+        let now = Instant::now();
+        state.remaining(now)?;
+        let previous = state.limit;
+        if let Some(end) = now.checked_add(self.policy.command.min(ceiling))
+            && end < previous.0
+        {
+            state.limit = (end, Deadline::Command);
+        }
         Ok(Stage {
             run: self,
-            started: Instant::now(),
-            cap: self.policy.command.min(ceiling),
+            previous,
         })
     }
 }
 
 pub(super) struct Stage<'a> {
-    run: &'a Lifecycle,
-    started: Instant,
-    cap: Duration,
+    pub(super) run: &'a Lifecycle,
+    previous: (Instant, Deadline),
 }
 
 impl Stage<'_> {
     pub(super) fn check(&self) -> io::Result<()> {
-        let wall = self.run.remaining();
-        let command = self.started.elapsed() >= self.cap;
-        if command
-            && (wall.is_ok()
-                || self
-                    .started
-                    .duration_since(self.run.started)
-                    .saturating_add(self.cap)
-                    < self.run.policy.wall)
-        {
-            return Err(expired(Deadline::Command));
-        }
-        wall.map(drop)
+        self.run.remaining().map(drop)
     }
+}
 
-    pub(super) fn grace(&self) -> Duration {
-        self.run.policy.grace
+impl Drop for Stage<'_> {
+    fn drop(&mut self) {
+        let mut state = self.run.state();
+        if state.remaining(Instant::now()).is_ok() {
+            state.limit = self.previous;
+        }
     }
 }
 
