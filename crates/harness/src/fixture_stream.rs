@@ -1,19 +1,25 @@
-use super::timeout_policy::Event;
+use super::timeout_policy::{Budget, Event};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 const MAX_STREAM_BYTES: usize = 1_048_576;
 const MAX_FRAME: usize = 16;
 
 pub(super) struct FixtureStream {
     file: File,
+    clock: Instant,
+    budget: Budget,
     frame: Vec<u8>,
     seen: usize,
 }
 
 impl FixtureStream {
-    pub(super) fn create(path: &Path) -> io::Result<Self> {
+    pub(super) fn create(path: &Path, lifecycle: &crate::lifecycle::Lifecycle) -> io::Result<Self> {
+        let clock = Instant::now();
+        let budget = Budget::new(lifecycle.policy);
+        lifecycle.engine_limit(clock, &budget)?;
         let mut options = OpenOptions::new();
         options.read(true).write(true).create_new(true);
         #[cfg(windows)]
@@ -28,6 +34,8 @@ impl FixtureStream {
         }
         Ok(Self {
             file: options.open(path)?,
+            clock,
+            budget,
             frame: Vec::new(),
             seen: 0,
         })
@@ -81,38 +89,38 @@ fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
-pub(super) fn observe(
-    budget: &mut crate::timeout_policy::Budget,
-    stream: &mut crate::fixture_stream::FixtureStream,
-    clock: &std::time::Instant,
-) -> io::Result<Option<crate::timeout_policy::Deadline>> {
-    if let Some(reason) = budget.poll(clock.elapsed())? {
-        return Ok(Some(reason));
-    }
-    for event in stream.sample()? {
-        if let Some(reason) = budget.event(event, clock.elapsed())? {
-            return Ok(Some(reason));
-        }
-    }
-    budget.poll(clock.elapsed())
-}
-
-pub(super) fn finish(
-    stream: &mut FixtureStream,
-    budget: &mut crate::timeout_policy::Budget,
-    clock: &std::time::Instant,
-) -> io::Result<Option<crate::timeout_policy::Deadline>> {
+pub(super) fn monitor(
+    mut stream: FixtureStream,
+    child: std::sync::Arc<crate::supervisor::Process>,
+    lifecycle: &crate::lifecycle::Lifecycle,
+) -> io::Result<harness_os::Outcome> {
     loop {
+        #[cfg(windows)]
+        let quiet = child.active()? == 0;
+        #[cfg(target_os = "linux")]
+        let quiet = child.exited()? && !crate::linux_launch::live_group(child.group_id()?)?;
         let before = stream.seen;
-        if let Some(reason) = observe(budget, stream, clock)? {
-            return Ok(Some(reason));
+        for event in stream.sample()? {
+            if let Some(reason) = stream.budget.event(event, stream.clock.elapsed())? {
+                return Err(crate::lifecycle::expired(reason));
+            }
+            lifecycle.engine_limit(stream.clock, &stream.budget)?;
         }
-        if stream.seen == before {
-            break;
+        lifecycle.remaining()?;
+        if quiet {
+            if stream.seen != before {
+                continue;
+            }
+            if !stream.frame.is_empty() || !stream.budget.idle() {
+                return Err(invalid("incomplete inert command transcript"));
+            }
+            let process = lifecycle.quiet(child)?;
+            lifecycle.engine_done()?;
+            #[cfg(windows)]
+            return process.wait(Duration::from_millis(1));
+            #[cfg(target_os = "linux")]
+            return crate::linux_launch::exit(process);
         }
+        std::thread::sleep(Duration::from_millis(10));
     }
-    if !stream.frame.is_empty() || !budget.idle() {
-        return Err(invalid("incomplete inert command transcript"));
-    }
-    Ok(None)
 }
