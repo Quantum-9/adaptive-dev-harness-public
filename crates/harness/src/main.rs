@@ -14,6 +14,8 @@ mod native_epoch;
 #[cfg(windows)]
 mod native_launch;
 mod storage;
+#[cfg(all(test, any(target_os = "linux", windows)))]
+mod timeout_policy;
 mod worktree;
 
 #[cfg(test)]
