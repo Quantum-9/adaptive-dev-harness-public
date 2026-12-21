@@ -63,6 +63,10 @@ ADH_CI_OFFLINE_SNAPSHOT=$snapshot
 export ADH_OFFLINE_PROOF_ROOT ADH_CI_OFFLINE_SNAPSHOT
 invoke origin https://example.invalid/adh.git
 assert_check
+ADH_OFFLINE_PROOF_ROOT=https://example.invalid
+invoke https://example.invalid/remote.git https://example.invalid/remote.git
+assert_check
+ADH_OFFLINE_PROOF_ROOT=$root
 
 invoke "$remote" "$remote"
 printf '%s\n' check-offline "$snapshot" >"$root/expected"
