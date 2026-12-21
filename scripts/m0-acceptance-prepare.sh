@@ -149,6 +149,9 @@ for acceptance_case in positive usage refusal; do
 		fail "cannot prepare $acceptance_case root"
 	fixture_git "$case_root" init --quiet --initial-branch=main --template=
 	[ -d "$case_root/repo/.git" ] && [ ! -L "$case_root/repo/.git" ] || fail "missing standalone $acceptance_case Git repository"
+	mkdir -m 700 "$case_root/repo/src"
+	printf 'pub fn m0_fixture() {}\n' >"$case_root/repo/src/lib.rs"
+	fixture_git "$case_root" add -- src/lib.rs
 	fixture_git "$case_root" commit --quiet --allow-empty --no-gpg-sign -m "Offline M0 $acceptance_case fixture"
 	fixture_git "$case_root" rev-parse --verify 'HEAD^{commit}' >/dev/null
 done
@@ -170,7 +173,13 @@ native_judge_root=$(native_path "$judge_root" 'private Judge root')
 require_owned_file "$fake_engine" 'fixed fake engine'
 [ -x "$fake_engine" ] || fail 'fixed fake engine is not executable'
 
-ADH_BUILD_ENGINE_PIN=$native_fake_engine ADH_M0_BUILD_GIT=$native_git CARGO_NET_OFFLINE=true cargo build --locked --package harness --bin harness \
+toolchain=$("$rustc_path" --print sysroot) || fail 'cannot resolve the pinned Rustfmt toolchain'
+formatter=$toolchain/bin/rustfmt$exe_suffix
+[ -f "$formatter" ] && [ ! -L "$formatter" ] && [ -x "$formatter" ] ||
+	fail 'pinned Rustfmt is unavailable for the inner Judge check'
+native_formatter=$(native_path "$formatter" 'pinned inner Judge Rustfmt')
+
+ADH_BUILD_ENGINE_PIN=$native_fake_engine ADH_M0_BUILD_GIT=$native_git ADH_M0_BUILD_INNER_RUSTFMT=$native_formatter CARGO_NET_OFFLINE=true cargo build --locked --package harness --bin harness \
 	--target "$native_host" --target-dir "$native_pinned_target" --profile dev || fail 'pinned harness build failed'
 pinned_harness=$pinned_target/$native_host/debug/harness$exe_suffix
 require_owned_file "$pinned_harness" 'pinned harness artifact'

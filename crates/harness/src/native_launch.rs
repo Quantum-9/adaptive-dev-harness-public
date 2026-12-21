@@ -7,25 +7,6 @@ use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
 
-pub(super) fn run(
-    executable: &Path,
-    task: &OsStr,
-    cwd: &Path,
-    home: &Path,
-    temp: &Path,
-    timeout: Duration,
-) -> io::Result<Outcome> {
-    let executable_z = wide_z(executable.as_os_str())?;
-    let cwd = plain_path(cwd)?;
-    let cwd_z = wide_z(cwd.as_os_str())?;
-    let mut arguments = command_line(executable.as_os_str(), task)?;
-    let environment = private_environment(home, temp)?;
-    let job = harness_os::start_windows_wide(&executable_z, &mut arguments, &cwd_z, &environment)?;
-    let result = job.wait(timeout);
-    stop(&job)?;
-    result
-}
-
 fn stop(job: &harness_os::WindowsJob) -> io::Result<()> {
     if job.active()? != 0
         && let Err(error) = job.terminate()
@@ -118,4 +99,100 @@ fn private_environment(home: &Path, temp: &Path) -> io::Result<Vec<u16>> {
     }
     block.push(0);
     Ok(block)
+}
+
+pub(super) fn run_policy(
+    executable: &Path,
+    task: &OsStr,
+    cwd: &Path,
+    home: &Path,
+    temp: &Path,
+    deadline: &mut Option<crate::timeout_policy::Deadline>,
+) -> io::Result<Outcome> {
+    use crate::fixture_stream::FixtureStream;
+    use crate::timeout_policy::{Budget, Policy};
+    let root = home
+        .parent()
+        .ok_or_else(|| io::Error::other("missing native fixture root"))?;
+    let policy = Policy::sealed()?;
+    let mut stream = FixtureStream::create(&root.join("engine.events"))?;
+    let mut budget = Budget::new(policy);
+    let executable_z = wide_z(executable.as_os_str())?;
+    let cwd = plain_path(cwd)?;
+    let cwd_z = wide_z(cwd.as_os_str())?;
+    let mut arguments = command_line(executable.as_os_str(), task)?;
+    let environment = private_environment(home, temp)?;
+    let clock = Instant::now();
+    let job = harness_os::start_windows_wide(&executable_z, &mut arguments, &cwd_z, &environment)?;
+    loop {
+        if let Some(reason) = crate::fixture_stream::observe(&mut budget, &mut stream, &clock)? {
+            crate::fixture_stream::request_stop(&root.join("engine.stop"))?;
+            wait_for_grace(&job, policy.grace)?;
+            *deadline = Some(reason);
+            return Ok(Outcome::TimedOut);
+        }
+        if job.active()? == 0 {
+            if let Some(reason) = crate::fixture_stream::finish(&mut stream, &mut budget, &clock)? {
+                *deadline = Some(reason);
+                return Ok(Outcome::TimedOut);
+            }
+            return job.wait(Duration::from_millis(1));
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn wait_for_grace(job: &harness_os::WindowsJob, duration: Duration) -> io::Result<()> {
+    let grace = Instant::now();
+    loop {
+        if job.active()? == 0 {
+            return Ok(());
+        }
+        if grace.elapsed() >= duration {
+            return stop(job);
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+pub(super) fn run_judge_leaf(
+    executable: &Path,
+    cwd: &Path,
+    home: &Path,
+    temp: &Path,
+    timeout: Duration,
+) -> io::Result<bool> {
+    let arguments = ["--check", "--edition", "2024", "src/lib.rs"].map(OsString::from);
+    run_judge_process(executable, &arguments, cwd, home, temp, timeout).map(|code| code == 0)
+}
+
+pub(super) fn run_judge_process(
+    executable: &Path,
+    arguments: &[OsString],
+    cwd: &Path,
+    home: &Path,
+    temp: &Path,
+    timeout: Duration,
+) -> io::Result<u32> {
+    let mut line = Vec::new();
+    quote(executable.as_os_str(), &mut line)?;
+    for argument in arguments {
+        line.push(u16::from(b' '));
+        quote(argument, &mut line)?;
+    }
+    line.push(0);
+    let executable = wide_z(executable.as_os_str())?;
+    let cwd = plain_path(cwd)?;
+    let cwd = wide_z(cwd.as_os_str())?;
+    let environment = private_environment(home, temp)?;
+    let job = harness_os::start_windows_wide(&executable, &mut line, &cwd, &environment)?;
+    let outcome = job.wait(timeout);
+    stop(&job)?;
+    match outcome? {
+        Outcome::Exited(code) => Ok(code),
+        Outcome::TimedOut => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "inner Judge did not exit",
+        )),
+    }
 }
