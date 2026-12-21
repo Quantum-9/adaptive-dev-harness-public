@@ -1,10 +1,10 @@
 lint: (gate "packages") (gate "shellcheck") (gate "shfmt") (gate "actionlint") (gate "fmt") (gate "clippy")
 
-check: (gate "packages") (gate "shellcheck") (gate "shfmt") (gate "actionlint") (gate "deny") (gate "fmt") (gate "clippy") (gate "nextest")
+check: (gate "packages") (gate "shellcheck") (gate "shfmt") (gate "actionlint") (gate "deny") (gate "fmt") (gate "clippy") m0-acceptance
 
 deny: (gate "deny")
 
-ci: check shell-tests proofs
+ci: check shell-tests proofs (shell-case "m0_judge_wiring")
 
 judge-tools: (gate "packages")
     @cargo build --locked --quiet --target-dir target -p judge
@@ -52,3 +52,7 @@ gate name: preflight
 [private]
 preflight:
     @sh scripts/preflight.sh
+
+[private]
+m0-acceptance:
+    @sh scripts/m0-acceptance-prepare.sh
