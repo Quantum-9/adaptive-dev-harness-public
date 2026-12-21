@@ -4,7 +4,13 @@ use std::io;
 use std::path::Path;
 use std::time::Duration;
 
-pub(super) fn accepts(target: &Worktree, git: &Path, home: &Path, temp: &Path) -> io::Result<bool> {
+pub(super) fn accepts(
+    target: &Worktree,
+    git: &Path,
+    home: &Path,
+    temp: &Path,
+    #[cfg(any(windows, target_os = "linux"))] lifecycle: &crate::lifecycle::Lifecycle,
+) -> io::Result<bool> {
     let formatter = Path::new(
         option_env!("ADH_M0_BUILD_INNER_RUSTFMT")
             .ok_or_else(|| io::Error::other("trusted Judge is not sealed for this fixture"))?,
@@ -16,20 +22,32 @@ pub(super) fn accepts(target: &Worktree, git: &Path, home: &Path, temp: &Path) -
         ));
     }
     worktree::verify_frozen(target, git, home, temp)?;
-    let passed = run(formatter, &target.path, home, temp)?;
+    #[cfg(any(windows, target_os = "linux"))]
+    let stage = lifecycle.stage(Duration::from_secs(15))?;
+    let passed = run(
+        formatter,
+        &target.path,
+        home,
+        temp,
+        #[cfg(any(windows, target_os = "linux"))]
+        &stage,
+    )?;
     worktree::verify_frozen(target, git, home, temp)?;
+    #[cfg(any(windows, target_os = "linux"))]
+    stage.check()?;
     Ok(passed)
 }
 
 #[cfg(target_os = "linux")]
-fn run(formatter: &Path, cwd: &Path, home: &Path, temp: &Path) -> io::Result<bool> {
-    use harness_os::LinuxProcess;
-    use std::{
-        process::{Command, Stdio},
-        thread,
-        time::Instant,
-    };
-    let mut command = Command::new(formatter);
+fn run(
+    formatter: &Path,
+    cwd: &Path,
+    home: &Path,
+    temp: &Path,
+    stage: &crate::lifecycle::Stage<'_>,
+) -> io::Result<bool> {
+    use std::process::Stdio;
+    let mut command = crate::linux_grade::command(formatter, temp);
     command
         .current_dir(cwd)
         .env_clear()
@@ -39,35 +57,18 @@ fn run(formatter: &Path, cwd: &Path, home: &Path, temp: &Path) -> io::Result<boo
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    let child = LinuxProcess::spawn(&mut command)?;
-    let start = Instant::now();
-    loop {
-        match child.exited() {
-            Ok(true) => break,
-            Ok(false) => {}
-            Err(error) => {
-                child.terminate()?;
-                crate::linux_launch::reap_bounded(child)?;
-                return Err(error);
-            }
-        }
-        if start.elapsed() >= Duration::from_secs(15) {
-            child.terminate()?;
-            crate::linux_launch::reap_bounded(child)?;
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "inner Judge did not exit",
-            ));
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
-    child.terminate()?;
-    Ok(child.reap()?.success())
+    crate::linux_grade::wait(command, stage, temp).map(|status| status.success())
 }
 
 #[cfg(windows)]
-fn run(formatter: &Path, cwd: &Path, home: &Path, temp: &Path) -> io::Result<bool> {
-    crate::native_launch::run_judge_leaf(formatter, cwd, home, temp, Duration::from_secs(15))
+fn run(
+    formatter: &Path,
+    cwd: &Path,
+    home: &Path,
+    temp: &Path,
+    stage: &crate::lifecycle::Stage<'_>,
+) -> io::Result<bool> {
+    crate::native_launch::run_judge_leaf(formatter, cwd, home, temp, stage)
 }
 
 #[cfg(not(any(target_os = "linux", windows)))]
