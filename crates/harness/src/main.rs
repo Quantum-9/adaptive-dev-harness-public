@@ -6,6 +6,10 @@ mod controller;
 #[cfg(any(windows, target_os = "linux"))]
 mod fixture_stream;
 mod inner_judge;
+#[cfg(any(windows, target_os = "linux"))]
+mod lifecycle;
+#[cfg(target_os = "linux")]
+mod linux_grade;
 #[cfg(target_os = "linux")]
 mod linux_launch;
 #[cfg(windows)]
