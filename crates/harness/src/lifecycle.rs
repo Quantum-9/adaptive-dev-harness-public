@@ -12,6 +12,8 @@ pub(super) struct Lifecycle {
     started: Instant,
     pub(super) policy: Policy,
     state: Arc<Mutex<State>>,
+    #[cfg(windows)]
+    slot: Option<Arc<Reservation>>,
 }
 
 impl Lifecycle {
@@ -23,9 +25,25 @@ impl Lifecycle {
             .ok_or(io::ErrorKind::InvalidInput)?;
         Ok(Self {
             started,
+            #[cfg(windows)]
+            slot: None,
             policy,
             state: Arc::new(Mutex::new(State::new(wall))),
         })
+    }
+
+    #[cfg(windows)]
+    pub(super) fn pinned(&self, reservation: &Arc<Reservation>) -> Self {
+        Self {
+            slot: Some(Arc::clone(reservation)),
+            ..self.clone()
+        }
+    }
+
+    #[cfg(windows)]
+    pub(super) fn epoch_file(&self) -> io::Result<&std::fs::File> {
+        let reservation = self.slot.as_ref().ok_or(io::ErrorKind::PermissionDenied)?;
+        Ok(&reservation.slot.file)
     }
 
     pub(super) fn state(&self) -> MutexGuard<'_, State> {
@@ -55,8 +73,8 @@ impl Lifecycle {
 
     #[inline(never)]
     pub(super) fn confirm(&self) -> io::Result<i64> {
-        let now = Instant::now();
         let mut state = self.state();
+        let now = Instant::now();
         state.remaining(now)?;
         if state.family.is_some() || state.launching {
             return Err(io::ErrorKind::InvalidData.into());
@@ -68,17 +86,18 @@ impl Lifecycle {
     pub(super) fn launch(
         &self,
         stop: Option<PathBuf>,
-        spawn: impl FnOnce() -> io::Result<Process>,
+        spawn: impl FnOnce(Instant) -> io::Result<Process>,
     ) -> io::Result<Arc<Process>> {
-        {
+        let deadline = {
             let mut state = self.state();
             state.remaining(Instant::now())?;
             if state.family.is_some() || state.launching {
                 return Err(io::ErrorKind::InvalidData.into());
             }
             state.launching = true;
-        }
-        let result = spawn();
+            state.limit.0
+        };
+        let result = spawn(deadline);
         let mut state = self.state();
         state.launching = false;
         let child = Arc::new(result?);

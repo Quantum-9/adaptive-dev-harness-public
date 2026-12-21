@@ -24,7 +24,7 @@ pub(super) struct State {
     pub(super) launching: bool,
     pub(super) claim: Option<Arc<Reservation>>,
     pub(super) decision: Option<Instant>,
-    expired: Option<Deadline>,
+    failure: Option<HoldReason>,
 }
 
 impl State {
@@ -37,7 +37,7 @@ impl State {
             launching: false,
             claim: None,
             decision: None,
-            expired: None,
+            failure: None,
         }
     }
 
@@ -46,12 +46,23 @@ impl State {
             return Err(io::ErrorKind::InvalidData.into());
         }
         if now >= self.limit.0 {
-            self.expired.get_or_insert(self.limit.1);
+            self.failure.get_or_insert_with(|| timeout(self.limit.1));
+            return Err(lifecycle::expired(self.limit.1));
         }
-        if let Some(reason) = self.expired {
-            return Err(lifecycle::expired(reason));
+        if self.failure.is_some() {
+            return Err(io::ErrorKind::InvalidData.into());
         }
         Ok(self.limit.0.duration_since(now))
+    }
+
+    fn failed(&mut self, error: Option<&io::Error>) {
+        if self.remaining(Instant::now()).is_ok() {
+            self.failure = Some(
+                error
+                    .and_then(lifecycle::reason)
+                    .map_or(HoldReason::Indeterminate, timeout),
+            );
+        }
     }
 
     fn allowance(&mut self) -> Duration {
@@ -60,6 +71,14 @@ impl State {
         } else {
             self.remaining(Instant::now()).unwrap_or_default()
         }
+    }
+}
+
+fn timeout(reason: Deadline) -> HoldReason {
+    match reason {
+        Deadline::Wall => HoldReason::WallTimeout,
+        Deadline::Command => HoldReason::CommandTimeout,
+        Deadline::Inactivity => HoldReason::InactivityTimeout,
     }
 }
 
@@ -126,7 +145,17 @@ pub(super) fn run(task: std::ffi::OsString) -> io::Result<bool> {
     let run = Lifecycle::begin()?;
     let worker = run.clone();
     let (send, receive) = mpsc::channel();
-    thread::Builder::new().spawn(move || send.send(crate::controller::execute(&task, &worker)))?;
+    let (release, released) = mpsc::channel::<()>();
+    let shutdown = run.policy.grace + CLEANUP + EVIDENCE;
+    thread::Builder::new().spawn(move || {
+        let result = crate::controller::execute(&task, &worker);
+        if !matches!(result, Ok(true)) {
+            worker.state().failed(result.as_ref().err());
+        }
+        let delivery = send.send(result);
+        let _release = released.recv_timeout(shutdown);
+        delivery
+    })?;
     let result = loop {
         let wait = run.state().allowance();
         if wait.is_zero() {
@@ -143,30 +172,23 @@ pub(super) fn run(task: std::ffi::OsString) -> io::Result<bool> {
     let (claim, reason, success) = {
         let mut state = run.state();
         let allowed = !state.allowance().is_zero();
-        let reason = match state
-            .expired
-            .or_else(|| result.as_ref().err().and_then(lifecycle::reason))
-        {
-            Some(Deadline::Wall) => HoldReason::WallTimeout,
-            Some(Deadline::Command) => HoldReason::CommandTimeout,
-            Some(Deadline::Inactivity) => HoldReason::InactivityTimeout,
-            None => HoldReason::Indeterminate,
-        };
+        let reason = state.failure.unwrap_or(HoldReason::Indeterminate);
         let success = allowed && state.decision.is_some() && matches!(result, Ok(true));
         (state.claim.take(), reason, success)
     };
-    let grace = run.policy.grace;
     let wait = if run.state().decision.is_some() {
         EVIDENCE
     } else {
-        grace + CLEANUP + EVIDENCE
+        shutdown
     };
     let (tx, rx) = mpsc::channel();
     thread::Builder::new().spawn(move || {
         let outcome = cleanup(&run, claim, reason, success);
         tx.send(outcome)
     })?;
-    rx.recv_timeout(wait).map_err(io::Error::other)?
+    let outcome = rx.recv_timeout(wait).map_err(io::Error::other)?;
+    drop(release);
+    outcome
 }
 
 fn cleanup(

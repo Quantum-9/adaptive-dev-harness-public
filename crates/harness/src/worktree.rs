@@ -134,9 +134,9 @@ pub(super) fn drain(reader: impl io::Read) -> io::Result<Vec<u8>> {
 fn linux_git(mut command: Command, stage: &crate::lifecycle::Stage<'_>) -> io::Result<Vec<u8>> {
     let (reader, writer) = io::pipe()?;
     command.stdout(writer);
-    let child = stage
-        .run
-        .launch(None, || harness_os::LinuxProcess::spawn(&mut command))?;
+    let child = stage.run.launch(None, |deadline| {
+        harness_os::LinuxProcess::spawn(&mut command, deadline)
+    })?;
     drop(command);
     let bytes = drain(reader)?;
     while !child.exited()? || crate::linux_launch::live_group(child.group_id()?)? {
