@@ -1,27 +1,27 @@
 use std::env;
+use std::ffi::OsStr;
 use std::fs;
-use std::io;
-use std::path::{Path, PathBuf};
+use std::io::{self, Write};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output};
 
 const TASK: &str = "offline acceptance task";
 
 #[test]
 fn run_dispatches_exact_task_to_pinned_fake_engine() -> io::Result<()> {
-    let fixture = Fixture::load()?;
-    let engine = fixture.root.join("bin/m0-fake-engine");
-    assert_eq!(
-        option_env!("ADH_BUILD_ENGINE_PIN").map(Path::new),
-        Some(engine.as_path()),
-        "fixture: build-time engine pin must point at the approved absolute executable"
-    );
+    let fixture = Fixture::load(Mode::Positive)?;
+    let engine = pinned_executable(
+        &fixture
+            .root
+            .join(format!("bin/m0-fake-engine{}", env::consts::EXE_SUFFIX)),
+    )?;
     assert!(
         fs::symlink_metadata(&engine)?.is_file() && engine.canonicalize()? == engine,
         "fixture: pinned fake Engine must be a regular file inside the private root"
     );
 
     let self_check = fixture
-        .command(&engine)
+        .command(&engine)?
         .arg("--m0-fixture-self-check")
         .output()?;
     assert_eq!(
@@ -42,7 +42,7 @@ fn run_dispatches_exact_task_to_pinned_fake_engine() -> io::Result<()> {
         "fixture: fake Engine self-check wrote a task witness"
     );
 
-    let output = fixture.harness().args(["run", TASK]).output()?;
+    let output = fixture.harness()?.args(["run", TASK]).output()?;
     let status = output.status;
     assert!(
         status.code().is_some(),
@@ -65,12 +65,12 @@ fn run_dispatches_exact_task_to_pinned_fake_engine() -> io::Result<()> {
         status.success(),
         "real harness failed after dispatch: {status}"
     );
-    Ok(())
+    fixture.complete()
 }
 
 #[test]
 fn run_rejects_malformed_task_arguments_as_usage() -> io::Result<()> {
-    let fixture = Fixture::load()?;
+    let fixture = Fixture::load(Mode::Usage)?;
     let cases: [&[&str]; 4] = [
         &["run"],
         &["run", ""],
@@ -78,7 +78,7 @@ fn run_rejects_malformed_task_arguments_as_usage() -> io::Result<()> {
         &["run", TASK, "extra"],
     ];
     for args in cases {
-        let output = fixture.harness().args(args).output()?;
+        let output = fixture.harness()?.args(args).output()?;
         assert_rejected(&output);
         let diagnostic = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
         assert!(
@@ -97,8 +97,8 @@ fn run_refuses_a_valid_task_without_an_engine_pin() -> io::Result<()> {
         None,
         "fixture: this control requires a separately built unpinned harness"
     );
-    let fixture = Fixture::load()?;
-    let output = fixture.harness().args(["run", TASK]).output()?;
+    let fixture = Fixture::load(Mode::Refusal)?;
+    let output = fixture.harness()?.args(["run", TASK]).output()?;
     assert_rejected(&output);
     let diagnostic = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
     assert!(
@@ -114,66 +114,271 @@ fn run_refuses_a_valid_task_without_an_engine_pin() -> io::Result<()> {
         !fixture.witness_present()?,
         "execution refusal dispatched a task"
     );
-    Ok(())
+    fixture.complete()
+}
+
+#[derive(Clone, Copy)]
+enum Mode {
+    Positive,
+    Usage,
+    Refusal,
+}
+
+impl Mode {
+    fn directory(self) -> &'static str {
+        match self {
+            Self::Positive => "positive",
+            Self::Usage => "usage",
+            Self::Refusal => "refusal",
+        }
+    }
+
+    fn receipt(self) -> Option<&'static str> {
+        match self {
+            Self::Positive => Some("task.ok"),
+            Self::Usage => None,
+            Self::Refusal => Some("refusal.ok"),
+        }
+    }
 }
 
 struct Fixture {
     root: PathBuf,
     witness: PathBuf,
+    harness: PathBuf,
+    git_config: PathBuf,
+    receipt: Option<PathBuf>,
 }
 
 impl Fixture {
-    fn load() -> io::Result<Self> {
-        let root = PathBuf::from(env::var_os("ADH_M0_TEST_ROOT").ok_or_else(|| {
-            io::Error::new(io::ErrorKind::NotFound, "fixture: ADH_M0_TEST_ROOT not set")
-        })?);
-        assert!(
-            root.is_absolute() && root.canonicalize()? == root,
-            "fixture: use the canonical absolute private root"
-        );
-        for directory in ["repo", "repo/.git", "home", "tmp"] {
-            assert!(
-                fs::symlink_metadata(root.join(directory))?.is_dir(),
-                "fixture: expected a real directory at {directory}"
-            );
+    fn load(mode: Mode) -> io::Result<Self> {
+        if option_env!("ADH_BUILD_ENGINE_PIN").is_some() {
+            return Err(invalid_fixture(
+                "normal acceptance suite was compiled with an Engine pin",
+            ));
         }
-        let binary = Path::new(env!("CARGO_BIN_EXE_harness"));
-        assert!(
-            binary.is_absolute() && fs::symlink_metadata(binary)?.is_file(),
-            "fixture: use the real absolute Cargo-built harness binary"
+        let raw = Path::new(
+            option_env!("ADH_M0_JUDGE_ROOT")
+                .ok_or_else(|| invalid_fixture("compile-time ADH_M0_JUDGE_ROOT is not set"))?,
         );
+        require_absolute(raw)?;
+        require_directories(raw)?;
+        let prep = raw.canonicalize()?;
+        let root = prep.join(mode.directory());
+        for directory in [root.join("repo/.git"), root.join("home"), root.join("tmp")] {
+            require_directories(&directory)?;
+        }
+        let harness = match mode {
+            Mode::Positive => pinned_harness(raw, &prep, &root)?,
+            Mode::Usage | Mode::Refusal => {
+                regular_executable(Path::new(env!("CARGO_BIN_EXE_harness")))?
+            }
+        };
         let fixture = Self {
             witness: root.join("task.witness"),
+            git_config: root.join("home/m0-test.gitconfig"),
+            receipt: mode.receipt().map(|name| root.join(name)),
             root,
+            harness,
         };
         assert!(!fixture.witness_present()?, "fixture: stale task witness");
+        if let Some(receipt) = &fixture.receipt
+            && present(receipt)?
+        {
+            return Err(invalid_fixture("stale terminal receipt"));
+        }
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&fixture.git_config)?;
         Ok(fixture)
     }
 
-    fn command(&self, executable: &Path) -> Command {
+    fn command(&self, executable: &Path) -> io::Result<Command> {
         let mut command = Command::new(executable);
+        let home = self.root.join("home");
+        let tmp = self.root.join("tmp");
         command
             .current_dir(self.root.join("repo"))
             .env_clear()
-            .env("HOME", self.root.join("home"))
-            .env("TMPDIR", self.root.join("tmp"))
-            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &home)
+            .env("TMPDIR", &tmp)
             .env("LC_ALL", "C")
             .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null");
-        command
+            .env("GIT_CONFIG_GLOBAL", &self.git_config);
+        if cfg!(windows) {
+            let system_root = PathBuf::from(
+                env::var_os("SystemRoot")
+                    .ok_or_else(|| invalid_fixture("native SystemRoot is not set"))?,
+            );
+            require_absolute(&system_root)?;
+            let path = env::join_paths([system_root.join("System32"), system_root.clone()])
+                .map_err(io::Error::other)?;
+            command
+                .env("SystemRoot", system_root)
+                .env("USERPROFILE", &home)
+                .env("TEMP", &tmp)
+                .env("TMP", &tmp)
+                .env("PATH", path);
+        } else {
+            command.env("PATH", "/usr/bin:/bin");
+        }
+        Ok(command)
     }
 
-    fn harness(&self) -> Command {
-        self.command(Path::new(env!("CARGO_BIN_EXE_harness")))
+    fn harness(&self) -> io::Result<Command> {
+        self.command(&self.harness)
     }
 
     fn witness_present(&self) -> io::Result<bool> {
-        match fs::symlink_metadata(&self.witness) {
-            Ok(_) => Ok(true),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(error),
+        present(&self.witness)
+    }
+
+    fn complete(&self) -> io::Result<()> {
+        let path = self
+            .receipt
+            .as_ref()
+            .ok_or_else(|| invalid_fixture("this mode does not publish a terminal receipt"))?;
+        let mut receipt = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)?;
+        receipt.write_all(b"ok\n")
+    }
+}
+
+fn pinned_harness(raw: &Path, prep: &Path, positive: &Path) -> io::Result<PathBuf> {
+    let path = positive.join("pinned-harness.path");
+    let metadata = fs::symlink_metadata(&path)?;
+    if !owned_file(&metadata) {
+        return Err(invalid_fixture(
+            "pinned harness descriptor is not an ordinary owned file",
+        ));
+    }
+    let descriptor = fs::read_to_string(&path)?;
+    let line = descriptor
+        .strip_suffix("\r\n")
+        .or_else(|| descriptor.strip_suffix('\n'))
+        .unwrap_or(&descriptor);
+    if line.is_empty() || line.contains(['\r', '\n', '\0']) {
+        return Err(invalid_fixture(
+            "pinned harness descriptor must contain one native path",
+        ));
+    }
+    let candidate = Path::new(line);
+    require_absolute(candidate)?;
+    let relative = candidate
+        .strip_prefix(prep)
+        .or_else(|_| candidate.strip_prefix(raw))
+        .map_err(|_| invalid_fixture("pinned harness is outside the prep root"))?;
+    if relative.file_name() != Some(OsStr::new(&format!("harness{}", env::consts::EXE_SUFFIX))) {
+        return Err(invalid_fixture(
+            "descriptor does not name a native harness executable",
+        ));
+    }
+    let path = pinned_executable(&prep.join(relative))?;
+    if !path.starts_with(prep) {
+        return Err(invalid_fixture(
+            "pinned harness resolves outside the prep root",
+        ));
+    }
+    Ok(path)
+}
+
+fn invalid_fixture(reason: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, format!("fixture: {reason}"))
+}
+
+fn require_absolute(path: &Path) -> io::Result<()> {
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|part| matches!(part, Component::CurDir | Component::ParentDir))
+    {
+        return Err(invalid_fixture(
+            "expected an absolute path without traversal",
+        ));
+    }
+    Ok(())
+}
+
+fn require_directories(path: &Path) -> io::Result<()> {
+    for directory in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
+        let metadata = fs::symlink_metadata(directory)?;
+        if !metadata.is_dir() || linked(&metadata) {
+            return Err(invalid_fixture(
+                "expected ordinary fixture directories without links",
+            ));
         }
+    }
+    Ok(())
+}
+
+fn regular_executable(path: &Path) -> io::Result<PathBuf> {
+    require_absolute(path)?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| invalid_fixture("executable has no parent"))?;
+    require_directories(parent)?;
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_file() || linked(&metadata) {
+        return Err(invalid_fixture("expected a regular, non-linked executable"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o111 == 0 {
+            return Err(invalid_fixture(
+                "fixture executable has no execute permission",
+            ));
+        }
+    }
+    path.canonicalize()
+}
+
+fn pinned_executable(path: &Path) -> io::Result<PathBuf> {
+    let path = regular_executable(path)?;
+    if !owned_file(&fs::symlink_metadata(&path)?) {
+        return Err(invalid_fixture(
+            "pinned executable is not an ordinary owned file",
+        ));
+    }
+    Ok(path)
+}
+
+fn owned_file(metadata: &fs::Metadata) -> bool {
+    if !metadata.is_file() || linked(metadata) {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        metadata.nlink() == 1
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn linked(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_symlink()
+    }
+}
+
+fn present(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
     }
 }
 
