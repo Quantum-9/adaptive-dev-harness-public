@@ -136,7 +136,7 @@ pub(crate) fn prepare(
     if !git.is_absolute() || !git_metadata.is_file() || linked(&git_metadata) {
         return Err(invalid("expected the pinned absolute Git executable"));
     }
-    let executable = git.canonicalize()?;
+    let executable = tool_path(git)?;
     let client = Git {
         executable: &executable,
         home: &home,
@@ -246,6 +246,16 @@ fn ordinary_directory(path: &Path) -> io::Result<PathBuf> {
     if !path.is_absolute() || !metadata.is_dir() || linked(&metadata) {
         return Err(invalid("expected an absolute ordinary directory"));
     }
+    tool_path(path)
+}
+
+#[cfg(windows)]
+fn tool_path(path: &Path) -> io::Result<PathBuf> {
+    crate::native_boundary::plain_path(&path.canonicalize()?)
+}
+
+#[cfg(not(windows))]
+fn tool_path(path: &Path) -> io::Result<PathBuf> {
     path.canonicalize()
 }
 

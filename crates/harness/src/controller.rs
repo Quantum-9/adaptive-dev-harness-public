@@ -2,8 +2,12 @@ use crate::storage::{Claim, HoldReason, Store};
 use crate::worktree;
 use harness_os::Outcome;
 use std::ffi::OsStr;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::fs;
+#[cfg(not(windows))]
+use std::fs::{File, OpenOptions};
+use std::io;
+#[cfg(not(windows))]
+use std::io::Write;
 use std::path::Path;
 use std::time::Duration;
 
@@ -17,24 +21,35 @@ pub(crate) fn run(task: &OsStr) -> io::Result<bool> {
         return Ok(false);
     };
     let engine = Path::new(engine_pin);
+    let git = Path::new(git_pin);
+    #[cfg(windows)]
+    let boundary = crate::native_boundary::NativeBoundary::verify(engine, git)?;
+    #[cfg(windows)]
+    let root = boundary.root.as_path();
+    #[cfg(not(windows))]
     let root = validate_boundary(engine)?;
     let seed = root.join("repo");
     let home = root.join("home");
     let temp = root.join("tmp");
+    let db = root.join("attempts.sqlite3");
+    #[cfg(windows)]
+    let Some(_epoch) = reserve_windows(root, &db)? else {
+        return Ok(false);
+    };
+    #[cfg(not(windows))]
     reserve(root)?;
-    let target = worktree::prepare(root, &seed, Path::new(git_pin), &home, &temp)?;
+    #[cfg(windows)]
+    let _git = boundary.confirm_git(git)?;
+    let target = worktree::prepare(root, &seed, git, &home, &temp)?;
+    #[cfg(windows)]
+    let _worktree = boundary.confirm_worktree(&target.path)?;
     let task_text = task.to_str().ok_or_else(|| invalid("task is not UTF-8"))?;
     let workspace = target
         .path
         .to_str()
         .ok_or_else(|| invalid("worktree is not UTF-8"))?;
     let binding = format!("{workspace}@{}", target.revision);
-    let db = root.join("attempts.sqlite3");
-    fs::symlink_metadata(&db)
-        .err()
-        .filter(|error| error.kind() == io::ErrorKind::NotFound)
-        .ok_or_else(|| invalid("attempt database is not fresh"))?;
-    let mut store = Store::open(&db).map_err(io::Error::other)?;
+    let mut store = open_fresh_store(&db)?;
     if !store
         .authorize(ATTEMPT, task_text, &binding, engine_pin)
         .map_err(io::Error::other)?
@@ -42,14 +57,49 @@ pub(crate) fn run(task: &OsStr) -> io::Result<bool> {
     {
         return Ok(false);
     }
-    match harness_os::run_fixture(
-        engine,
-        task,
-        &target.path,
-        &home,
-        &temp,
-        Duration::from_secs(8),
-    ) {
+    let timeout = Duration::from_secs(8);
+    #[cfg(target_os = "linux")]
+    let outcome = crate::linux_launch::run(engine, task, &target.path, &home, &temp, timeout);
+    #[cfg(not(any(target_os = "linux", windows)))]
+    let outcome: io::Result<Outcome> = {
+        let _timeout = timeout;
+        Err(io::ErrorKind::Unsupported.into())
+    };
+    #[cfg(windows)]
+    let outcome = boundary.confirm_engine(engine).and_then(|held| {
+        let result = crate::native_launch::run(engine, task, &target.path, &home, &temp, timeout);
+        drop(held);
+        result
+    });
+    finish(&mut store, outcome)
+}
+
+#[cfg(windows)]
+fn reserve_windows(root: &Path, db: &Path) -> io::Result<Option<crate::native_epoch::NativeEpoch>> {
+    let id = option_env!("ADH_M0_BUILD_NATIVE_EPOCH")
+        .ok_or_else(|| invalid("missing trusted epoch pin"))?;
+    let mut epoch = crate::native_epoch::NativeEpoch::open(root, id)?;
+    if epoch.spend()? {
+        return Ok(Some(epoch));
+    }
+    if let Ok(mut store) = Store::open_existing(db) {
+        let _recorded = store
+            .record_hold(ATTEMPT, HoldReason::Indeterminate)
+            .map_err(io::Error::other)?;
+    }
+    Ok(None)
+}
+
+fn open_fresh_store(db: &Path) -> io::Result<Store> {
+    fs::symlink_metadata(db)
+        .err()
+        .filter(|error| error.kind() == io::ErrorKind::NotFound)
+        .ok_or_else(|| invalid("attempt database is not fresh"))?;
+    Store::open(db).map_err(io::Error::other)
+}
+
+fn finish(store: &mut Store, outcome: io::Result<Outcome>) -> io::Result<bool> {
+    match outcome {
         Ok(Outcome::Exited(code)) => {
             if !store.finish(ATTEMPT, code == 0).map_err(io::Error::other)? {
                 return Err(invalid("terminal attempt update refused"));
@@ -57,14 +107,14 @@ pub(crate) fn run(task: &OsStr) -> io::Result<bool> {
             Ok(code == 0)
         }
         Ok(Outcome::TimedOut) => {
-            hold(&mut store, HoldReason::WallTimeout)?;
+            hold(store, HoldReason::WallTimeout)?;
             Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "fixture timed out; reconcile",
             ))
         }
         Err(error) => {
-            hold(&mut store, HoldReason::Indeterminate)?;
+            hold(store, HoldReason::Indeterminate)?;
             Err(error)
         }
     }
@@ -128,7 +178,7 @@ fn validate_boundary(engine: &Path) -> io::Result<&Path> {
     Ok(root)
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn validate_boundary(_engine: &Path) -> io::Result<&Path> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
@@ -136,6 +186,7 @@ fn validate_boundary(_engine: &Path) -> io::Result<&Path> {
     ))
 }
 
+#[cfg(not(windows))]
 fn reserve(root: &Path) -> io::Result<()> {
     let mut marker = OpenOptions::new()
         .write(true)

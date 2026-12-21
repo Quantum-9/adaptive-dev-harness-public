@@ -3,6 +3,16 @@ use std::io::{self, Write};
 use std::process::ExitCode;
 
 mod controller;
+#[cfg(target_os = "linux")]
+mod linux_launch;
+#[cfg(windows)]
+mod native_acl;
+#[cfg(windows)]
+mod native_boundary;
+#[cfg(windows)]
+mod native_epoch;
+#[cfg(windows)]
+mod native_launch;
 mod storage;
 mod worktree;
 
