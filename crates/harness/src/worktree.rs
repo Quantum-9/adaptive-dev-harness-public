@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
@@ -7,6 +8,9 @@ use std::process::{Command, Stdio};
 pub(crate) struct Worktree {
     pub(crate) path: PathBuf,
     pub(crate) revision: String,
+    pub(crate) base_revision: String,
+    capture: Option<Capture>,
+    witness: Option<(PathBuf, Vec<u8>)>,
 }
 
 struct Git<'a> {
@@ -124,14 +128,7 @@ pub(crate) fn prepare(
     let temp = expected_directory(temp, &root, "tmp")?;
     let common = ordinary_directory(&seed.join(".git"))?;
     let hooks = ordinary_directory(&home.join("hooks"))?;
-    let global = home.join("m0-test.gitconfig");
-    let global_metadata = fs::symlink_metadata(&global)?;
-    if !global_metadata.is_file() || linked(&global_metadata) || global_metadata.len() != 0 {
-        return Err(invalid("expected the empty private Git config"));
-    }
-    if hooks.read_dir()?.next().is_some() {
-        return Err(invalid("expected an empty private Git hooks directory"));
-    }
+    verify_private_git_home(&home, &hooks)?;
     let git_metadata = fs::symlink_metadata(git)?;
     if !git.is_absolute() || !git_metadata.is_file() || linked(&git_metadata) {
         return Err(invalid("expected the pinned absolute Git executable"));
@@ -176,7 +173,28 @@ pub(crate) fn prepare(
             "worktree preparation changed the seed or returned the wrong revision",
         ));
     }
-    Ok(Worktree { path, revision })
+    let capture = option_env!("ADH_M0_BUILD_CANDIDATE_FILE")
+        .map(|witness| Capture::seal(&client, &path, &seed, &home, witness))
+        .transpose()?;
+    Ok(Worktree {
+        path,
+        base_revision: revision.clone(),
+        revision,
+        capture,
+        witness: None,
+    })
+}
+
+fn verify_private_git_home(home: &Path, hooks: &Path) -> io::Result<()> {
+    let global = home.join("m0-test.gitconfig");
+    let global_metadata = fs::symlink_metadata(&global)?;
+    if !global_metadata.is_file() || linked(&global_metadata) || global_metadata.len() != 0 {
+        return Err(invalid("expected the empty private Git config"));
+    }
+    if hooks.read_dir()?.next().is_some() {
+        return Err(invalid("expected an empty private Git hooks directory"));
+    }
+    Ok(())
 }
 
 fn verify_seed(client: &Git<'_>, seed: &Path, common: &Path) -> io::Result<()> {
@@ -314,5 +332,326 @@ pub(crate) fn verify_frozen(
     if client.revision(&target.path)? != target.revision {
         return Err(invalid("offline Judge reference revision changed"));
     }
-    client.clean(&target.path)
+    client.clean(&target.path)?;
+    if let Some((path, expected)) = &target.witness
+        && ordinary_bytes(&target.path.join(path))? != *expected
+    {
+        return Err(invalid("replayed witness bytes changed"));
+    }
+    Ok(())
+}
+
+const GREEN_WITNESS: &[u8] = b"\nconst _ADH_WORKTREE_WITNESS: bool = true;\n";
+const RED_WITNESS: &[u8] = b"\nconst _ADH_WORKTREE_WITNESS:bool=true;\n";
+const MAX_FIXTURE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_FIXTURE_ENTRIES: usize = 16_384;
+
+#[derive(PartialEq, Eq)]
+enum Entry {
+    Directory(u32),
+    File(u32, Vec<u8>),
+}
+
+type Inventory = BTreeMap<PathBuf, Entry>;
+
+struct Capture {
+    seed: PathBuf,
+    witness: &'static str,
+    seed_files: Inventory,
+    home_files: Inventory,
+    worktree_files: Inventory,
+}
+
+impl Capture {
+    fn seal(
+        git: &Git<'_>,
+        path: &Path,
+        seed: &Path,
+        home: &Path,
+        witness: &'static str,
+    ) -> io::Result<Self> {
+        if !matches!(witness, "src/lib.rs" | "crates/harness/src/main.rs") {
+            return Err(invalid("unsupported build-sealed witness path"));
+        }
+        let entry = git.run(
+            path,
+            &[
+                OsStr::new("ls-files"),
+                OsStr::new("--error-unmatch"),
+                OsStr::new("--stage"),
+                OsStr::new("-z"),
+                OsStr::new("--"),
+                OsStr::new(witness),
+            ],
+        )?;
+        let ending = format!(" 0\t{witness}\0");
+        if !entry.starts_with(b"100644 ")
+            || !entry.ends_with(ending.as_bytes())
+            || entry
+                .strip_suffix(b"\0")
+                .is_none_or(|item| item.contains(&0))
+        {
+            return Err(invalid("witness path is not a regular tracked file"));
+        }
+        let status = git.run(
+            path,
+            &[
+                OsStr::new("status"),
+                OsStr::new("--porcelain=v1"),
+                OsStr::new("-z"),
+                OsStr::new("--untracked-files=all"),
+                OsStr::new("--ignored"),
+            ],
+        )?;
+        if !status.is_empty() {
+            return Err(invalid("fresh candidate workspace has unexpected files"));
+        }
+        Ok(Self {
+            seed: seed.to_path_buf(),
+            witness,
+            seed_files: inventory(seed)?,
+            home_files: inventory(home)?,
+            worktree_files: inventory(path)?,
+        })
+    }
+
+    fn take_witness(&self, source: &Path, home: &Path) -> io::Result<Vec<u8>> {
+        let witness = Path::new(self.witness);
+        if inventory(&self.seed)? != self.seed_files || inventory(home)? != self.home_files {
+            return Err(invalid(
+                "candidate changed the sealed seed or Git configuration",
+            ));
+        }
+        let mut observed = inventory(source)?;
+        let Some(Entry::File(base_mode, base)) = self.worktree_files.get(witness) else {
+            return Err(invalid("sealed witness file is unavailable"));
+        };
+        let Some(Entry::File(mode, bytes)) = observed.remove(witness) else {
+            return Err(invalid(
+                "candidate witness is missing or not a regular file",
+            ));
+        };
+        let suffix = bytes.strip_prefix(base.as_slice());
+        if mode != *base_mode || (suffix != Some(GREEN_WITNESS) && suffix != Some(RED_WITNESS)) {
+            return Err(invalid("candidate witness is not an exact allowed append"));
+        }
+        observed.insert(witness.to_path_buf(), Entry::File(*base_mode, base.clone()));
+        if observed != self.worktree_files {
+            return Err(invalid("candidate made an additional workspace change"));
+        }
+        Ok(bytes)
+    }
+}
+
+fn inventory(root: &Path) -> io::Result<Inventory> {
+    if ordinary_directory(root)? != root {
+        return Err(invalid("inventory root is not a stable ordinary directory"));
+    }
+    let mut map = BTreeMap::new();
+    let mut remaining = MAX_FIXTURE_BYTES;
+    let mut pending = vec![PathBuf::new()];
+    while let Some(relative) = pending.pop() {
+        let path = root.join(&relative);
+        let metadata = fs::symlink_metadata(&path)?;
+        if map.len() + pending.len() >= MAX_FIXTURE_ENTRIES || linked(&metadata) {
+            return Err(invalid(
+                "fixture contains a link or exceeds its inventory limit",
+            ));
+        }
+        let mode = entry_mode(&metadata);
+        let entry = if metadata.is_dir() {
+            for entry in fs::read_dir(path)? {
+                pending.push(relative.join(entry?.file_name()));
+                if map.len() + pending.len() >= MAX_FIXTURE_ENTRIES {
+                    return Err(invalid("fixture exceeds its inventory limit"));
+                }
+            }
+            Entry::Directory(mode)
+        } else if metadata.is_file() {
+            remaining = remaining
+                .checked_sub(metadata.len())
+                .ok_or_else(|| invalid("fixture exceeds its byte limit"))?;
+            Entry::File(mode, fs::read(path)?)
+        } else {
+            return Err(invalid("fixture contains a nonregular entry"));
+        };
+        map.insert(relative, entry);
+    }
+    Ok(map)
+}
+
+#[cfg(unix)]
+fn entry_mode(metadata: &fs::Metadata) -> u32 {
+    use std::os::unix::fs::MetadataExt;
+    metadata.mode()
+}
+
+#[cfg(windows)]
+fn entry_mode(metadata: &fs::Metadata) -> u32 {
+    use std::os::windows::fs::MetadataExt;
+
+    metadata.file_attributes() & 1
+}
+
+#[cfg(not(any(unix, windows)))]
+fn entry_mode(metadata: &fs::Metadata) -> u32 {
+    u32::from(metadata.permissions().readonly())
+}
+
+pub(crate) fn replay_candidate(
+    source: &Worktree,
+    git: &Path,
+    home: &Path,
+    temp: &Path,
+) -> io::Result<Worktree> {
+    let capture = source
+        .capture
+        .as_ref()
+        .ok_or_else(|| invalid("candidate capture was not sealed"))?;
+    let bytes = capture.take_witness(&source.path, home)?;
+    let base_revision = &source.base_revision;
+    let client = Git {
+        executable: git,
+        home,
+        temp,
+        hooks: home.join("hooks"),
+    };
+    let root = source
+        .path
+        .parent()
+        .ok_or_else(|| invalid("missing private fixture root"))?;
+    let destination = root.join("judge-replay");
+    let path = independent_checkout(&client, capture, &destination, base_revision)?;
+    client.clean(&path)?;
+    if client.revision(&path)? != *base_revision {
+        return Err(invalid("candidate replay did not start at its sealed base"));
+    }
+    let file = path.join(capture.witness);
+    let Some(Entry::File(_, base)) = capture.worktree_files.get(Path::new(capture.witness)) else {
+        return Err(invalid("missing sealed replay file"));
+    };
+    if ordinary_bytes(&file)? != *base {
+        return Err(invalid(
+            "replay checkout does not match sealed witness base",
+        ));
+    }
+    fs::write(&file, &bytes)?;
+    let revision = commit_witness(&client, &path, capture.witness, base_revision, &bytes)?;
+    Ok(Worktree {
+        path,
+        revision,
+        base_revision: base_revision.clone(),
+        capture: None,
+        witness: Some((PathBuf::from(capture.witness), bytes)),
+    })
+}
+
+fn independent_checkout(
+    git: &Git<'_>,
+    capture: &Capture,
+    destination: &Path,
+    base_revision: &str,
+) -> io::Result<PathBuf> {
+    let format = git.text(&capture.seed, &["rev-parse", "--show-object-format"])?;
+    if !matches!(format.as_str(), "sha1" | "sha256") {
+        return Err(invalid("unknown private Git object format"));
+    }
+    let format = format!("--object-format={format}");
+    fs::create_dir(destination)?;
+    let path = ordinary_directory(destination)?;
+    let args = ["init", "--quiet", &format];
+    git.run(&path, &args.map(OsStr::new))?;
+    let common = ordinary_directory(&path.join(".git"))?;
+    copy_sealed_objects(&capture.seed_files, &common.join("objects"))?;
+    let args = ["checkout", "--detach", base_revision];
+    git.run(&path, &args.map(OsStr::new))?;
+    verify_seed(git, &path, &common)?;
+    Ok(path)
+}
+
+fn copy_sealed_objects(sealed: &Inventory, objects: &Path) -> io::Result<()> {
+    use std::io::Write as _;
+
+    let prefix = Path::new(".git").join("objects");
+    for (name, entry) in sealed {
+        let Ok(relative) = name.strip_prefix(&prefix) else {
+            continue;
+        };
+        let Some(component) = relative.iter().next().and_then(OsStr::to_str) else {
+            continue;
+        };
+        if component != "pack"
+            && !(component.len() == 2 && component.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        {
+            continue;
+        }
+        let destination = objects.join(relative);
+        match entry {
+            Entry::Directory(_) => fs::create_dir_all(destination)?,
+            Entry::File(_, bytes) => fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(destination)?
+                .write_all(bytes)?,
+        }
+    }
+    Ok(())
+}
+
+fn commit_witness(
+    git: &Git<'_>,
+    path: &Path,
+    witness: &str,
+    base: &str,
+    bytes: &[u8],
+) -> io::Result<String> {
+    git.run(
+        path,
+        &[OsStr::new("add"), OsStr::new("--"), OsStr::new(witness)],
+    )?;
+    let args = [
+        "-c",
+        "user.name=Sealed M0 Fixture",
+        "-c",
+        "user.email=sealed-m0@invalid",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "--quiet",
+        "-m",
+        "Replay sealed inert witness",
+    ];
+    git.run(path, &args.map(OsStr::new))?;
+    let revision = git.revision(path)?;
+    let parent = git.text(path, &["rev-list", "--parents", "-n", "1", &revision])?;
+    let blob = format!("{revision}:{witness}");
+    let blob = git.run(
+        path,
+        &[
+            OsStr::new("cat-file"),
+            OsStr::new("blob"),
+            OsStr::new(&blob),
+        ],
+    )?;
+    let changed = git.run(
+        path,
+        &[
+            OsStr::new("diff-tree"),
+            OsStr::new("--no-commit-id"),
+            OsStr::new("--name-only"),
+            OsStr::new("-r"),
+            OsStr::new("-z"),
+            OsStr::new(&revision),
+        ],
+    )?;
+    if parent != format!("{revision} {base}")
+        || changed != format!("{witness}\0").as_bytes()
+        || blob != bytes
+    {
+        return Err(invalid(
+            "candidate replay commit differs from the captured bytes",
+        ));
+    }
+    git.clean(path)?;
+    Ok(revision)
 }

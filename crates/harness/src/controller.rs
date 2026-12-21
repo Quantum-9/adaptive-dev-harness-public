@@ -18,6 +18,8 @@ pub(crate) fn run(task: &OsStr) -> io::Result<bool> {
     ) else {
         return Ok(false);
     };
+    #[cfg(any(windows, target_os = "linux"))]
+    let lifecycle = crate::lifecycle::Lifecycle::begin()?;
     let engine = Path::new(engine_pin);
     let git = Path::new(git_pin);
     #[cfg(windows)]
@@ -39,25 +41,50 @@ pub(crate) fn run(task: &OsStr) -> io::Result<bool> {
     #[cfg(windows)]
     let _git = boundary.confirm_git(git)?;
     let target = worktree::prepare(root, &seed, git, &home, &temp)?;
+    #[cfg(any(windows, target_os = "linux"))]
+    lifecycle.remaining()?;
     #[cfg(windows)]
     let _worktree = boundary.confirm_worktree(&target.path)?;
+    let Some(mut store) = claim_attempt(&db, task, &target, engine_pin)? else {
+        return Ok(false);
+    };
+    #[cfg(windows)]
+    let _engine = boundary.confirm_engine(engine)?;
+    #[cfg(any(windows, target_os = "linux"))]
+    return run_and_grade(
+        &mut store,
+        task,
+        engine,
+        git,
+        &target,
+        (&home, &temp),
+        &lifecycle,
+    );
+    #[cfg(not(any(windows, target_os = "linux")))]
+    run_and_grade(&mut store, task, engine, git, &target, (&home, &temp))
+}
+
+fn claim_attempt(
+    db: &Path,
+    task: &OsStr,
+    target: &worktree::Worktree,
+    engine_pin: &str,
+) -> io::Result<Option<Store>> {
     let task_text = task.to_str().ok_or_else(|| invalid("task is not UTF-8"))?;
     let workspace = target
         .path
         .to_str()
         .ok_or_else(|| invalid("worktree is not UTF-8"))?;
     let binding = format!("{workspace}@{}", target.revision);
-    let mut store = open_fresh_store(&db)?;
+    let mut store = open_fresh_store(db)?;
     if !store
         .authorize(ATTEMPT, task_text, &binding, engine_pin)
         .map_err(io::Error::other)?
         || store.claim(ATTEMPT).map_err(io::Error::other)? != Claim::Granted
     {
-        return Ok(false);
+        return Ok(None);
     }
-    #[cfg(windows)]
-    let _engine = boundary.confirm_engine(engine)?;
-    run_and_grade(&mut store, task, engine, git, &target, &home, &temp)
+    Ok(Some(store))
 }
 
 fn run_and_grade(
@@ -66,40 +93,50 @@ fn run_and_grade(
     engine: &Path,
     git: &Path,
     target: &worktree::Worktree,
-    home: &Path,
-    temp: &Path,
+    directories: (&Path, &Path),
+    #[cfg(any(windows, target_os = "linux"))] lifecycle: &crate::lifecycle::Lifecycle,
 ) -> io::Result<bool> {
-    #[cfg(any(windows, target_os = "linux"))]
-    let mut deadline = None;
-    #[cfg(windows)]
-    let outcome =
-        crate::native_launch::run_policy(engine, task, &target.path, home, temp, &mut deadline);
-    #[cfg(target_os = "linux")]
-    let outcome =
-        crate::linux_launch::run_policy(engine, task, &target.path, home, temp, &mut deadline);
-    #[cfg(not(any(windows, target_os = "linux")))]
-    let outcome: io::Result<Outcome> = {
-        let _inputs = (task, engine);
-        Err(io::ErrorKind::Unsupported.into())
-    };
-    #[cfg(any(windows, target_os = "linux"))]
-    if let (Ok(Outcome::TimedOut), Some(deadline)) = (&outcome, deadline) {
-        use crate::timeout_policy::Deadline;
-        let hold_reason = match deadline {
-            Deadline::Command => HoldReason::CommandTimeout,
-            Deadline::Inactivity => HoldReason::InactivityTimeout,
-            Deadline::Wall => HoldReason::WallTimeout,
-        };
-        hold(store, hold_reason)?;
-        return Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "sealed fixture timeout; reconcile",
-        ));
-    }
+    let (home, temp) = directories;
+    let outcome = launch_engine(
+        task,
+        engine,
+        &target.path,
+        home,
+        temp,
+        #[cfg(any(windows, target_os = "linux"))]
+        lifecycle,
+    );
     if !matches!(outcome, Ok(Outcome::Exited(0))) {
         return finish(store, outcome);
     }
-    match grade(target, git, home, temp) {
+    let replay;
+    let grading_target = if option_env!("ADH_M0_BUILD_CANDIDATE_FILE").is_some() {
+        replay = match worktree::replay_candidate(target, git, home, temp) {
+            Ok(value) => value,
+            Err(error) => return finish(store, Err(error)),
+        };
+        if let Err(error) = record_grade_input(&replay, temp) {
+            return finish(store, Err(error));
+        }
+        &replay
+    } else {
+        target
+    };
+    let verdict = grade(
+        grading_target,
+        git,
+        home,
+        temp,
+        #[cfg(any(windows, target_os = "linux"))]
+        lifecycle,
+    );
+    #[cfg(any(windows, target_os = "linux"))]
+    if verdict.is_ok()
+        && let Err(error) = lifecycle.remaining()
+    {
+        return finish(store, Err(error));
+    }
+    match verdict {
         Ok(true) => finish(store, Ok(Outcome::Exited(0))),
         Ok(false) => {
             store.reject_judge(ATTEMPT).map_err(io::Error::other)?;
@@ -109,16 +146,88 @@ fn run_and_grade(
     }
 }
 
-fn grade(target: &worktree::Worktree, git: &Path, home: &Path, temp: &Path) -> io::Result<bool> {
+fn launch_engine(
+    task: &OsStr,
+    engine: &Path,
+    #[cfg(any(windows, target_os = "linux"))] target_path: &Path,
+    #[cfg(not(any(windows, target_os = "linux")))] _target_path: &Path,
+    home: &Path,
+    temp: &Path,
+    #[cfg(any(windows, target_os = "linux"))] lifecycle: &crate::lifecycle::Lifecycle,
+) -> io::Result<Outcome> {
+    #[cfg(any(windows, target_os = "linux"))]
+    let mut deadline = None;
+    #[cfg(windows)]
+    let outcome = crate::native_launch::run_policy(
+        engine,
+        task,
+        target_path,
+        home,
+        temp,
+        &mut deadline,
+        lifecycle,
+    );
+    #[cfg(target_os = "linux")]
+    let outcome = crate::linux_launch::run_policy(
+        engine,
+        task,
+        target_path,
+        home,
+        temp,
+        &mut deadline,
+        lifecycle,
+    );
+    #[cfg(not(any(windows, target_os = "linux")))]
+    let outcome: io::Result<Outcome> = {
+        let _inputs = (task, engine, home, temp);
+        Err(io::ErrorKind::Unsupported.into())
+    };
+    #[cfg(any(windows, target_os = "linux"))]
+    if let (Ok(Outcome::TimedOut), Some(reason)) = (&outcome, deadline) {
+        return Err(crate::lifecycle::expired(reason));
+    }
+    outcome
+}
+
+fn record_grade_input(target: &worktree::Worktree, temp: &Path) -> io::Result<()> {
+    use std::io::Write as _;
+    let mut receipt = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(temp.join("judge-input.receipt"))?;
+    writeln!(
+        receipt,
+        "base={}\ncandidate={}",
+        target.base_revision, target.revision
+    )?;
+    receipt.sync_all()
+}
+
+fn grade(
+    target: &worktree::Worktree,
+    git: &Path,
+    home: &Path,
+    temp: &Path,
+    #[cfg(any(windows, target_os = "linux"))] lifecycle: &crate::lifecycle::Lifecycle,
+) -> io::Result<bool> {
+    #[cfg(any(windows, target_os = "linux"))]
+    lifecycle.remaining()?;
     #[cfg(target_os = "linux")]
     if option_env!("ADH_M0_BUILD_TRUSTED_JUST").is_some() {
-        return crate::reference_judge::on_success(target, git, home, temp);
+        return crate::reference_judge::on_success(target, git, home, temp, lifecycle);
     }
     #[cfg(windows)]
     if option_env!("ADH_M0_BUILD_WINDOWS_JUDGE_SCRIPT").is_some() {
-        return crate::windows_judge::on_success(target, git, home, temp);
+        return crate::windows_judge::on_success(target, git, home, temp, lifecycle);
     }
-    crate::inner_judge::accepts(target, git, home, temp)
+    crate::inner_judge::accepts(
+        target,
+        git,
+        home,
+        temp,
+        #[cfg(any(windows, target_os = "linux"))]
+        lifecycle,
+    )
 }
 
 #[cfg(windows)]
@@ -161,7 +270,16 @@ fn finish(store: &mut Store, outcome: io::Result<Outcome>) -> io::Result<bool> {
             ))
         }
         Err(error) => {
-            hold(store, HoldReason::Indeterminate)?;
+            #[cfg(any(windows, target_os = "linux"))]
+            let reason = match crate::lifecycle::reason(&error) {
+                Some(crate::timeout_policy::Deadline::Wall) => HoldReason::WallTimeout,
+                Some(crate::timeout_policy::Deadline::Command) => HoldReason::CommandTimeout,
+                Some(crate::timeout_policy::Deadline::Inactivity) => HoldReason::InactivityTimeout,
+                None => HoldReason::Indeterminate,
+            };
+            #[cfg(not(any(windows, target_os = "linux")))]
+            let reason = HoldReason::Indeterminate;
+            hold(store, reason)?;
             Err(error)
         }
     }

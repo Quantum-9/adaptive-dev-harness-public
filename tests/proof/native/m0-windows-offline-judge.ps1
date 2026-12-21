@@ -46,11 +46,20 @@ function New-CleanDirectory([string]$Path) {
     if (Test-Path -LiteralPath $Path) { throw 'Judge scratch collision.' }
     [IO.FileSystemAclExtensions]::Create([IO.DirectoryInfo]::new($Path),$acl)
 }
+$stopFile=Join-Path $PrivateRoot 'judge.stop'
+function Assert-GradeContinues {
+    if ((Test-Path -LiteralPath $stopFile -PathType Leaf) -and [IO.File]::ReadAllText($stopFile) -ceq "STOP`n") {
+        throw 'Controller requested a graceful Judge stop.'
+    }
+}
 $root=Join-Path $PrivateRoot ('judge-win-'+[guid]::NewGuid().ToString('N').Substring(0,12))
 New-CleanDirectory $root
 foreach($child in @('home','tmp','cargo-home','deny','nextest')) { New-CleanDirectory (Join-Path $root $child) }
 $registry=Join-Path $CargoHome 'registry'
-Copy-Item -LiteralPath $registry -Destination "$root\cargo-home" -Recurse
+New-Item -ItemType Directory -Path "$root\cargo-home\registry" | Out-Null
+foreach($part in @('cache','index')) {
+    Copy-Item -LiteralPath (Join-Path $registry $part) -Destination "$root\cargo-home\registry" -Recurse
+}
 $emptyConfig="$root\home\gitconfig"
 [IO.File]::WriteAllBytes($emptyConfig,[byte[]]::new(0))
 $system=[Environment]::SystemDirectory
@@ -69,6 +78,7 @@ $common=@{
     GIT_ALLOW_PROTOCOL='file'; GIT_NO_REPLACE_OBJECTS='1'
 }
 function Invoke-JudgeTool([string]$Exe,[string[]]$Operands,[string]$Directory,[string]$Label) {
+    Assert-GradeContinues
     $options=[Diagnostics.ProcessStartInfo]::new($Exe)
     $options.WorkingDirectory=$Directory
     $options.UseShellExecute=$false
@@ -84,7 +94,10 @@ function Invoke-JudgeTool([string]$Exe,[string[]]$Operands,[string]$Directory,[s
         $child.StandardInput.Close()
         $out=$child.StandardOutput.ReadToEndAsync()
         $err=$child.StandardError.ReadToEndAsync()
-        if (-not $child.WaitForExit(600000)) { $child.Kill($true); $child.WaitForExit(); throw "Judge check exceeded its deadline: $Label" }
+        while (-not $child.WaitForExit(25)) {
+            Assert-GradeContinues
+        }
+        Assert-GradeContinues
         [IO.File]::WriteAllText("$root\$Label.log",$out.Result+$err.Result)
         if($child.ExitCode -ne 0){ throw "Judge check failed: $Label (exit $($child.ExitCode)); see $root" }
         $out.Result
@@ -104,6 +117,7 @@ foreach($gate in @('shellcheck','shfmt','actionlint')) {
     $null=Invoke-JudgeTool $Sh @('scripts/gate.sh',$gate) $proof $gate
     "pass $gate"
 }
+Assert-GradeContinues
 & "$PSScriptRoot\m0-offline-deny-windows.ps1" -Snapshot $Snapshot -Workspace $proof -Registry $registry -PrivateRoot "$root\deny" -CargoDeny "$ToolBin\cargo-deny.exe" -Cargo "$RustToolchain\bin\cargo.exe" -Git $Git
 . "$PSScriptRoot\m0-windows-msvc-env.ps1"
 $native=Get-OfflineMsvcEnvironment $MsvcToolset $WindowsSdk $WindowsSdkVersion
@@ -123,7 +137,9 @@ try {
 'pass fmt'
 $null=Invoke-JudgeTool $cargo @('clippy','--locked','--workspace','--all-targets','--','-D','warnings') $proof 'clippy'
 'pass clippy'
-& "$PSScriptRoot\m0-windows-acceptance.ps1" -Workspace $proof -PrivateRoot "$root\nextest" -Git $Git -Sh $Sh -ToolBin $ToolBin -CargoHome $CargoHome -RustupHome $RustupHome -RustToolchain $RustToolchain -MsvcToolset $MsvcToolset -WindowsSdk $WindowsSdk -WindowsSdkVersion $WindowsSdkVersion
+Assert-GradeContinues
+& "$PSScriptRoot\m0-windows-acceptance.ps1" -Workspace $proof -PrivateRoot "$root\nextest" -Git $Git -Sh $Sh -ToolBin $ToolBin -CargoHome $CargoHome -RustupHome $RustupHome -RustToolchain $RustToolchain -MsvcToolset $MsvcToolset -WindowsSdk $WindowsSdk -WindowsSdkVersion $WindowsSdkVersion -StopFile $stopFile
+Assert-GradeContinues
 $after=(Invoke-JudgeTool $Git @('--no-optional-locks','-C',$Workspace,'rev-parse','--verify','HEAD^{commit}') $root 'input-head-after').Trim()
 if ($after -cne $head) { throw 'Judge input revision changed.' }
 "pass native offline Judge ($head)"

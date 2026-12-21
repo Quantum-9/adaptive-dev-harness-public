@@ -9,7 +9,8 @@ param(
  [Parameter(Mandatory)][string]$RustToolchain,
  [Parameter(Mandatory)][string]$MsvcToolset,
  [Parameter(Mandatory)][string]$WindowsSdk,
- [Parameter(Mandatory)][string]$WindowsSdkVersion
+ [Parameter(Mandatory)][string]$WindowsSdkVersion,
+ [string]$StopFile
 )
 $ErrorActionPreference='Stop'
 foreach($path in @($Workspace,$PrivateRoot,$ToolBin,$CargoHome,$RustupHome,$RustToolchain,$Git,$Sh)){
@@ -65,7 +66,10 @@ $git=$Git
 $shell=$Sh
 $rustc=Join-Path $RustToolchain 'bin\rustc.exe'
 $cargo=Join-Path $RustToolchain 'bin\cargo.exe'
-Copy-Item -LiteralPath (Join-Path $CargoHome 'registry') -Destination "$root\cargo-home" -Recurse
+New-Item -ItemType Directory -Path "$root\cargo-home\registry" | Out-Null
+foreach($part in @('cache','index')) {
+    Copy-Item -LiteralPath (Join-Path (Join-Path $CargoHome 'registry') $part) -Destination "$root\cargo-home\registry" -Recurse
+}
 $system=[Environment]::SystemDirectory
 $windows=[IO.Path]::GetDirectoryName($system)
 $common=@{
@@ -84,7 +88,13 @@ $common=@{
 $native=Get-OfflineMsvcEnvironment $MsvcToolset $WindowsSdk $WindowsSdkVersion
 foreach($pair in $native.Values.GetEnumerator()){$common[$pair.Key]=$pair.Value}
 $common.PATH="$($native.Bin);$($common.PATH)"
+function Assert-GradeContinues {
+ if ($StopFile -and (Test-Path -LiteralPath $StopFile -PathType Leaf) -and [IO.File]::ReadAllText($StopFile) -ceq "STOP`n") {
+    throw 'Controller requested a graceful acceptance stop.'
+ }
+}
 function Invoke-FixtureTool([string]$Tool,[string[]]$Operands,[string]$Label,[string]$Directory=$root) {
+ Assert-GradeContinues
  if(-not (Test-Path -LiteralPath $Tool -PathType Leaf) -or ((Get-Item -LiteralPath $Tool).Attributes -band [IO.FileAttributes]::ReparsePoint)){
    throw "Pinned non-reparse tool missing: $Tool"
  }
@@ -99,7 +109,8 @@ function Invoke-FixtureTool([string]$Tool,[string[]]$Operands,[string]$Label,[st
  try{
   $process.StandardInput.Close()
   $out=$process.StandardOutput.ReadToEndAsync(); $err=$process.StandardError.ReadToEndAsync()
-  $process.WaitForExit()
+  while (-not $process.WaitForExit(25)) { Assert-GradeContinues }
+  Assert-GradeContinues
   ($out.Result+$err.Result) | Set-Content -Encoding utf8NoBOM "$root\$Label.log"
   $process.ExitCode | Set-Content "$root\$Label.status"
   return $process.ExitCode

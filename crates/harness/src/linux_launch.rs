@@ -13,13 +13,15 @@ pub(super) fn run_policy(
     home: &Path,
     temp: &Path,
     deadline: &mut Option<crate::timeout_policy::Deadline>,
+    lifecycle: &crate::lifecycle::Lifecycle,
 ) -> io::Result<Outcome> {
     use crate::fixture_stream::FixtureStream;
-    use crate::timeout_policy::{Budget, Policy};
+    use crate::timeout_policy::Budget;
     let root = home
         .parent()
         .ok_or_else(|| io::Error::other("missing inert root"))?;
-    let policy = Policy::sealed()?;
+    let clock = Instant::now();
+    let policy = lifecycle.engine_policy()?;
     let mut stream = FixtureStream::create(&root.join("engine.events"))?;
     let mut budget = Budget::new(policy);
     let mut command = Command::new(executable);
@@ -33,7 +35,6 @@ pub(super) fn run_policy(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    let clock = Instant::now();
     let child = LinuxProcess::spawn(&mut command)?;
     let stop_path = root.join("engine.stop");
     match run_until_stop(

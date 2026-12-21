@@ -1,18 +1,17 @@
 use crate::worktree::{self, Worktree};
-use harness_os::LinuxProcess;
 use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io;
 use std::path::Path;
-use std::process::{Command, ExitStatus, Stdio};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::process::{ExitStatus, Stdio};
+use std::time::Duration;
 
 pub(super) fn on_success(
     target: &Worktree,
     git: &Path,
     home: &Path,
     temp: &Path,
+    lifecycle: &crate::lifecycle::Lifecycle,
 ) -> io::Result<bool> {
     let (Some(just), Some(snapshot), Some(revision), Some(tool_path), Some(cargo_home)) = (
         option_env!("ADH_M0_BUILD_TRUSTED_JUST"),
@@ -23,7 +22,7 @@ pub(super) fn on_success(
     ) else {
         return Err(io::Error::other("sealed Judge prototype is not configured"));
     };
-    if target.revision != revision {
+    if target.base_revision != revision {
         return Err(io::Error::other("trusted offline reference changed"));
     }
     for input in [just, snapshot] {
@@ -41,7 +40,18 @@ pub(super) fn on_success(
     let log = temp.join("judge-output.log");
     let output = OpenOptions::new().create_new(true).write(true).open(&log)?;
     let error = output.try_clone()?;
-    let mut command = Command::new(just);
+    let stage = lifecycle.stage(Duration::from_secs(600))?;
+    let rustup = option_env!("ADH_M0_BUILD_TRUSTED_RUSTUP_HOME")
+        .ok_or_else(|| io::Error::other("missing trusted Rustup root"))?;
+    let mut command = crate::linux_grade::reference_command(
+        Path::new(just),
+        &target.path,
+        home,
+        temp,
+        Path::new(cargo_home),
+        Path::new(rustup),
+        Path::new(snapshot),
+    )?;
     command
         .current_dir(&target.path)
         .env_clear()
@@ -49,11 +59,7 @@ pub(super) fn on_success(
         .env("HOME", home)
         .env("USERPROFILE", home)
         .env("CARGO_HOME", cargo_home)
-        .env(
-            "RUSTUP_HOME",
-            option_env!("ADH_M0_BUILD_TRUSTED_RUSTUP_HOME")
-                .ok_or_else(|| io::Error::other("missing trusted Rustup root"))?,
-        )
+        .env("RUSTUP_HOME", rustup)
         .env("CARGO_NET_OFFLINE", "true")
         .env("TMPDIR", temp)
         .env("LC_ALL", "C")
@@ -61,8 +67,9 @@ pub(super) fn on_success(
         .stdin(Stdio::null())
         .stdout(Stdio::from(output))
         .stderr(Stdio::from(error));
-    let status = wait(LinuxProcess::spawn(&mut command)?)?;
+    let status = crate::linux_grade::wait(command, &stage, temp)?;
     worktree::verify_frozen(target, git, home, temp)?;
+    stage.check()?;
     verdict(status, &log)
 }
 
@@ -81,30 +88,4 @@ fn verdict(status: ExitStatus, log: &Path) -> io::Result<bool> {
     Err(io::Error::other(
         "reference Judge did not return a conclusive verdict",
     ))
-}
-
-fn wait(child: LinuxProcess) -> io::Result<ExitStatus> {
-    let clock = Instant::now();
-    loop {
-        match child.exited() {
-            Ok(true) => break,
-            Ok(false) => {}
-            Err(error) => {
-                child.terminate()?;
-                crate::linux_launch::reap_bounded(child)?;
-                return Err(error);
-            }
-        }
-        if clock.elapsed() >= Duration::from_secs(600) {
-            child.terminate()?;
-            crate::linux_launch::reap_bounded(child)?;
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "isolated reference Judge timed out",
-            ));
-        }
-        thread::sleep(Duration::from_millis(20));
-    }
-    child.terminate()?;
-    child.reap()
 }
