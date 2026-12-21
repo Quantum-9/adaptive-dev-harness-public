@@ -1,72 +1,146 @@
 use std::io;
 use std::time::Duration;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+const MAX_MILLIS: u64 = 86_400_000;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct Policy {
+    pub(super) command: Duration,
+    pub(super) inactivity: Duration,
+    pub(super) wall: Duration,
+    pub(super) grace: Duration,
+}
+
+impl Policy {
+    pub(super) fn sealed() -> io::Result<Self> {
+        Self::parse(
+            option_env!("ADH_M0_BUILD_TEST_TIMEOUT_POLICY")
+                .unwrap_or(include_str!("../../../.config/controller-timeouts.conf")),
+        )
+    }
+
+    pub(super) fn parse(input: &str) -> io::Result<Self> {
+        if input.len() > 256 {
+            return Err(invalid("timeout policy too large"));
+        }
+        let (mut command, mut inactivity, mut wall, mut grace) = (None, None, None, None);
+        for line in input.lines() {
+            let (key, number) = line
+                .split_once('=')
+                .ok_or_else(|| invalid("malformed timeout policy"))?;
+            let slot = match key {
+                "command_ms" => &mut command,
+                "inactivity_ms" => &mut inactivity,
+                "wall_ms" => &mut wall,
+                "grace_ms" => &mut grace,
+                _ => return Err(invalid("unknown timeout policy setting")),
+            };
+            let value = number.parse::<u64>().map_err(io::Error::other)?;
+            if !number.bytes().all(|byte| byte.is_ascii_digit())
+                || !(1..=MAX_MILLIS).contains(&value)
+                || slot.replace(Duration::from_millis(value)).is_some()
+            {
+                return Err(invalid("invalid or duplicate timeout setting"));
+            }
+        }
+        match (command, inactivity, wall, grace) {
+            (Some(command), Some(inactivity), Some(wall), Some(grace)) => Ok(Self {
+                command,
+                inactivity,
+                wall,
+                grace,
+            }),
+            _ => Err(invalid("incomplete timeout policy")),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Deadline {
     Command,
     Inactivity,
     Wall,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Event {
     Started,
     Finished,
     Activity,
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(super) struct Policy;
-
-impl Policy {
-    pub(super) fn parse(input: &str) -> io::Result<Self> {
-        input.parse()
-    }
-}
-
-impl std::str::FromStr for Policy {
-    type Err = io::Error;
-
-    fn from_str(_input: &str) -> io::Result<Self> {
-        Ok(Self)
-    }
-}
-
 pub(super) struct Budget {
-    last_poll: Option<Duration>,
-    deadlines: [(Deadline, Option<Duration>); 3],
+    policy: Policy,
+    seen: Duration,
+    activity: Duration,
+    command: Option<Duration>,
+    expired: Option<Deadline>,
 }
 
 impl Budget {
-    pub(super) fn new(_policy: Policy) -> Self {
+    pub(super) fn new(policy: Policy) -> Self {
         Self {
-            last_poll: None,
-            deadlines: [
-                (Deadline::Command, None),
-                (Deadline::Inactivity, None),
-                (Deadline::Wall, None),
-            ],
+            policy,
+            seen: Duration::ZERO,
+            activity: Duration::ZERO,
+            command: None,
+            expired: None,
         }
     }
 
-    pub(super) fn poll(&mut self, now: Duration) -> io::Result<Option<Deadline>> {
-        if self.last_poll.is_some_and(|last| now < last) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "poll time moved backwards",
-            ));
+    pub(super) fn event(
+        &mut self,
+        event: Event,
+        elapsed: Duration,
+    ) -> io::Result<Option<Deadline>> {
+        if let Some(expired) = self.poll(elapsed)? {
+            return Ok(Some(expired));
         }
-        self.last_poll = Some(now);
-        Ok(self
-            .deadlines
-            .iter()
-            .find_map(|&(kind, at)| at.is_some_and(|deadline| now >= deadline).then_some(kind)))
+        match (event, self.command) {
+            (Event::Started, None) => self.command = Some(elapsed),
+            (Event::Finished, Some(_)) => self.command = None,
+            (Event::Activity, _) => {}
+            _ => return Err(invalid("unexpected command boundary event")),
+        }
+        self.activity = elapsed;
+        Ok(None)
     }
 
-    pub(super) fn event(&mut self, _event: Event, now: Duration) -> io::Result<Option<Deadline>> {
-        self.poll(now)
+    pub(super) fn idle(&self) -> bool {
+        self.command.is_none()
+    }
+
+    pub(super) fn poll(&mut self, elapsed: Duration) -> io::Result<Option<Deadline>> {
+        if elapsed < self.seen {
+            return Err(invalid("timeout clock moved backwards"));
+        }
+        self.seen = elapsed;
+        if self.expired.is_none() {
+            let command = self
+                .command
+                .map(|start| (start.saturating_add(self.policy.command), Deadline::Command));
+            self.expired = [
+                Some((self.policy.wall, Deadline::Wall)),
+                command,
+                Some((
+                    self.activity.saturating_add(self.policy.inactivity),
+                    Deadline::Inactivity,
+                )),
+            ]
+            .into_iter()
+            .flatten()
+            .filter(|(deadline, _)| elapsed >= *deadline)
+            .min_by_key(|(deadline, _)| *deadline)
+            .map(|(_, reason)| reason);
+        }
+        Ok(self.expired)
     }
 }
 
+fn invalid(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+#[cfg(test)]
 #[path = "timeout_policy_tests.rs"]
 mod tests;

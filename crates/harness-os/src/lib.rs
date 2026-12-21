@@ -1,16 +1,14 @@
 #[cfg(target_os = "linux")]
-#[path = "linux.rs"]
-mod platform;
+mod linux;
 
 #[cfg(windows)]
-#[path = "windows.rs"]
-mod platform;
+mod windows;
 
 #[cfg(target_os = "linux")]
-pub use platform::LinuxProcess;
+pub use linux::LinuxProcess;
 
 #[cfg(windows)]
-pub use platform::{
+pub use windows::{
     PathKind, WindowsJob, drive_type, filesystem_name, inspect, security, start_windows_wide,
 };
 

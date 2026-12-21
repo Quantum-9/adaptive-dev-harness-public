@@ -15,6 +15,11 @@ const OBSERVATIONS_SCHEMA: &str = "CREATE TABLE attempt_observations (
     reason TEXT NOT NULL CHECK (reason IN ('wall-timeout', 'indeterminate'))
 ) STRICT";
 
+const POLICY_OBSERVATIONS_SCHEMA: &str = "CREATE TABLE attempt_observations (
+    id TEXT PRIMARY KEY NOT NULL REFERENCES attempts(id),
+    reason TEXT NOT NULL CHECK (reason IN ('wall-timeout', 'indeterminate', 'command-timeout', 'inactivity-timeout', 'judge-rejection'))
+) STRICT";
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Claim {
     Granted,
@@ -23,23 +28,19 @@ pub(crate) enum Claim {
 
 #[derive(Clone, Copy)]
 pub(crate) enum HoldReason {
-    #[cfg(test)]
-    CommandTimeout,
-    #[cfg(test)]
-    InactivityTimeout,
     WallTimeout,
     Indeterminate,
+    CommandTimeout,
+    InactivityTimeout,
 }
 
 impl HoldReason {
     fn as_str(self) -> &'static str {
         match self {
-            #[cfg(test)]
-            Self::CommandTimeout => "command-timeout",
-            #[cfg(test)]
-            Self::InactivityTimeout => "inactivity-timeout",
             Self::WallTimeout => "wall-timeout",
             Self::Indeterminate => "indeterminate",
+            Self::CommandTimeout => "command-timeout",
+            Self::InactivityTimeout => "inactivity-timeout",
         }
     }
 }
@@ -124,10 +125,25 @@ impl Store {
         Ok(changed == 1)
     }
 
-    #[cfg(test)]
     pub(crate) fn reject_judge(&mut self, attempt: &str) -> Result<()> {
-        let _ = (self, attempt);
-        Err(Error::InvalidQuery)
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let recorded = transaction.execute(
+            "INSERT INTO attempt_observations (id, reason)
+             SELECT id, 'judge-rejection' FROM attempts WHERE id = ?1 AND state = 'claimed'
+             ON CONFLICT(id) DO NOTHING",
+            [attempt],
+        )?;
+        if recorded != 1
+            || transaction.execute(
+                "UPDATE attempts SET state = 'failed' WHERE id = ?1 AND state = 'claimed'",
+                [attempt],
+            )? != 1
+        {
+            return Err(Error::InvalidQuery);
+        }
+        transaction.commit()
     }
 
     pub(crate) fn finish(&mut self, attempt: &str, good: bool) -> Result<bool> {
@@ -146,26 +162,42 @@ impl Store {
 }
 
 fn migrate(connection: &mut Connection) -> Result<()> {
-    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let version: i64 = transaction.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    let objects: i64 = transaction.query_row(
+    let migration = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let version: i64 = migration.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    let objects: i64 = migration.query_row(
         "SELECT count(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite\\_%' ESCAPE '\\'",
         [],
         |row| row.get(0),
     )?;
     match (version, objects) {
-        (0, 0) => transaction.execute_batch(SCHEMA)?,
-        (1, 1) => require_schema(&transaction, "attempts", SCHEMA)?,
+        (0, 0) => migration.execute_batch(SCHEMA)?,
+        (1, 1) => require_schema(&migration, "attempts", SCHEMA)?,
         (2, 2) => {
-            require_schema(&transaction, "attempts", SCHEMA)?;
-            require_schema(&transaction, "attempt_observations", OBSERVATIONS_SCHEMA)?;
-            return transaction.commit();
+            require_schema(&migration, "attempts", SCHEMA)?;
+            require_schema(&migration, "attempt_observations", OBSERVATIONS_SCHEMA)?;
+            migration
+                .execute_batch("ALTER TABLE attempt_observations RENAME TO old_observations")?;
+        }
+        (3, 2) => {
+            require_schema(&migration, "attempts", SCHEMA)?;
+            require_schema(
+                &migration,
+                "attempt_observations",
+                POLICY_OBSERVATIONS_SCHEMA,
+            )?;
+            return migration.commit();
         }
         _ => return Err(Error::InvalidQuery),
     }
-    transaction.execute_batch(OBSERVATIONS_SCHEMA)?;
-    transaction.pragma_update(None, "user_version", 2)?;
-    transaction.commit()
+    migration.execute_batch(POLICY_OBSERVATIONS_SCHEMA)?;
+    if version == 2 {
+        migration.execute_batch(
+            "INSERT INTO attempt_observations SELECT id, reason FROM old_observations;
+            DROP TABLE old_observations;",
+        )?;
+    }
+    migration.pragma_update(None, "user_version", 3)?;
+    migration.commit()
 }
 
 fn require_schema(transaction: &Transaction<'_>, table: &str, expected: &str) -> Result<()> {
