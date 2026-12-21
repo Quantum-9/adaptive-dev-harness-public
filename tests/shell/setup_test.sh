@@ -2,6 +2,15 @@ set -eu
 LC_ALL=C
 export LC_ALL
 
+fixture_git_test=no
+if [ "${1:-}" = --fixture-git-environment ]; then
+	if [ "$#" -ne 1 ]; then
+		printf '%s\n' 'setup test: --fixture-git-environment takes no other arguments' >&2
+		exit 2
+	fi
+	fixture_git_test=yes
+fi
+
 repo=$(CDPATH='' cd "$(dirname "$0")/../.." && pwd -P)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -10,6 +19,9 @@ failed=0
 skipped=0
 
 for utility in tar chmod cp git sha256sum mkdir mktemp rm tail; do
+	if [ "$utility" = git ] && [ "$fixture_git_test" = yes ]; then
+		continue
+	fi
 	real=$(command -v "$utility")
 	case $utility in
 	tar) REAL_TAR=$real ;;
@@ -484,6 +496,9 @@ prepare() {
 		"$FIXTURE/assets" "$FIXTURE/profile" "${BIN_DIR%/bin}" \
 		"$WINDOWS_SYSTEM_DIR" "$FIXTURE/system-tmp"
 	"$REAL_GIT" -C "$PROJECT" init -q
+	if [ "$fixture_git_test" = yes ]; then
+		return 0
+	fi
 	printf '[toolchain]\nchannel = "1.100.1"\n' >"$PROJECT/rust-toolchain.toml"
 	for empty in calls urls fence-errors path-errors uname-calls mktemp-calls; do
 		: >"$FIXTURE/$empty"
@@ -566,7 +581,42 @@ prepare_hooks_variable() {
 	"$REAL_CP" "$named" "$FIXTURE/named-before"
 }
 
+run_setup_child() {
+	status=0
+	(
+		cd "$PROJECT" || exit 93
+		PATH=$EXPECTED_PATH
+		export PATH
+		hash -r || exit 93
+		for fake in $fake_commands; do
+			if ! resolved=$(command -v "$fake") || [ "$resolved" != "$fakes/$fake" ]; then
+				printf 'fixture guard: %s resolved to %s, expected %s\n' \
+					"$fake" "${resolved:-nothing}" "$fakes/$fake" >&2
+				exit 93
+			fi
+		done
+		http_proxy=http://127.0.0.1:1
+		https_proxy=$http_proxy
+		all_proxy=$http_proxy
+		HTTP_PROXY=$http_proxy
+		HTTPS_PROXY=$http_proxy
+		ALL_PROXY=$http_proxy
+		NO_PROXY=
+		no_proxy=
+		export http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY no_proxy
+		if [ -n "$hooks_variable" ]; then
+			export "${hooks_variable?}"
+		fi
+		exec sh "$setup_script" </dev/null
+	) \
+		>"$FIXTURE/stdout" 2>"$FIXTURE/stderr" || status=$?
+}
+
 check_case() {
+	if [ "$2" = fixture-git-environment ]; then
+		check_fixture_git_environment
+		return
+	fi
 	prepare "$@"
 	hooks_variable=
 	case $MODE in
@@ -613,34 +663,7 @@ check_case() {
 	RUSTUP_AUTO_INSTALL=${caller_auto_install:-1}
 	EXPECTED_PATH=$fakes:$PATH
 	export RUSTUP_AUTO_INSTALL EXPECTED_PATH
-	status=0
-	(
-		cd "$PROJECT" || exit 93
-		PATH=$EXPECTED_PATH
-		export PATH
-		hash -r || exit 93
-		for fake in $fake_commands; do
-			if ! resolved=$(command -v "$fake") || [ "$resolved" != "$fakes/$fake" ]; then
-				printf 'fixture guard: %s resolved to %s, expected %s\n' \
-					"$fake" "${resolved:-nothing}" "$fakes/$fake" >&2
-				exit 93
-			fi
-		done
-		http_proxy=http://127.0.0.1:1
-		https_proxy=$http_proxy
-		all_proxy=$http_proxy
-		HTTP_PROXY=$http_proxy
-		HTTPS_PROXY=$http_proxy
-		ALL_PROXY=$http_proxy
-		NO_PROXY=
-		no_proxy=
-		export http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY no_proxy
-		if [ -n "$hooks_variable" ]; then
-			export "${hooks_variable?}"
-		fi
-		exec sh "$setup_script" </dev/null
-	) \
-		>"$FIXTURE/stdout" 2>"$FIXTURE/stderr" || status=$?
+	run_setup_child
 	case $MODE in
 	success | home-fallback | profile-fallback | override-parent | override-unrelated | tmpdir-space | toolchain-in-value | auto-install | curl-config | mac-mutants-pin | git-config | git-dir | git-common-dir) expected_status=0 ;;
 	*) expected_status=1 ;;
@@ -1084,6 +1107,105 @@ run_case() {
 		printf 'FAIL %s: %s\n' "$case_name" "$detail"
 	fi
 }
+
+check_fixture_git_environment() {
+	REAL_GIT=$work/fixture-git
+	cat >"$REAL_GIT" <<'FAKE'
+#!/bin/sh
+set -eu
+root=${0%/*}
+case $# in
+    0)
+        project=$(pwd -P)
+        call=setup-child ;;
+    4)
+        [ "$1" = -C ] && [ "$3" = init ] && [ "$4" = -q ] || exit 92
+        project=$2
+        call=first-init
+        if [ -d "$project/.git" ]; then call=second-init; fi ;;
+    *) exit 92 ;;
+esac
+case $project in "$root"/*/project*) ;; *) exit 92 ;; esac
+fixture=${project%/*}
+case ${fixture#"$root"/} in ''|.|..|*/*) exit 92 ;; esac
+[ -d "$project" ] || exit 92
+if [ "$call" != setup-child ]; then
+    command mkdir -p "$project/.git"
+fi
+for key in GIT_DIR GIT_OBJECT_DIRECTORY gIt_iNdEx_fIlE; do
+    case $key in
+        GIT_DIR) present=${GIT_DIR+x}; value=${GIT_DIR-} ;;
+        GIT_OBJECT_DIRECTORY) present=${GIT_OBJECT_DIRECTORY+x}; value=${GIT_OBJECT_DIRECTORY-} ;;
+        gIt_iNdEx_fIlE) present=${gIt_iNdEx_fIlE+x}; value=${gIt_iNdEx_fIlE-} ;;
+    esac
+    if [ "$present" = x ]; then
+        : >"$fixture/$call-$key"
+        if [ "$value" = "$root/intentional" ]; then
+            : >"$fixture/$call-$key-intentional"
+        fi
+    fi
+done
+: >"$fixture/$call"
+FAKE
+	"$REAL_CHMOD" +x "$REAL_GIT"
+	"$REAL_MKDIR" "$work/intentional"
+	unset GIT_DIR GIT_OBJECT_DIRECTORY gIt_iNdEx_fIlE
+	for key in GIT_DIR GIT_OBJECT_DIRECTORY gIt_iNdEx_fIlE; do
+		prepare "control-$key" success linux
+		check_fixture_git_clean_start
+		hooks_variable=$key=$work/intentional
+		setup_script=$REAL_GIT
+		fake_commands=
+		EXPECTED_PATH=$fakes:$PATH
+		export EXPECTED_PATH
+		run_setup_child
+		[ "$status" -eq 0 ] || complain "setup-child recorder failed for $key (status $status)"
+		[ -f "$FIXTURE/setup-child" ] && [ -f "$FIXTURE/setup-child-$key-intentional" ] ||
+			complain "setup-child recorder did not receive deliberate $key"
+		for other_key in GIT_DIR GIT_OBJECT_DIRECTORY gIt_iNdEx_fIlE; do
+			if [ "$other_key" != "$key" ] && [ -f "$FIXTURE/setup-child-$other_key" ]; then
+				complain "deliberate input control for $key also received $other_key"
+			fi
+		done
+		prepare "after-$key" success linux
+		check_fixture_git_clean_start
+	done
+	leaks=
+	for fixture_mode in success override-tab override-space; do
+		GIT_DIR=
+		GIT_OBJECT_DIRECTORY=
+		gIt_iNdEx_fIlE=
+		export GIT_DIR GIT_OBJECT_DIRECTORY gIt_iNdEx_fIlE
+		prepare "inherited-$fixture_mode" "$fixture_mode" linux
+		calls='first-init'
+		case $fixture_mode in
+		override-tab | override-space) calls='first-init second-init' ;;
+		esac
+		for call in $calls; do
+			[ -f "$FIXTURE/$call" ] || complain "inert git did not record $fixture_mode $call"
+			for key in GIT_DIR GIT_OBJECT_DIRECTORY gIt_iNdEx_fIlE; do
+				if [ -f "$FIXTURE/$call-$key" ]; then
+					leaks="${leaks}${leaks:+; }$fixture_mode $call $key"
+				fi
+			done
+		done
+	done
+	[ -z "$leaks" ] || complain "fixture-owned git inherited unexpected Git variables: $leaks"
+}
+
+check_fixture_git_clean_start() {
+	[ -f "$FIXTURE/first-init" ] || complain 'inert git did not record the clean startup'
+	for clean_key in GIT_DIR GIT_OBJECT_DIRECTORY gIt_iNdEx_fIlE; do
+		[ ! -e "$FIXTURE/first-init-$clean_key" ] || complain "clean startup control received $clean_key"
+	done
+}
+
+if [ "$fixture_git_test" = yes ]; then
+	run_case fixture_git_ignores_inherited_environment fixture-git-environment linux
+	printf '%s passed, %s failed, %s skipped\n' "$passed" "$failed" "$skipped"
+	[ "$passed" -eq 1 ] && [ "$failed" -eq 0 ] && [ "$skipped" -eq 0 ]
+	exit $?
+fi
 
 run_case setup_installs_linux_assets_and_accepts_crlf_versions success linux
 run_case setup_installs_macos_assets success mac
