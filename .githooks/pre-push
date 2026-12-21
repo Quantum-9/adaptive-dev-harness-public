@@ -2,6 +2,10 @@
 set -eu
 
 offline_root=${ADH_OFFLINE_PROOF_ROOT:-}
+case $offline_root in
+/*) ;;
+*) exec just check ;;
+esac
 if [ -n "$offline_root" ] && [ "$#" -eq 2 ] &&
 	[ "$1" = "$offline_root/remote.git" ] && [ "$2" = "$offline_root/remote.git" ]; then
 	refuse() {
