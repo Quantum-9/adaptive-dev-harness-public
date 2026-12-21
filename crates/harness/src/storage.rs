@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use rusqlite::{Connection, Error, Result, TransactionBehavior, params};
+use rusqlite::{Connection, Error, Result, Transaction, TransactionBehavior, params};
 
 const SCHEMA: &str = "CREATE TABLE attempts (
     id TEXT PRIMARY KEY NOT NULL,
@@ -10,16 +10,30 @@ const SCHEMA: &str = "CREATE TABLE attempts (
     state TEXT NOT NULL CHECK (state IN ('ready', 'claimed', 'succeeded', 'failed'))
 ) STRICT";
 
+const OBSERVATIONS_SCHEMA: &str = "CREATE TABLE attempt_observations (
+    id TEXT PRIMARY KEY NOT NULL REFERENCES attempts(id),
+    reason TEXT NOT NULL CHECK (reason IN ('wall-timeout', 'indeterminate'))
+) STRICT";
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Claim {
     Granted,
     Unavailable,
 }
 
-#[cfg(test)]
+#[derive(Clone, Copy)]
 pub(crate) enum HoldReason {
     WallTimeout,
     Indeterminate,
+}
+
+impl HoldReason {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::WallTimeout => "wall-timeout",
+            Self::Indeterminate => "indeterminate",
+        }
+    }
 }
 
 pub(crate) struct Store {
@@ -29,6 +43,7 @@ pub(crate) struct Store {
 impl Store {
     pub(crate) fn open(path: &Path) -> Result<Self> {
         let mut connection = Connection::open(path)?;
+        connection.pragma_update(None, "foreign_keys", "ON")?;
         connection.pragma_update(None, "synchronous", "FULL")?;
         migrate(&mut connection)?;
         let mode: String =
@@ -76,9 +91,18 @@ impl Store {
         })
     }
 
-    #[cfg(test)]
-    pub(crate) fn record_hold(&mut self, _attempt: &str, _reason: HoldReason) -> Result<bool> {
-        self.connection.query_row("SELECT 0", [], |row| row.get(0))
+    pub(crate) fn record_hold(&mut self, attempt: &str, reason: HoldReason) -> Result<bool> {
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = transaction.execute(
+            "INSERT INTO attempt_observations (id, reason)
+             SELECT id, ?2 FROM attempts WHERE id = ?1 AND state = 'claimed'
+             ON CONFLICT(id) DO NOTHING",
+            params![attempt, reason.as_str()],
+        )?;
+        transaction.commit()?;
+        Ok(changed == 1)
     }
 
     pub(crate) fn finish(&mut self, attempt: &str, good: bool) -> Result<bool> {
@@ -87,7 +111,8 @@ impl Store {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let changed = transaction.execute(
-            "UPDATE attempts SET state = ?2 WHERE id = ?1 AND state = 'claimed'",
+            "UPDATE attempts SET state = ?2 WHERE id = ?1 AND state = 'claimed'
+             AND NOT EXISTS (SELECT 1 FROM attempt_observations WHERE id = ?1)",
             params![attempt, state],
         )?;
         transaction.commit()?;
@@ -104,21 +129,28 @@ fn migrate(connection: &mut Connection) -> Result<()> {
         |row| row.get(0),
     )?;
     match (version, objects) {
-        (0, 0) => {
-            transaction.execute_batch(SCHEMA)?;
-            transaction.pragma_update(None, "user_version", 1)?;
-        }
-        (1, 1) => {
-            let schema: String = transaction.query_row(
-                "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'attempts'",
-                [],
-                |row| row.get(0),
-            )?;
-            if schema != SCHEMA {
-                return Err(Error::InvalidQuery);
-            }
+        (0, 0) => transaction.execute_batch(SCHEMA)?,
+        (1, 1) => require_schema(&transaction, "attempts", SCHEMA)?,
+        (2, 2) => {
+            require_schema(&transaction, "attempts", SCHEMA)?;
+            require_schema(&transaction, "attempt_observations", OBSERVATIONS_SCHEMA)?;
+            return transaction.commit();
         }
         _ => return Err(Error::InvalidQuery),
     }
+    transaction.execute_batch(OBSERVATIONS_SCHEMA)?;
+    transaction.pragma_update(None, "user_version", 2)?;
     transaction.commit()
+}
+
+fn require_schema(transaction: &Transaction<'_>, table: &str, expected: &str) -> Result<()> {
+    let actual: String = transaction.query_row(
+        "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = ?1",
+        [table],
+        |row| row.get(0),
+    )?;
+    if actual != expected {
+        return Err(Error::InvalidQuery);
+    }
+    Ok(())
 }
