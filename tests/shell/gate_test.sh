@@ -778,6 +778,75 @@ git_variables_do_not_change_the_file_lists() {
 	done
 }
 
+observe_fixture_start() {
+	expected=$1
+	shift
+	set -- env -i PATH="$probe" TMPDIR="$case_dir" NON_GIT_CONTROL=kept \
+		startup_record="$case_dir/seen" startup_sed="$original_sed" "$@"
+	printf 'init %s kept\n' "$expected" >"$case_dir/supplied" || fail 'cannot record supplied settings'
+	: >"$case_dir/seen" || fail 'cannot reset direct record'
+	status=0
+	"$@" git init -q --template= || status=$?
+	[ "$status" -eq 73 ] || fail 'direct recorder did not reject init'
+	same "$case_dir/supplied" "$case_dir/seen" 'recorder missed caller settings'
+
+	: >"$case_dir/seen" || fail 'cannot reset runner record'
+	status=0
+	"$@" sh "$repo/tests/shell/gate_test.sh" >"$case_dir/start" 2>&1 || status=$?
+	[ "$status" -eq 74 ] && [ ! -s "$case_dir/start" ] || fail 'runner did not stop at the first failed fixture'
+	same_or_show "$case_dir/clean" "$case_dir/seen" 'expected first init without caller Git settings and with control kept'
+}
+
+fixture_starts_without_caller_git_settings() {
+	if [ "${PATH:-}" = "${TMPDIR:-}/probe" ] && [ "${startup_record:-}" = "${TMPDIR:-}/seen" ]; then
+		fail 'recursive fixture probe'
+	fi
+	probe="$case_dir/probe"
+	case "$probe" in
+	*:* | *';'* | [!/]*) fail 'probe needs a single absolute search path' ;;
+	esac
+	mkdir "$probe" || fail 'cannot create probe'
+	for tool in sh dirname mktemp mkdir rm env awk cut grep tr cat sort; do
+		exe=$(command -v "$tool") || fail "cannot find $tool"
+		case "$exe" in
+		*"'"* | [!/]*) fail "cannot expose $tool" ;;
+		esac
+		printf '%s\n' '#!/bin/sh' 'set -eu' "exec '$exe' \"\$@\"" >"$probe/$tool" || fail "cannot expose $tool"
+	done
+	original_sed=$(command -v sed) || fail 'cannot find sed'
+	case "$original_sed" in
+	/*) ;;
+	*) fail 'sed path is not absolute' ;;
+	esac
+	cat >"$probe/git" <<'GIT'
+#!/bin/sh
+set -eu
+printf '%s %s|%s|%s %s\n' "$1" "${GIT_DIR+GIT_DIR}" "${GIT_INDEX_FILE+GIT_INDEX_FILE}" "${gIt_FiXtUrE+gIt_FiXtUrE}" "${NON_GIT_CONTROL:-}" >>"$startup_record"
+exit 73
+GIT
+	cat >"$probe/sed" <<'SED'
+#!/bin/sh
+set -eu
+if [ "$#" -eq 3 ] && [ "$1" = -n ] && [ "$2" = 1p ] && [ -s "$startup_record" ]; then
+	IFS= read -r detail <"$3"
+	[ "$detail" = 'git init failed' ] || exit 1
+	exit 74
+fi
+exec "$startup_sed" "$@"
+SED
+	chmod +x "$probe"/* || fail 'cannot activate probe'
+	printf 'init || kept\n' >"$case_dir/clean" || fail 'cannot record expected settings'
+
+	observe_fixture_start '||'
+	observe_fixture_start 'GIT_DIR||' GIT_DIR=d
+	observe_fixture_start '|GIT_INDEX_FILE|' GIT_INDEX_FILE=i
+	observe_fixture_start 'GIT_DIR|GIT_INDEX_FILE|' GIT_DIR=d GIT_INDEX_FILE=i
+	observe_fixture_start 'GIT_DIR||' GIT_DIR=
+	observe_fixture_start '|GIT_INDEX_FILE|' GIT_INDEX_FILE=
+	observe_fixture_start 'GIT_DIR|GIT_INDEX_FILE|' GIT_DIR= GIT_INDEX_FILE=
+	observe_fixture_start '||gIt_FiXtUrE' gIt_FiXtUrE=m
+}
+
 run_case() {
 	name=$1
 	tool=${2:-}
@@ -846,6 +915,7 @@ run_case tests_lint_counts_real_findings_without_showing_them shellcheck
 run_case special_file_names_reach_the_tools_unquoted
 run_case real_shellcheck_lints_a_test_file_with_a_non_ascii_name shellcheck
 run_case git_variables_do_not_change_the_file_lists
+run_case fixture_starts_without_caller_git_settings
 
 printf 'Summary: %s passed, %s failed, %s skipped\n' "$passed" "$failed" "$skipped"
 [ "$failed" -eq 0 ]
