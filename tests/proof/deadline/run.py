@@ -1,6 +1,8 @@
 import argparse
+import hashlib
 import json
 import os
+import re
 import shutil
 import signal
 import sqlite3
@@ -16,10 +18,28 @@ SOURCES = Path(__file__).resolve().parent
 EXPIRY = ("blocked-git", "final-write")
 CRASH = "engine-entry-crash"
 CASES = (*EXPIRY, "control", CRASH)
+RECOVERY = "recovery-bare-success"
+SELECTABLE = (*CASES, RECOVERY)
+GAPS = (
+    "NOT-RUN commit-confirmation-interrupt: no commit-return breakpoint is implemented",
+    "NOT-RUN stalled-sync: no external storage stall is implemented",
+    "NOT-PROVED proposal-writer-contention: no writer trace is implemented",
+    "NOT-PROVED attestation-order: values are checked, sampling after commit return is not observed",
+)
+PARTIAL_EXIT = 3
 CRASH_SIGNAL = 86 if WINDOWS else signal.SIGKILL
 CRASH_EXIT = 86 if WINDOWS else -signal.SIGKILL
 ATTEMPT_COLUMNS = ("id", "task", "worktree", "engine", "state")
 OBSERVATION_COLUMNS = ("id", "reason")
+EPOCH_COLUMNS = ("slot", "epoch", "deadline_ns")
+PROPOSAL_COLUMNS = ("id", "epoch", "commit_id", "revision", "result")
+ATTESTATION_COLUMNS = ("id", "epoch", "commit_id", "confirmed_ns", "deadline_ns")
+RECEIPT = re.compile(
+    rb"base=([0-9a-f]{40}|[0-9a-f]{64})\ncandidate=([0-9a-f]{40}|[0-9a-f]{64})\n"
+)
+TOKEN = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
+COMMIT_ID = re.compile(r"[0-9a-f]{32}")
+DESCENDANT = b"--adh-proof-descendant"
 TASK = "deadline check"
 ATTEMPT = "offline-m0"
 WITNESS = b"1\0deadline check\0"
@@ -46,11 +66,25 @@ class Failure(Exception):
     pass
 
 
+def file_hash(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def safe(value):
+    if value is None or type(value) is int:
+        return value
+    if isinstance(value, str) and TOKEN.fullmatch(value):
+        return value
+    raw = value if isinstance(value, bytes) else str(value).encode("utf-8", "surrogatepass")
+    return f"sha256:{hashlib.sha256(raw).hexdigest()}"
+
+
 class Session:
     def __init__(self, process, start):
         self.process = process
         self.start = start
         self.exited = None
+        self.injected = False
 
     def poll(self):
         if self.exited is None and self.process.poll() is not None:
@@ -61,6 +95,8 @@ class Session:
 class Case:
     def __init__(self, name, inputs):
         self.name = name
+        self.flow = "control" if name == RECOVERY else name
+        self.kind = "synthetic-recovery" if name == RECOVERY else "ordinary"
         self.inputs = inputs
         self.root = inputs.scratch / f"deadline-{uuid.uuid4().hex[:12]}-{name}"
         self.positive = self.root / "positive"
@@ -75,9 +111,41 @@ class Case:
         self.revision = None
         self.events = []
         self.checks = []
+        self.observed = []
 
     def event(self, label, start, at):
         self.events.append({"event": label, "seconds": round(at - start, 6)})
+
+    def observe(self, label, **values):
+        self.observed.append({"observed": label, **values})
+
+    def observe_exit(self, label, session, killed):
+        out, err = self.streams(label)
+        ended = "driver-cleanup" if killed else "injected-crash" if session.injected else "cli"
+        self.observe(
+            f"{label} exit", code=session.process.returncode, ended_by=ended,
+            stdout_bytes=len(out), stderr_bytes=len(err), stderr_is_refusal=err == REFUSAL,
+        )
+
+    def observe_store(self, label, state):
+        attempts = state["attempts"]
+        inexact = None
+        if len(attempts) == 1:
+            inexact = list(self.mismatched(attempts, attempts[0]["state"]))
+        self.observe(
+            f"{label} store",
+            version=state["version"],
+            attempts=[{"id": safe(row["id"]), "state": safe(row["state"])} for row in attempts],
+            inexact_attempt_fields=inexact,
+            observations=[[safe(value) for value in row] for row in state["observations"]],
+            **{
+                name: [{key: safe(value) for key, value in row.items()} for row in state[name]]
+                for name in ("run_epoch", "proposals", "attestations")
+            },
+        )
+
+    def failed(self):
+        return list(dict.fromkeys(item["check"] for item in self.checks if not item["passed"]))
 
     def check(self, label, passed):
         self.checks.append({"check": label, "passed": bool(passed)})
@@ -203,7 +271,7 @@ class Case:
         proof = dict(
             base,
             ADH_PROOF_REAL_GIT=str(self.inputs.git),
-            ADH_PROOF_CASE=self.name,
+            ADH_PROOF_CASE=self.flow,
             ADH_PROOF_POSITIVE=str(self.positive),
             ADH_PROOF_BARRIER=str(self.barrier),
         )
@@ -237,6 +305,10 @@ class Case:
         self.install(target / "harness" / "debug" / f"harness{SUFFIX}", self.harness)
         if WINDOWS:
             self.helper("seal")
+        self.observe(
+            "binary sha256", harness=file_hash(self.harness),
+            engine=file_hash(self.engine), forwarder=file_hash(self.forwarder),
+        )
 
     def self_checks(self):
         result = subprocess.run(
@@ -350,9 +422,23 @@ class LinuxWatch:
         self.processes = linux_processes(lambda exe, _: exe == str(executable))
         if len(self.processes) != expected:
             raise Invalid(f"expected {expected} live fixture processes, found {len(self.processes)}")
+        self.roles = [self.role(pid) for pid, _ in self.processes]
+
+    def role(self, pid):
+        try:
+            arguments = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+        except OSError:
+            return "unknown"
+        return "descendant" if DESCENDANT in arguments else "helper"
+
+    def live(self):
+        return [
+            {"role": role, "alive": process_state(pid) == started}
+            for role, (pid, started) in zip(self.roles, self.processes)
+        ]
 
     def gone(self):
-        return all(process_state(pid) != started for pid, started in self.processes)
+        return not any(item["alive"] for item in self.live())
 
     def close(self):
         self.processes = []
@@ -375,14 +461,21 @@ class WindowsWatch:
             if handle:
                 self.handles.append(handle)
         if len(self.handles) != expected or self.any_signaled():
+            found = sum(not self.signaled(handle) for handle in self.handles)
             self.close()
-            raise Invalid(f"expected {expected} live fixture processes")
+            raise Invalid(f"expected {expected} live fixture processes, found {found}")
 
     def signaled(self, handle):
         return self.kernel.WaitForSingleObject(handle, 0) == 0
 
     def any_signaled(self):
         return any(self.signaled(handle) for handle in self.handles)
+
+    def live(self):
+        return [
+            {"role": role, "alive": not self.signaled(handle)}
+            for role, handle in zip(("helper", "descendant"), self.handles)
+        ]
 
     def gone(self):
         return all(self.signaled(handle) for handle in self.handles)
@@ -413,6 +506,11 @@ def connect(case, mode):
 
 
 def table(connection, name, columns):
+    present = connection.execute(
+        "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?", (name,)
+    ).fetchone()[0]
+    if present != 1:
+        raise Failure(f"{name} table is missing")
     cursor = connection.execute(f"SELECT * FROM {name}")
     if sorted(item[0] for item in cursor.description) != sorted(columns):
         raise Failure(f"{name} columns are not exact")
@@ -432,7 +530,15 @@ def read_store(case):
         attempts, observations = rows(connection)
         excluded = 'INSERT INTO "attempt_observations"'
         dump = [line for line in connection.iterdump() if not line.startswith(excluded)]
-        return attempts, observations, dump
+        return {
+            "attempts": attempts,
+            "observations": observations,
+            "store": dump,
+            "version": connection.execute("PRAGMA user_version").fetchone()[0],
+            "run_epoch": table(connection, "run_epoch", EPOCH_COLUMNS),
+            "proposals": table(connection, "attempt_proposals", PROPOSAL_COLUMNS),
+            "attestations": table(connection, "attempt_attestations", ATTESTATION_COLUMNS),
+        }
     finally:
         connection.close()
 
@@ -444,12 +550,14 @@ def engine_entry(case, session):
     case.event("engine-entered", start, at)
     case.require("entry: store exists", case.store.is_file())
     try:
-        attempts, observations, _ = read_store(case)
+        stored = read_store(case)
     except sqlite3.Error as error:
         raise Invalid(f"entry store read failed: {type(error).__name__}") from error
-    exact = case.verify_attempt("entry", attempts, "claimed")
+    exact = case.verify_attempt("entry", stored["attempts"], "claimed")
     case.require("entry: claim exact", exact)
-    case.require("entry: claim unheld", observations == [])
+    case.require("entry: claim unheld", stored["observations"] == [])
+    case.require("entry: no proposal", stored["proposals"] == [])
+    case.require("entry: no attestation", stored["attestations"] == [])
     case.require("entry: one engine launch", (case.positive / "engine.launches").read_bytes() == b"launch\n")
     case.require("entry: no task witness", not (case.positive / "task.witness").exists())
     candidate = case.positive / "worktree" / "src" / "lib.rs"
@@ -470,6 +578,7 @@ def crash(case, session, marker):
         if session.poll():
             raise Invalid("harness exited before the crash")
         os.kill(session.process.pid, CRASH_SIGNAL)
+        session.injected = True
         while not session.poll():
             if clock() >= start + WALL:
                 raise Invalid("missed synchronization: crash was not confirmed before T + 10 s")
@@ -495,10 +604,21 @@ def blocked_git(case, session, first):
     case.event("git-blocked", start, at)
     watch = Watch(case.forwarder, marker, 2)
     try:
-        wait_exit(session)
-        case.event("harness-exit", start, session.exited)
-        case.check("stalled helper and descendant terminated", watch.gone())
-        case.check("Git was never released", not (case.barrier / "hold.expired").exists())
+        case.observe("blocked Git processes at barrier", processes=watch.live())
+        try:
+            wait_exit(session)
+            case.event("harness-exit", start, session.exited)
+        finally:
+            processes = watch.live()
+            case.observe(
+                "blocked Git processes after exit wait",
+                harness_exited=session.exited is not None, processes=processes,
+            )
+            case.check(
+                "stalled helper and descendant terminated",
+                not any(item["alive"] for item in processes),
+            )
+            case.check("Git was never released", not (case.barrier / "hold.expired").exists())
     finally:
         watch.close()
 
@@ -530,7 +650,7 @@ def held_write(case, session, first):
         released = clock()
         case.event("git-released", start, released)
         on_time(released, start + GIT_RELEASE, "Git release")
-        if case.name == "control":
+        if case.flow == "control":
             scheduled = start + CONTROL_ROLLBACK
         else:
             scheduled = first + EXPIRY_ROLLBACK
@@ -564,7 +684,7 @@ def optional(path):
 
 def snapshot(case):
     try:
-        attempts, observations, dump = read_store(case)
+        stored = read_store(case)
     except sqlite3.Error as error:
         raise Failure(f"attempt store is unreadable: {type(error).__name__}") from error
     worktree = case.positive / "worktree"
@@ -573,9 +693,7 @@ def snapshot(case):
         result = case.git("--no-optional-locks", "rev-parse", "HEAD", directory=worktree)
         head = result.stdout.decode().strip() if result.returncode == 0 else "unreadable"
     return {
-        "attempts": attempts,
-        "observations": observations,
-        "store": dump,
+        **stored,
         "witness": optional(case.positive / "task.witness"),
         "launches": optional(case.positive / "engine.launches"),
         "receipt": optional(case.positive / "tmp" / "judge-input.receipt"),
@@ -585,19 +703,80 @@ def snapshot(case):
     }
 
 
+def verify_proposal(case, state):
+    match = RECEIPT.fullmatch(bytes.fromhex(state["receipt"] or ""))
+    base, candidate = (value.decode() for value in match.groups()) if match else (None, None)
+    case.check("receipt is exactly base and candidate", match is not None)
+    case.check("receipt base is the seed revision", base == case.revision)
+    epochs = state["run_epoch"]
+    epoch = epochs[0] if len(epochs) == 1 else dict.fromkeys(EPOCH_COLUMNS)
+    case.check("exactly one run epoch in slot 1", len(epochs) == 1 and epoch["slot"] == 1)
+    case.check("run epoch identified", epoch["epoch"] not in (None, "", b""))
+    case.check("run epoch deadline is an integer", type(epoch["deadline_ns"]) is int)
+    proposals = state["proposals"]
+    proposal = proposals[0] if len(proposals) == 1 else dict.fromkeys(PROPOSAL_COLUMNS)
+    case.check("exactly one proposal", len(proposals) == 1)
+    case.check("proposal attempt exact", proposal["id"] == ATTEMPT)
+    case.check("proposal epoch exact", len(proposals) == 1 and proposal["epoch"] == epoch["epoch"])
+    commit = proposal["commit_id"]
+    case.check(
+        "proposal commit is an opaque lowercase 32-hex identity",
+        isinstance(commit, str) and COMMIT_ID.fullmatch(commit) is not None,
+    )
+    case.check(
+        "proposal revision is the receipt candidate",
+        candidate is not None and proposal["revision"] == candidate,
+    )
+    case.check("proposal result accepted", proposal["result"] == "accepted")
+    return epoch, commit
+
+
+def verify_attestation(case, state):
+    epoch, commit = verify_proposal(case, state)
+    attestations = state["attestations"]
+    case.check("exactly one attestation", len(attestations) == 1)
+    if len(attestations) != 1:
+        return
+    attestation = attestations[0]
+    confirmed, deadline = attestation["confirmed_ns"], attestation["deadline_ns"]
+    integers = type(confirmed) is int and type(deadline) is int
+    case.check("attestation attempt exact", attestation["id"] == ATTEMPT)
+    case.check("attestation epoch exact", attestation["epoch"] == epoch["epoch"])
+    case.check(
+        "attestation commit is the proposal commit",
+        commit is not None and attestation["commit_id"] == commit,
+    )
+    case.check("attestation times are integers", integers)
+    case.check("attestation deadline is the epoch deadline", deadline == epoch["deadline_ns"])
+    case.check("attestation reading is not negative", integers and confirmed >= 0)
+    case.check("attestation reading is strictly before the deadline", integers and confirmed < deadline)
+
+
+def verify_decision(case, state):
+    if case.flow == "control":
+        verify_attestation(case, state)
+        return
+    case.check("no attestation", state["attestations"] == [])
+    if case.flow != "final-write":
+        case.check("no proposal", state["proposals"] == [])
+    elif state["proposals"]:
+        verify_proposal(case, state)
+
+
 def verify_first(case, session, state):
     out, err = case.streams("first")
-    expiry = case.name in EXPIRY
-    crashed = case.name == CRASH
+    expiry = case.flow in EXPIRY
+    crashed = case.flow == CRASH
     code = CRASH_EXIT if crashed else 1 if expiry else 0
     case.check("exit code", session.process.returncode == code)
     case.check("stdout empty", out == b"")
     case.check("stderr exact", err == (REFUSAL if expiry else b""))
     if expiry:
         case.check("no refusal before T + 10 s", session.exited >= session.start + WALL)
-    case.verify_attempt("first", state["attempts"], "succeeded" if case.name == "control" else "claimed")
+    case.verify_attempt("first", state["attempts"], "succeeded" if case.flow == "control" else "claimed")
     expected = [(ATTEMPT, "wall-timeout")] if expiry else []
     case.check("observations exact", state["observations"] == expected)
+    verify_decision(case, state)
     if crashed:
         case.check("no task witness", state["witness"] is None)
     else:
@@ -618,20 +797,61 @@ def restart(case, label, expected):
         case.event(f"{label}-exit", session.start, session.exited)
         case.require(f"{label} quiescent", quiescent(case))
     finally:
-        stop(session)
+        case.observe_exit(label, session, stop(session))
     out, err = case.streams(label)
     case.check(f"{label} exit 1", session.process.returncode == 1)
     case.check(f"{label} stdout empty", out == b"")
     case.check(f"{label} stderr exact", err == REFUSAL)
     after = snapshot(case)
+    case.observe_store(label, after)
     for name, value in expected.items():
         case.check(f"{label} {name} exact", after[name] == value)
 
 
 def stop(session):
-    if session.process.poll() is None:
-        session.process.kill()
-        session.process.wait()
+    if session.process.poll() is not None:
+        return False
+    session.process.kill()
+    session.process.wait()
+    return True
+
+
+def remove_attestation(case):
+    connection = connect(case, "rw")
+    try:
+        connection.execute("PRAGMA foreign_keys = ON")
+        if connection.execute("PRAGMA foreign_keys").fetchone()[0] != 1:
+            raise Invalid("synthetic import could not enforce foreign keys")
+        connection.execute("BEGIN IMMEDIATE")
+        removed = connection.execute(
+            "DELETE FROM attempt_attestations WHERE id = ?", (ATTEMPT,)
+        ).rowcount
+        if removed != 1:
+            raise Invalid("synthetic import did not remove exactly one attestation")
+        connection.execute("COMMIT")
+        if connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] != 0:
+            raise Invalid("synthetic import could not be checkpointed")
+    finally:
+        connection.close()
+
+
+def recover_bare_success(case, control):
+    if case.failed():
+        raise Failure("synthetic recovery not attempted: its control was not valid")
+    remove_attestation(case)
+    bare = snapshot(case)
+    excluded = 'INSERT INTO "attempt_attestations"'
+    expected = dict(
+        control, attestations=[],
+        store=sorted(line for line in control["store"] if not line.startswith(excluded)),
+    )
+    if dict(bare, store=sorted(bare["store"])) != expected:
+        raise Invalid("synthetic import changed more than the attestation")
+    case.observe_store("synthetic import", bare)
+    digest = file_hash(case.store)
+    for label in ("synthetic-restart", "synthetic-restart-repeat"):
+        restart(case, label, bare)
+        case.check(f"{label} database file unchanged", file_hash(case.store) == digest)
 
 
 def execute(case):
@@ -657,44 +877,60 @@ def execute(case):
         case.check("run quiescent", quiescent(case))
     finally:
         (case.barrier / "abort").touch()
-        stop(session)
+        case.observe_exit("first", session, stop(session))
     state = snapshot(case)
+    case.observe_store("first", state)
     verify_first(case, session, state)
     (case.barrier / "armed").unlink()
     if case.name == CRASH:
         expected = dict(state, observations=[(ATTEMPT, "indeterminate")])
         restart(case, "restart", expected)
         restart(case, "restart-repeat", expected)
+    elif case.name == RECOVERY:
+        recover_bare_success(case, state)
     else:
         restart(case, "restart", state)
-    failed = [item["check"] for item in case.checks if not item["passed"]]
-    if failed:
-        raise Failure("; ".join(failed))
+
+
+def observe_failed_store(case):
+    try:
+        if case.store.is_file():
+            case.observe_store("after failure", read_store(case))
+        else:
+            case.observe("after failure store", present=False)
+    except (Failure, sqlite3.Error, OSError) as error:
+        case.observe("after failure store", unreadable=type(error).__name__)
 
 
 def run_case(name, inputs):
     case = Case(name, inputs)
     try:
         execute(case)
-        result, reason = "PASS", ""
+        failed = case.failed()
+        result, reason = "FAIL" if failed else "PASS", "; ".join(failed)
     except Failure as error:
-        failed = [item["check"] for item in case.checks if not item["passed"]]
-        result, reason = "FAIL", "; ".join(dict.fromkeys([str(error), *failed]))
+        result, reason = "FAIL", "; ".join(dict.fromkeys([str(error), *case.failed()]))
     except Invalid as error:
         result, reason = "INVALID", str(error)
     except sqlite3.Error as error:
         result, reason = "INVALID", f"driver store error: {type(error).__name__}"
     except OSError as error:
         result, reason = "INVALID", f"driver I/O error: {type(error).__name__} {error.errno}"
+    if result != "PASS":
+        observe_failed_store(case)
     if case.evidence.is_dir():
         report = {
-            "case": name, "platform": sys.platform, "result": result, "reason": reason,
-            "events": case.events, "checks": case.checks,
+            "case": name, "kind": case.kind, "platform": sys.platform, "result": result,
+            "reason": reason, "events": case.events, "observed": case.observed,
+            "checks": case.checks,
         }
         (case.evidence / "result.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-    print(f"{result} {name}" + (f": {reason}" if reason else ""), flush=True)
+    print(f"{result} {name} [{case.kind}]" + (f": {reason}" if reason else ""), flush=True)
     for item in case.events:
         print(f"  {item['seconds']:>10.6f} {item['event']}", flush=True)
+    for item in case.observed:
+        values = {key: value for key, value in item.items() if key != "observed"}
+        print(f"  observed {item['observed']}: {json.dumps(values)}", flush=True)
     print(f"  evidence: {case.root.name}/evidence", flush=True)
     return result
 
@@ -711,7 +947,7 @@ def parse():
     for name in ("workspace", "scratch", "rustc", "rustfmt", "cargo", "git"):
         parser.add_argument(f"--{name}", type=absolute, required=True)
     parser.add_argument("--pwsh", type=absolute, required=WINDOWS)
-    parser.add_argument("--case", choices=CASES, action="append")
+    parser.add_argument("--case", choices=SELECTABLE, action="append")
     inputs = parser.parse_args()
     if sys.platform not in ("win32", "linux"):
         parser.error("only native Windows and Linux are supported")
@@ -732,14 +968,24 @@ def main():
     inputs = parse()
     if not WINDOWS:
         os.umask(0o077)
-    results = [run_case(name, inputs) for name in inputs.case or CASES]
-    print("NOT-RUN commit-confirmation-interrupt: no public trigger is specified", flush=True)
-    print("NOT-RUN stalled-sync: no external storage stall is implemented", flush=True)
-    print("NOT-PROVED attestation: no schema is supplied", flush=True)
-    print("NOT-PROVED proposal-writer-contention: no writer trace is implemented", flush=True)
+    selected = inputs.case or SELECTABLE
+    results = [run_case(name, inputs) for name in selected]
+    gaps = [f"NOT-RUN {name}: not selected" for name in SELECTABLE if name not in selected]
+    gaps.extend(GAPS)
+    for gap in gaps:
+        print(gap, flush=True)
+    print(f"COVERED {results.count('PASS')}/{len(results)} selected cases passed", flush=True)
     if "FAIL" in results:
+        print("GATE FAILED", flush=True)
         return 1
-    return 2 if "INVALID" in results else 0
+    if "INVALID" in results:
+        print("GATE INVALID", flush=True)
+        return 2
+    if gaps:
+        print(f"GATE INCOMPLETE: partial proof, {len(gaps)} gaps remain", flush=True)
+        return PARTIAL_EXIT
+    print("GATE COMPLETE", flush=True)
+    return 0
 
 
 if __name__ == "__main__":
