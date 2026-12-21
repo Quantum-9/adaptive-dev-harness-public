@@ -55,14 +55,36 @@ impl<R: Fn(&Path) -> io::Result<()>> Scratch<R> {
         create: impl Fn(DirectoryCreation, &Path) -> io::Result<()>,
         remove_tree: R,
     ) -> io::Result<Self> {
-        create(DirectoryCreation::WithParents, &dir)?;
+        create(DirectoryCreation::Exclusive, &dir)?;
         Ok(Self(dir, remove_tree))
     }
 }
 
 impl<R: Fn(&Path) -> io::Result<()>> Drop for Scratch<R> {
     fn drop(&mut self) {
-        (self.1)(&self.0).ok();
+        let cleanup = (self.1)(&self.0);
+        if std::thread::panicking() {
+            if let Err(error) = cleanup {
+                use std::io::Write as _;
+
+                let path = self.0.display();
+                if let Err(report_error) = writeln!(
+                    io::stderr().lock(),
+                    "failed to remove scratch root {path}: {error}"
+                ) {
+                    drop(writeln!(
+                        io::stdout().lock(),
+                        "failed to remove scratch root {path}: {error}; stderr: {report_error}"
+                    ));
+                }
+            }
+        } else {
+            assert!(
+                cleanup.is_ok(),
+                "failed to remove scratch root {}: {cleanup:?}",
+                self.0.display()
+            );
+        }
     }
 }
 

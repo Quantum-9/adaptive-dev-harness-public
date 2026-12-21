@@ -35,7 +35,29 @@ impl DirectoryCreation {
 
 struct Fixture<R: Fn(&Path) -> io::Result<()> = RemoveTree> {
     dir: PathBuf,
-    remove_tree: R,
+    remove_tree: Option<R>,
+}
+
+#[derive(Debug)]
+struct FixtureSetupError {
+    setup: io::Error,
+    cleanup: io::Error,
+}
+
+impl std::fmt::Display for FixtureSetupError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "{}; scratch root cleanup also failed: {}",
+            self.setup, self.cleanup
+        )
+    }
+}
+
+impl std::error::Error for FixtureSetupError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.setup)
+    }
 }
 
 impl Fixture {
@@ -109,14 +131,53 @@ impl<R: Fn(&Path) -> io::Result<()>> Fixture<R> {
         create: impl Fn(DirectoryCreation, &Path) -> io::Result<()>,
         remove_tree: R,
     ) -> Outcome<Self> {
-        create(DirectoryCreation::WithParents, &dir.join("ws"))?;
-        Ok(Self { dir, remove_tree })
+        create(DirectoryCreation::Exclusive, &dir)?;
+        let mut fixture = Self {
+            dir,
+            remove_tree: Some(remove_tree),
+        };
+        if let Err(setup) = create(DirectoryCreation::WithParents, &fixture.dir.join("ws")) {
+            let error = match fixture.cleanup() {
+                Ok(()) => setup,
+                Err(cleanup) => io::Error::new(setup.kind(), FixtureSetupError { setup, cleanup }),
+            };
+            return Err(error.into());
+        }
+        Ok(fixture)
+    }
+
+    fn cleanup(&mut self) -> io::Result<()> {
+        self.remove_tree
+            .take()
+            .map_or(Ok(()), |remove_tree| remove_tree(&self.dir))
     }
 }
 
 impl<R: Fn(&Path) -> io::Result<()>> Drop for Fixture<R> {
     fn drop(&mut self) {
-        (self.remove_tree)(&self.dir).ok();
+        let cleanup = self.cleanup();
+        if std::thread::panicking() {
+            if let Err(error) = cleanup {
+                use std::io::Write as _;
+
+                let path = self.dir.display();
+                if let Err(report_error) = writeln!(
+                    io::stderr().lock(),
+                    "failed to remove scratch root {path}: {error}"
+                ) {
+                    drop(writeln!(
+                        io::stdout().lock(),
+                        "failed to remove scratch root {path}: {error}; stderr: {report_error}"
+                    ));
+                }
+            }
+        } else {
+            assert!(
+                cleanup.is_ok(),
+                "failed to remove scratch root {}: {cleanup:?}",
+                self.dir.display()
+            );
+        }
     }
 }
 
