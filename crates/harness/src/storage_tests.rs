@@ -138,7 +138,7 @@ fn storage_initializes_versioned_wal_schema() -> TestResult {
     let _store = Store::open(&path)?;
     let inspector = Connection::open(&path)?;
     let version: i64 = inspector.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    assert_eq!(version, 2, "M0_STORAGE_SCHEMA_VERSION_MISSING");
+    assert_eq!(version, 3, "M0_STORAGE_SCHEMA_VERSION_MISSING");
     let journal: String = inspector.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
     assert_eq!(journal, "wal");
     Ok(())
@@ -239,7 +239,7 @@ fn storage_migrates_legacy_claims_to_v2_without_reissuing_them() -> TestResult {
     let mut store = Store::open(&path)?;
     let reader = Connection::open(&path)?;
     let version: i64 = reader.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    assert_eq!(version, 2, "M0_SCHEMA_V2_MIGRATION_MISSING");
+    assert_eq!(version, 3, "M0_SCHEMA_V3_MIGRATION_MISSING");
     assert_eq!(store.claim("legacy")?, Claim::Unavailable);
     let observed = reader.query_row(
         "SELECT state, task, worktree, engine FROM attempts WHERE id = 'legacy'",
@@ -284,5 +284,79 @@ fn storage_does_not_migrate_an_unsupported_version() -> TestResult {
     let objects: i64 =
         reader.query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get(0))?;
     assert_eq!(objects, 0);
+    Ok(())
+}
+
+#[test]
+fn storage_holds_distinct_policy_reasons_and_rejects_judge_atomically() -> TestResult {
+    let scratch = Scratch::new()?;
+    let path = scratch.db_path();
+    let mut store = Store::open(&path)?;
+    for (id, reason) in [
+        ("command", HoldReason::CommandTimeout),
+        ("idle", HoldReason::InactivityTimeout),
+    ] {
+        assert!(store.authorize(id, "inert task", "tree", "engine")?);
+        assert_eq!(store.claim(id)?, Claim::Granted);
+        assert!(store.record_hold(id, reason)?);
+        assert!(!store.finish(id, true)?);
+        assert_eq!(stored_state(&path, id)?, "claimed");
+    }
+    assert!(store.authorize("judge", "inert task", "tree", "engine")?);
+    assert!(store.reject_judge("judge").is_err());
+    assert_eq!(store.claim("judge")?, Claim::Granted);
+    store.reject_judge("judge")?;
+    assert_eq!(stored_state(&path, "judge")?, "failed");
+    assert!(store.reject_judge("judge").is_err());
+    assert!(!store.finish("judge", true)?);
+    let connection = Connection::open(&path)?;
+    for (id, reason) in [
+        ("command", "command-timeout"),
+        ("idle", "inactivity-timeout"),
+        ("judge", "judge-rejection"),
+    ] {
+        let observed: String = connection.query_row(
+            "SELECT reason FROM attempt_observations WHERE id=?1",
+            [id],
+            |row| row.get(0),
+        )?;
+        assert_eq!(observed, reason);
+    }
+    Ok(())
+}
+
+#[test]
+fn storage_preserves_existing_v2_observations_and_never_reissues_the_claim() -> TestResult {
+    let scratch = Scratch::new()?;
+    let path = scratch.db_path();
+    let original = Connection::open(&path)?;
+    original.execute_batch(
+        "CREATE TABLE attempts (
+    id TEXT PRIMARY KEY NOT NULL,
+    task TEXT NOT NULL,
+    worktree TEXT NOT NULL,
+    engine TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('ready', 'claimed', 'succeeded', 'failed'))
+) STRICT;
+CREATE TABLE attempt_observations (
+    id TEXT PRIMARY KEY NOT NULL REFERENCES attempts(id),
+    reason TEXT NOT NULL CHECK (reason IN ('wall-timeout', 'indeterminate'))
+) STRICT;
+INSERT INTO attempts VALUES ('prior','task','tree','engine','claimed');
+INSERT INTO attempt_observations VALUES ('prior','wall-timeout');
+PRAGMA user_version=2;",
+    )?;
+    drop(original);
+    let mut store = Store::open(&path)?;
+    assert_eq!(store.claim("prior")?, Claim::Unavailable);
+    assert!(!store.finish("prior", true)?);
+    assert!(!store.record_hold("prior", HoldReason::InactivityTimeout)?);
+    let reader = Connection::open(&path)?;
+    let reason: String = reader.query_row(
+        "SELECT reason FROM attempt_observations WHERE id='prior'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(reason, "wall-timeout");
     Ok(())
 }

@@ -23,6 +23,10 @@ pub(crate) enum Claim {
 
 #[derive(Clone, Copy)]
 pub(crate) enum HoldReason {
+    #[cfg(test)]
+    CommandTimeout,
+    #[cfg(test)]
+    InactivityTimeout,
     WallTimeout,
     Indeterminate,
 }
@@ -30,6 +34,10 @@ pub(crate) enum HoldReason {
 impl HoldReason {
     fn as_str(self) -> &'static str {
         match self {
+            #[cfg(test)]
+            Self::CommandTimeout => "command-timeout",
+            #[cfg(test)]
+            Self::InactivityTimeout => "inactivity-timeout",
             Self::WallTimeout => "wall-timeout",
             Self::Indeterminate => "indeterminate",
         }
@@ -114,6 +122,12 @@ impl Store {
         )?;
         transaction.commit()?;
         Ok(changed == 1)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reject_judge(&mut self, attempt: &str) -> Result<()> {
+        let _ = (self, attempt);
+        Err(Error::InvalidQuery)
     }
 
     pub(crate) fn finish(&mut self, attempt: &str, good: bool) -> Result<bool> {
