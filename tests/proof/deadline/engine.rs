@@ -1,11 +1,16 @@
 use std::env;
-use std::fs::OpenOptions;
+use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::Path;
+use std::process;
+use std::thread;
+use std::time::{Duration, Instant};
 
 const TASK: &str = "deadline check";
 const GREEN: &[u8] = b"\nconst _ADH_WORKTREE_WITNESS: bool = true;\n";
 const POSITIVE: &str = env!("ADH_PROOF_POSITIVE");
+const BARRIER: &str = env!("ADH_PROOF_BARRIER");
+const HOLD_LIMIT: Duration = Duration::from_secs(10);
 
 fn main() -> io::Result<()> {
     let mut arguments = env::args_os().skip(1);
@@ -27,6 +32,7 @@ fn run(positive: &Path) -> io::Result<()> {
         .append(true)
         .open(positive.join("engine.launches"))?
         .write_all(b"launch\n")?;
+    enter(Path::new(BARRIER))?;
     let worktree = positive.join("worktree").canonicalize()?;
     if env::current_dir()?.canonicalize()? != worktree {
         return Err(io::Error::other("engine is outside the managed worktree"));
@@ -42,4 +48,25 @@ fn run(positive: &Path) -> io::Result<()> {
         .open(positive.join("task.witness"))?;
     witness.write_all(format!("1\0{TASK}\0").as_bytes())?;
     witness.sync_all()
+}
+
+fn enter(barrier: &Path) -> io::Result<()> {
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(barrier.join("engine.claimed"))?;
+    let partial = barrier.join("engine.entered.partial");
+    fs::write(&partial, format!("{}\n", process::id()))?;
+    fs::rename(partial, barrier.join("engine.entered"))?;
+    let start = Instant::now();
+    while !barrier.join("engine.release").exists() {
+        if barrier.join("abort").exists() {
+            return Err(io::Error::other("driver aborted the Engine barrier"));
+        }
+        if start.elapsed() >= HOLD_LIMIT {
+            return Err(io::Error::other("Engine barrier hold expired"));
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    Ok(())
 }

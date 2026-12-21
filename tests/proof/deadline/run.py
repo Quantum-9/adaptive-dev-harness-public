@@ -1,8 +1,8 @@
 import argparse
-import hashlib
 import json
 import os
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -13,7 +13,13 @@ from pathlib import Path
 WINDOWS = sys.platform == "win32"
 SUFFIX = ".exe" if WINDOWS else ""
 SOURCES = Path(__file__).resolve().parent
-CASES = ("blocked-git", "final-write", "control")
+EXPIRY = ("blocked-git", "final-write")
+CRASH = "engine-entry-crash"
+CASES = (*EXPIRY, "control", CRASH)
+CRASH_SIGNAL = 86 if WINDOWS else signal.SIGKILL
+CRASH_EXIT = 86 if WINDOWS else -signal.SIGKILL
+ATTEMPT_COLUMNS = ("id", "task", "worktree", "engine", "state")
+OBSERVATION_COLUMNS = ("id", "reason")
 TASK = "deadline check"
 ATTEMPT = "offline-m0"
 WITNESS = b"1\0deadline check\0"
@@ -27,6 +33,7 @@ GIT_RELEASE = 8.0
 CONTROL_ROLLBACK = 8.25
 EXPIRY_ROLLBACK = 10.25
 EXIT_LIMIT = 18.0
+QUIESCENCE_LIMIT = 15.0
 SLACK = 0.25
 clock = time.perf_counter
 
@@ -74,6 +81,31 @@ class Case:
 
     def check(self, label, passed):
         self.checks.append({"check": label, "passed": bool(passed)})
+
+    def require(self, label, passed):
+        self.check(label, passed)
+        if not passed:
+            raise Failure(label)
+
+    def mismatched(self, attempts, state):
+        if len(attempts) != 1:
+            return ATTEMPT_COLUMNS
+        worktree = f"{self.positive / 'worktree'}@{self.revision}"
+        accepted = {
+            "id": (ATTEMPT,),
+            "task": (TASK,),
+            "worktree": (worktree, f"\\\\?\\{worktree}") if WINDOWS else (worktree,),
+            "engine": (str(self.engine),),
+            "state": (state,),
+        }
+        return tuple(name for name in ATTEMPT_COLUMNS if attempts[0][name] not in accepted[name])
+
+    def verify_attempt(self, label, attempts, state):
+        wrong = self.mismatched(attempts, state)
+        self.check(f"{label}: exactly one attempt", len(attempts) == 1)
+        for name in ATTEMPT_COLUMNS:
+            self.check(f"{label}: attempt {name} exact", name not in wrong)
+        return not wrong
 
     def runtime_env(self):
         home = self.positive / "home"
@@ -314,10 +346,10 @@ def linux_processes(match):
 
 
 class LinuxWatch:
-    def __init__(self, case, marker, expected):
-        self.processes = linux_processes(lambda exe, _: exe == str(case.forwarder))
+    def __init__(self, executable, marker, expected):
+        self.processes = linux_processes(lambda exe, _: exe == str(executable))
         if len(self.processes) != expected:
-            raise Invalid(f"expected {expected} live helper processes, found {len(self.processes)}")
+            raise Invalid(f"expected {expected} live fixture processes, found {len(self.processes)}")
 
     def gone(self):
         return all(process_state(pid) != started for pid, started in self.processes)
@@ -327,7 +359,7 @@ class LinuxWatch:
 
 
 class WindowsWatch:
-    def __init__(self, case, marker, expected):
+    def __init__(self, executable, marker, expected):
         import ctypes
 
         self.kernel = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -344,7 +376,7 @@ class WindowsWatch:
                 self.handles.append(handle)
         if len(self.handles) != expected or self.any_signaled():
             self.close()
-            raise Invalid(f"expected {expected} live helper processes")
+            raise Invalid(f"expected {expected} live fixture processes")
 
     def signaled(self, handle):
         return self.kernel.WaitForSingleObject(handle, 0) == 0
@@ -380,10 +412,80 @@ def connect(case, mode):
     return connection
 
 
+def table(connection, name, columns):
+    cursor = connection.execute(f"SELECT * FROM {name}")
+    if sorted(item[0] for item in cursor.description) != sorted(columns):
+        raise Failure(f"{name} columns are not exact")
+    return [dict(row) for row in cursor]
+
+
 def rows(connection):
-    attempts = [dict(row) for row in connection.execute("SELECT * FROM attempts")]
-    observations = [tuple(row) for row in connection.execute("SELECT * FROM attempt_observations")]
-    return attempts, observations
+    attempts = table(connection, "attempts", ATTEMPT_COLUMNS)
+    observations = table(connection, "attempt_observations", OBSERVATION_COLUMNS)
+    return attempts, [(row["id"], row["reason"]) for row in observations]
+
+
+def read_store(case):
+    connection = connect(case, "ro")
+    try:
+        connection.execute("BEGIN")
+        attempts, observations = rows(connection)
+        excluded = 'INSERT INTO "attempt_observations"'
+        dump = [line for line in connection.iterdump() if not line.startswith(excluded)]
+        return attempts, observations, dump
+    finally:
+        connection.close()
+
+
+def engine_entry(case, session):
+    start = session.start
+    marker = case.barrier / "engine.entered"
+    at = until(session, start + WALL - SLACK, "Engine entry", marker.exists)
+    case.event("engine-entered", start, at)
+    case.require("entry: store exists", case.store.is_file())
+    try:
+        attempts, observations, _ = read_store(case)
+    except sqlite3.Error as error:
+        raise Invalid(f"entry store read failed: {type(error).__name__}") from error
+    exact = case.verify_attempt("entry", attempts, "claimed")
+    case.require("entry: claim exact", exact)
+    case.require("entry: claim unheld", observations == [])
+    case.require("entry: one engine launch", (case.positive / "engine.launches").read_bytes() == b"launch\n")
+    case.require("entry: no task witness", not (case.positive / "task.witness").exists())
+    candidate = case.positive / "worktree" / "src" / "lib.rs"
+    case.require("entry: candidate unedited", candidate.read_bytes() == SEED)
+    verified = clock()
+    case.event("entry-claim-verified", start, verified)
+    if verified >= start + WALL - SLACK:
+        raise Invalid("missed synchronization: entry claim verified late")
+    if session.poll():
+        raise Invalid("harness exited while the Engine was held at entry")
+    return marker
+
+
+def crash(case, session, marker):
+    start = session.start
+    watch = Watch(case.engine, marker, 1)
+    try:
+        if session.poll():
+            raise Invalid("harness exited before the crash")
+        os.kill(session.process.pid, CRASH_SIGNAL)
+        while not session.poll():
+            if clock() >= start + WALL:
+                raise Invalid("missed synchronization: crash was not confirmed before T + 10 s")
+            pause()
+        case.event("controller-crashed", start, session.exited)
+        if session.exited >= start + WALL or session.process.returncode != CRASH_EXIT:
+            raise Invalid("harness did not end by the injected crash before T + 10 s")
+        (case.barrier / "abort").touch(exist_ok=False)
+        limit = clock() + QUIESCENCE_LIMIT
+        while not (watch.gone() and quiescent(case)):
+            if clock() > limit:
+                raise Failure("owned processes outlived the crashed Controller")
+            pause()
+        case.event("crash-quiescent", start, clock())
+    finally:
+        watch.close()
 
 
 def blocked_git(case, session, first):
@@ -391,7 +493,7 @@ def blocked_git(case, session, first):
     marker = case.barrier / "git.blocked"
     at = until(session, start + WALL - SLACK, "blocked Git entry", marker.exists)
     case.event("git-blocked", start, at)
-    watch = Watch(case, marker, 2)
+    watch = Watch(case.forwarder, marker, 2)
     try:
         wait_exit(session)
         case.event("harness-exit", start, session.exited)
@@ -406,7 +508,7 @@ def held_write(case, session, first):
     marker = case.barrier / "status.paused"
     at = until(session, start + GIT_RELEASE - SLACK, "second replay status", marker.exists)
     case.event("status-paused", start, at)
-    watch = Watch(case, marker, 1)
+    watch = Watch(case.forwarder, marker, 1)
     writer = None
     try:
         try:
@@ -419,9 +521,8 @@ def held_write(case, session, first):
         case.event("writer-locked", start, locked)
         if locked >= start + GIT_RELEASE:
             raise Invalid("missed synchronization: writer locked after the Git release time")
-        claims = [(row.get("id"), row.get("state")) for row in attempts]
-        if claims != [(ATTEMPT, "claimed")] or observations:
-            raise Invalid("writer barrier did not find one claim without observations")
+        if case.mismatched(attempts, "claimed") or observations:
+            raise Invalid("writer barrier did not find one exact claim without observations")
         sleep_until(session, start + GIT_RELEASE)
         if session.exited is not None:
             raise Invalid("harness exited before the Git release")
@@ -463,11 +564,7 @@ def optional(path):
 
 def snapshot(case):
     try:
-        connection = connect(case, "ro")
-        try:
-            attempts, observations = rows(connection)
-        finally:
-            connection.close()
+        attempts, observations, dump = read_store(case)
     except sqlite3.Error as error:
         raise Failure(f"attempt store is unreadable: {type(error).__name__}") from error
     worktree = case.positive / "worktree"
@@ -478,6 +575,7 @@ def snapshot(case):
     return {
         "attempts": attempts,
         "observations": observations,
+        "store": dump,
         "witness": optional(case.positive / "task.witness"),
         "launches": optional(case.positive / "engine.launches"),
         "receipt": optional(case.positive / "tmp" / "judge-input.receipt"),
@@ -487,61 +585,47 @@ def snapshot(case):
     }
 
 
-def normal(value):
-    text = value.decode("utf-8", "replace") if isinstance(value, bytes) else str(value)
-    if WINDOWS:
-        text = text.replace("\\\\?\\", "").replace("/", "\\").casefold()
-    return text
-
-
-def binds(row, *accepted):
-    values = [normal(value) for value in row.values()]
-    return any(normal(item) in value for item in accepted for value in values)
-
-
 def verify_first(case, session, state):
     out, err = case.streams("first")
-    control = case.name == "control"
-    case.check("exit code", session.process.returncode == (0 if control else 1))
+    expiry = case.name in EXPIRY
+    crashed = case.name == CRASH
+    code = CRASH_EXIT if crashed else 1 if expiry else 0
+    case.check("exit code", session.process.returncode == code)
     case.check("stdout empty", out == b"")
-    case.check("stderr exact", err == (b"" if control else REFUSAL))
-    if not control:
+    case.check("stderr exact", err == (REFUSAL if expiry else b""))
+    if expiry:
         case.check("no refusal before T + 10 s", session.exited >= session.start + WALL)
-    attempts = state["attempts"]
-    case.check("exactly one attempt", len(attempts) == 1)
-    if len(attempts) == 1:
-        row = attempts[0]
-        case.check("attempt identity", row.get("id") == ATTEMPT and row.get("task") == TASK)
-        case.check("attempt state", row.get("state") == ("succeeded" if control else "claimed"))
-        case.check("attempt binds worktree", binds(row, str(case.positive / "worktree")))
-        case.check("attempt binds seed revision", binds(row, case.revision))
-        digest = hashlib.sha256(case.engine.read_bytes()).hexdigest()
-        case.check("attempt binds pinned engine", binds(row, str(case.engine), digest))
-    expected = [] if control else [(ATTEMPT, "wall-timeout")]
+    case.verify_attempt("first", state["attempts"], "succeeded" if case.name == "control" else "claimed")
+    expected = [(ATTEMPT, "wall-timeout")] if expiry else []
     case.check("observations exact", state["observations"] == expected)
-    case.check("one exact task witness", state["witness"] == WITNESS.hex())
+    if crashed:
+        case.check("no task witness", state["witness"] is None)
+    else:
+        case.check("one exact task witness", state["witness"] == WITNESS.hex())
     case.check("one engine launch", state["launches"] == b"launch\n".hex())
-    if control or state["worktree_head"] is not None:
+    if not expiry or state["worktree_head"] is not None:
+        candidate = SEED if crashed else SEED + GREEN
         case.check("worktree at seed revision", state["worktree_head"] == case.revision)
-        case.check("candidate is the exact green edit", state["candidate"] == (SEED + GREEN).hex())
+        case.check("candidate exact", state["candidate"] == candidate.hex())
     if WINDOWS:
         case.check("epoch spent", state["epoch"] == b"S".hex())
 
 
-def restart(case, before):
-    (case.barrier / "armed").unlink()
-    session = case.spawn("restart")
+def restart(case, label, expected):
+    session = case.spawn(label)
     try:
         wait_exit(session)
-        case.event("restart-exit", session.start, session.exited)
-        case.check("restart quiescent", quiescent(case))
+        case.event(f"{label}-exit", session.start, session.exited)
+        case.require(f"{label} quiescent", quiescent(case))
     finally:
         stop(session)
-    out, _ = case.streams("restart")
-    code = session.process.returncode
-    case.check("restart refused", 0 < code < 256)
-    case.check("restart stdout empty", out == b"")
-    case.check("restart evidence unchanged", snapshot(case) == before)
+    out, err = case.streams(label)
+    case.check(f"{label} exit 1", session.process.returncode == 1)
+    case.check(f"{label} stdout empty", out == b"")
+    case.check(f"{label} stderr exact", err == REFUSAL)
+    after = snapshot(case)
+    for name, value in expected.items():
+        case.check(f"{label} {name} exact", after[name] == value)
 
 
 def stop(session):
@@ -560,17 +644,29 @@ def execute(case):
         entered = case.barrier / "first.entered"
         first = until(session, start + FIRST_GIT_LIMIT, "first Git entry", entered.exists)
         case.event("first-git", start, first)
-        if case.name == "blocked-git":
-            blocked_git(case, session, first)
+        marker = engine_entry(case, session)
+        if case.name == CRASH:
+            crash(case, session, marker)
         else:
-            held_write(case, session, first)
+            (case.barrier / "engine.release").touch(exist_ok=False)
+            case.event("engine-released", start, clock())
+            if case.name == "blocked-git":
+                blocked_git(case, session, first)
+            else:
+                held_write(case, session, first)
         case.check("run quiescent", quiescent(case))
     finally:
         (case.barrier / "abort").touch()
         stop(session)
     state = snapshot(case)
     verify_first(case, session, state)
-    restart(case, state)
+    (case.barrier / "armed").unlink()
+    if case.name == CRASH:
+        expected = dict(state, observations=[(ATTEMPT, "indeterminate")])
+        restart(case, "restart", expected)
+        restart(case, "restart-repeat", expected)
+    else:
+        restart(case, "restart", state)
     failed = [item["check"] for item in case.checks if not item["passed"]]
     if failed:
         raise Failure("; ".join(failed))
@@ -638,6 +734,9 @@ def main():
         os.umask(0o077)
     results = [run_case(name, inputs) for name in inputs.case or CASES]
     print("NOT-RUN commit-confirmation-interrupt: no public trigger is specified", flush=True)
+    print("NOT-RUN stalled-sync: no external storage stall is implemented", flush=True)
+    print("NOT-PROVED attestation: no schema is supplied", flush=True)
+    print("NOT-PROVED proposal-writer-contention: no writer trace is implemented", flush=True)
     if "FAIL" in results:
         return 1
     return 2 if "INVALID" in results else 0
