@@ -10,6 +10,10 @@ impl LinuxProcess {
         command.process_group(0).spawn().map(Self)
     }
 
+    pub fn group_id(&self) -> io::Result<i32> {
+        i32::try_from(self.0.id()).map_err(io::Error::other)
+    }
+
     pub fn exited(&self) -> io::Result<bool> {
         let id = self.0.id();
         let mut observation = MaybeUninit::<libc::siginfo_t>::zeroed();

@@ -67,6 +67,9 @@ copy_tracked_judge() {
 
 plant_recorders() {
 	cp -- "$real_just" "$case_dir/native-artifact"
+	mkdir -p -- "$case_dir/toolchain/bin"
+	cp -- "$real_just" "$case_dir/toolchain/bin/rustfmt$suffix"
+	chmod 700 -- "$case_dir/toolchain/bin/rustfmt$suffix"
 	printf '%s\n' "$scenario" >"$case_dir/case"
 	printf '%s\n' "$suffix" >"$case_dir/suffix"
 	printf '%s\n' "$windows" >"$case_dir/windows"
@@ -83,9 +86,11 @@ suffix=$(cat "$base/suffix")
 windows=$(cat "$base/windows")
 host=$(cat "$base/host")
 pin=${ADH_BUILD_ENGINE_PIN-}
+inner_pin=${ADH_M0_BUILD_INNER_RUSTFMT-}
 judge=${ADH_M0_JUDGE_ROOT-}
 case "$tool" in cargo | rustc) phase=$tool:${1-} ;; *) phase=$tool ;; esac
 printf '%s\n' "$phase" >>"$base/order"
+if [ -n "$inner_pin" ] && [ "$phase" != cargo:build ]; then printf '%s\n' "$phase" >>"$base/leaked-pin"; fi
 if [ -n "$pin" ] && [ "$phase" != cargo:build ]; then printf '%s\n' "$phase" >>"$base/leaked-pin"; fi
 if [ -n "$judge" ] && [ "$phase" != cargo:nextest ]; then printf '%s\n' "$phase" >>"$base/leaked-root"; fi
 
@@ -116,6 +121,10 @@ native_copy() {
 
 case "$phase" in
 rustc:-vV) cat "$base/rustc-version" ;;
+rustc:--print)
+	[ "$#" -eq 2 ] && [ "$2" = sysroot ]
+	printf '%s\n' "$base/toolchain"
+	;;
 rustc:*)
 	out=
 	while [ "$#" -gt 0 ]; do
@@ -131,6 +140,9 @@ rustc:*)
 	;;
 cargo:build)
 	[ -n "$pin" ]
+	[ -n "$inner_pin" ]
+	[ "$(posix_path "$inner_pin")" = "$base/toolchain/bin/rustfmt$suffix" ]
+	[ -x "$(posix_path "$inner_pin")" ]
 	pin=$(posix_path "$pin")
 	inside "$pin"
 	[ -f "$pin" ]

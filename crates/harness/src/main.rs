@@ -3,6 +3,9 @@ use std::io::{self, Write};
 use std::process::ExitCode;
 
 mod controller;
+#[cfg(any(windows, target_os = "linux"))]
+mod fixture_stream;
+mod inner_judge;
 #[cfg(target_os = "linux")]
 mod linux_launch;
 #[cfg(windows)]
@@ -13,9 +16,13 @@ mod native_boundary;
 mod native_epoch;
 #[cfg(windows)]
 mod native_launch;
+#[cfg(target_os = "linux")]
+mod reference_judge;
 mod storage;
-#[cfg(all(test, any(target_os = "linux", windows)))]
+#[cfg(any(windows, target_os = "linux"))]
 mod timeout_policy;
+#[cfg(windows)]
+mod windows_judge;
 mod worktree;
 
 #[cfg(test)]
