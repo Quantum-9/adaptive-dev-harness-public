@@ -2,29 +2,29 @@ use std::env;
 use std::io::{self, Write};
 use std::process::ExitCode;
 
+mod controller;
+mod storage;
+mod worktree;
+
+#[cfg(test)]
+mod storage_tests;
+
 fn main() -> io::Result<ExitCode> {
     let mut args = env::args_os().skip(1);
     let Some(command) = args.next() else {
         return Ok(ExitCode::SUCCESS);
     };
-
-    let (message, status) = if command == "run"
-        && args
-            .next()
-            .is_some_and(|task| !task.to_string_lossy().trim().is_empty())
+    let task = args.next();
+    if command == "run"
         && args.next().is_none()
+        && let Some(task) = task.filter(|value| !value.to_string_lossy().trim().is_empty())
     {
-        ("harness: execution unavailable", ExitCode::FAILURE)
-    } else {
-        ("usage: harness run <task>", ExitCode::from(2))
-    };
-
-    writeln!(io::stderr().lock(), "{message}")?;
-    Ok(status)
+        if controller::run(&task).unwrap_or(false) {
+            return Ok(ExitCode::SUCCESS);
+        }
+        writeln!(io::stderr().lock(), "harness: execution unavailable")?;
+        return Ok(ExitCode::FAILURE);
+    }
+    writeln!(io::stderr().lock(), "usage: harness run <task>")?;
+    Ok(ExitCode::from(2))
 }
-
-#[cfg(test)]
-mod storage;
-
-#[cfg(test)]
-mod storage_tests;

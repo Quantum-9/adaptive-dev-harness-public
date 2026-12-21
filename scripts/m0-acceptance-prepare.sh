@@ -161,6 +161,7 @@ refusal_receipt=$judge_root/refusal/refusal.ok
 fixture_source=tests/proof/m0_fake_engine.rs
 [ -f "$fixture_source" ] && [ ! -L "$fixture_source" ] && [ -s "$fixture_source" ] || fail 'fixed fake engine source is missing, linked or empty'
 native_fake_engine=$(native_path "$fake_engine" 'fixed fake engine path')
+native_git=$(native_path "$git_path" 'fixture Git path')
 native_pinned_target=$(native_path "$pinned_target" 'private Cargo target path')
 native_judge_root=$(native_path "$judge_root" 'private Judge root')
 
@@ -169,7 +170,7 @@ native_judge_root=$(native_path "$judge_root" 'private Judge root')
 require_owned_file "$fake_engine" 'fixed fake engine'
 [ -x "$fake_engine" ] || fail 'fixed fake engine is not executable'
 
-ADH_BUILD_ENGINE_PIN=$native_fake_engine CARGO_NET_OFFLINE=true cargo build --locked --package harness --bin harness \
+ADH_BUILD_ENGINE_PIN=$native_fake_engine ADH_M0_BUILD_GIT=$native_git CARGO_NET_OFFLINE=true cargo build --locked --package harness --bin harness \
 	--target "$native_host" --target-dir "$native_pinned_target" --profile dev || fail 'pinned harness build failed'
 pinned_harness=$pinned_target/$native_host/debug/harness$exe_suffix
 require_owned_file "$pinned_harness" 'pinned harness artifact'
