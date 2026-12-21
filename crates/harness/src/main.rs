@@ -22,3 +22,9 @@ fn main() -> io::Result<ExitCode> {
     writeln!(io::stderr().lock(), "{message}")?;
     Ok(status)
 }
+
+#[cfg(test)]
+mod storage;
+
+#[cfg(test)]
+mod storage_tests;
