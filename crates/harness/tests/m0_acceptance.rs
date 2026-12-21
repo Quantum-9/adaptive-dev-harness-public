@@ -65,7 +65,60 @@ fn run_dispatches_exact_task_to_pinned_fake_engine() -> io::Result<()> {
         status.success(),
         "real harness failed after dispatch: {status}"
     );
+    assert_durable_worktree_and_no_replay(&fixture)?;
     fixture.complete()
+}
+
+fn assert_durable_worktree_and_no_replay(fixture: &Fixture) -> io::Result<()> {
+    let worktree = fixture.root.join("worktree").canonicalize()?;
+    let entry = worktree.join(".git");
+    let pointer = fs::read_to_string(&entry)?;
+    let linked = pointer
+        .trim_end()
+        .strip_prefix("gitdir: ")
+        .ok_or_else(|| invalid_fixture("expected a linked Git worktree"))?;
+    let linked = worktree.join(linked).canonicalize()?;
+    let common = linked.join(fs::read_to_string(linked.join("commondir"))?.trim_end());
+    assert_eq!(
+        common.canonicalize()?,
+        fixture.root.join("repo/.git").canonicalize()?
+    );
+    let head = linked.join("HEAD");
+    let commit = fs::read_to_string(fixture.root.join("repo/.git/refs/heads/main"))?;
+    assert_eq!(fs::read_to_string(&head)?.trim_end(), commit.trim_end());
+
+    let store = rusqlite::Connection::open_with_flags(
+        fixture.root.join("attempts.sqlite3"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .map_err(io::Error::other)?;
+    let outcome = || {
+        store.query_row(
+            "SELECT id, task, state, (SELECT count(*) FROM attempts) FROM attempts WHERE id = ?1",
+            ["offline-m0"], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?, row.get::<_, i64>(3)?)),
+        ).map_err(io::Error::other)
+    };
+    let expected = (
+        "offline-m0".to_owned(),
+        TASK.to_owned(),
+        "succeeded".to_owned(),
+        1,
+    );
+    assert_eq!(outcome()?, expected);
+    let saved = fixture.root.join("first-task.witness");
+    fs::rename(&fixture.witness, &saved)?;
+    let replay = fixture.harness()?.args(["run", TASK]).output()?;
+    assert_rejected(&replay);
+    assert!(
+        !fixture.witness_present()?,
+        "replay produced a second task witness"
+    );
+    fs::rename(saved, &fixture.witness)?;
+    assert_eq!(outcome()?, expected);
+    assert_eq!(fs::read_to_string(&head)?.trim_end(), commit.trim_end());
+    assert_eq!(fs::read_to_string(entry)?, pointer);
+    Ok(())
 }
 
 #[test]
