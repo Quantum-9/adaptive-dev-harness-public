@@ -41,6 +41,10 @@ fn run_dispatches_exact_task_to_pinned_fake_engine() -> io::Result<()> {
         !fixture.witness_present()?,
         "fixture: fake Engine self-check wrote a task witness"
     );
+    if cfg!(target_os = "macos") {
+        assert_pinned_refusal(&fixture)?;
+        return fixture.complete();
+    }
 
     let output = fixture.harness()?.args(["run", TASK]).output()?;
     let status = output.status;
@@ -67,6 +71,30 @@ fn run_dispatches_exact_task_to_pinned_fake_engine() -> io::Result<()> {
     );
     assert_durable_worktree_and_no_replay(&fixture)?;
     fixture.complete()
+}
+
+fn assert_pinned_refusal(fixture: &Fixture) -> io::Result<()> {
+    let output = fixture.harness()?.args(["run", TASK]).output()?;
+    assert_eq!(
+        (
+            output.status.code(),
+            output.stdout.as_slice(),
+            output.stderr.as_slice()
+        ),
+        (
+            Some(1),
+            b"".as_slice(),
+            b"harness: execution unavailable\n".as_slice()
+        ),
+        "pinned harness without a controller must refuse execution"
+    );
+    for name in ["task.witness", "worktree", "attempts.sqlite3"] {
+        assert!(
+            !present(&fixture.root.join(name))?,
+            "pinned refusal created {name}"
+        );
+    }
+    Ok(())
 }
 
 fn assert_durable_worktree_and_no_replay(fixture: &Fixture) -> io::Result<()> {
@@ -140,7 +168,7 @@ fn run_rejects_malformed_task_arguments_as_usage() -> io::Result<()> {
         );
         assert!(!fixture.witness_present()?, "usage error dispatched a task");
     }
-    Ok(())
+    fixture.close()
 }
 
 #[test]
@@ -170,7 +198,7 @@ fn run_refuses_a_valid_task_without_an_engine_pin() -> io::Result<()> {
     fixture.complete()
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Positive,
     Usage,
@@ -195,12 +223,109 @@ impl Mode {
     }
 }
 
+struct Base {
+    path: PathBuf,
+    owned: bool,
+}
+
+impl Base {
+    fn prepare(mode: Mode) -> io::Result<Self> {
+        let package = env::var_os("CARGO_MANIFEST_DIR")
+            .map(PathBuf::from)
+            .ok_or_else(|| invalid_fixture("runtime CARGO_MANIFEST_DIR is not set"))?;
+        require_absolute(&package)?;
+        let workspace = package
+            .ancestors()
+            .nth(2)
+            .filter(|_| package.ends_with("crates/harness"))
+            .ok_or_else(|| invalid_fixture("unexpected harness package location"))?;
+        let mut command = Command::new("sh");
+        command
+            .args(["scripts/m0-acceptance-prepare.sh", mode.directory()])
+            .current_dir(workspace);
+        for name in [
+            "ADH_M0_RECEIPTS",
+            "ADH_BUILD_ENGINE_PIN",
+            "ADH_M0_BUILD_GIT",
+            "ADH_M0_BUILD_INNER_RUSTFMT",
+            "ADH_M0_BUILD_NATIVE_EPOCH",
+        ] {
+            command.env_remove(name);
+        }
+        let output = command.output().map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("fixture: cannot start sh for the preparer: {error}"),
+            )
+        })?;
+        if !output.status.success() {
+            return Err(invalid_fixture(&format!(
+                "{} preparation failed with {}: {}",
+                mode.directory(),
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            )));
+        }
+        Self::adopt(&output.stdout)
+    }
+
+    fn adopt(stdout: &[u8]) -> io::Result<Self> {
+        let line = std::str::from_utf8(stdout)
+            .ok()
+            .and_then(|text| text.strip_suffix('\n'))
+            .filter(|line| !line.is_empty() && !line.contains(['\r', '\n', '\0']))
+            .ok_or_else(|| invalid_fixture("preparer must print one LF-terminated path"))?;
+        let raw = Path::new(line);
+        require_absolute(raw)?;
+        let leaf = raw
+            .file_name()
+            .and_then(OsStr::to_str)
+            .filter(|leaf| private_name(leaf, "adh-m0-"))
+            .ok_or_else(|| invalid_fixture("preparer returned an unexpected base name"))?;
+        let path = env::temp_dir().canonicalize()?.join(leaf);
+        require_private_directory(raw)?;
+        if raw.canonicalize()? != path {
+            return Err(invalid_fixture(
+                "prepared base is not a direct child of the scratch directory",
+            ));
+        }
+        Ok(Self { path, owned: true })
+    }
+
+    fn remove(&mut self) -> io::Result<()> {
+        if !self.owned {
+            return Ok(());
+        }
+        self.owned = false;
+        require_directories(&self.path)?;
+        fs::remove_dir_all(&self.path)?;
+        if present(&self.path)? {
+            return Err(invalid_fixture("prepared base survived its removal"));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Base {
+    fn drop(&mut self) {
+        if let Err(error) = self.remove() {
+            writeln!(
+                io::stderr().lock(),
+                "fixture: cleanup of {} failed: {error}",
+                self.path.display()
+            )
+            .unwrap_or_default();
+        }
+    }
+}
+
 struct Fixture {
+    base: Base,
     root: PathBuf,
     witness: PathBuf,
     harness: PathBuf,
     git_config: PathBuf,
-    receipt: Option<PathBuf>,
+    receipt: Option<&'static str>,
 }
 
 impl Fixture {
@@ -210,40 +335,29 @@ impl Fixture {
                 "normal acceptance suite was compiled with an Engine pin",
             ));
         }
-        let raw = Path::new(
-            option_env!("ADH_M0_JUDGE_ROOT")
-                .ok_or_else(|| invalid_fixture("compile-time ADH_M0_JUDGE_ROOT is not set"))?,
-        );
-        require_absolute(raw)?;
-        require_directories(raw)?;
-        let prep = raw.canonicalize()?;
-        let root = prep.join(mode.directory());
-        for directory in [root.join("repo/.git"), root.join("home"), root.join("tmp")] {
-            require_directories(&directory)?;
-        }
+        let base = Base::prepare(mode)?;
+        let root = base.path.join(mode.directory());
+        require_seed(&base.path, &root, mode)?;
         let harness = match mode {
-            Mode::Positive => pinned_harness(raw, &prep, &root)?,
+            Mode::Positive => pinned_harness(&base.path, &root)?,
             Mode::Usage | Mode::Refusal => {
                 regular_executable(Path::new(env!("CARGO_BIN_EXE_harness")))?
             }
         };
         let fixture = Self {
+            base,
             witness: root.join("task.witness"),
             git_config: root.join("home/m0-test.gitconfig"),
-            receipt: mode.receipt().map(|name| root.join(name)),
+            receipt: mode.receipt(),
             root,
             harness,
         };
         assert!(!fixture.witness_present()?, "fixture: stale task witness");
-        if let Some(receipt) = &fixture.receipt
-            && present(receipt)?
+        if let Some(name) = fixture.receipt
+            && present(&receipt_directory(&fixture.root)?.join(name))?
         {
             return Err(invalid_fixture("stale terminal receipt"));
         }
-        fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&fixture.git_config)?;
         Ok(fixture)
     }
 
@@ -287,20 +401,109 @@ impl Fixture {
         present(&self.witness)
     }
 
-    fn complete(&self) -> io::Result<()> {
-        let path = self
+    fn complete(self) -> io::Result<()> {
+        let name = self
             .receipt
-            .as_ref()
             .ok_or_else(|| invalid_fixture("this mode does not publish a terminal receipt"))?;
+        let path = receipt_directory(&self.root)?.join(name);
         let mut receipt = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(path)?;
-        receipt.write_all(b"ok\n")
+            .open(&path)?;
+        receipt.write_all(b"ok\n")?;
+        receipt.sync_all()?;
+        drop(receipt);
+        if !owned_file(&fs::symlink_metadata(&path)?) || fs::read(&path)? != b"ok\n" {
+            return Err(invalid_fixture("terminal receipt failed verification"));
+        }
+        self.close()
+    }
+
+    fn close(mut self) -> io::Result<()> {
+        self.base.remove()
     }
 }
 
-fn pinned_harness(raw: &Path, prep: &Path, positive: &Path) -> io::Result<PathBuf> {
+fn require_seed(base: &Path, root: &Path, mode: Mode) -> io::Result<()> {
+    for other in [Mode::Positive, Mode::Usage, Mode::Refusal] {
+        if other != mode {
+            require_absent(&base.join(other.directory()))?;
+        }
+    }
+    require_private_directory(root)?;
+    for name in ["repo", "home", "home/hooks", "tmp"] {
+        require_private_directory(&root.join(name))?;
+    }
+    for name in ["home/hooks", "tmp"] {
+        if fs::read_dir(root.join(name))?.next().is_some() {
+            return Err(invalid_fixture("expected empty hooks and tmp directories"));
+        }
+    }
+    for name in ["worktree", "attempts.sqlite3"] {
+        require_absent(&root.join(name))?;
+    }
+    require_directories(&root.join("repo/.git"))?;
+    if fs::read_to_string(root.join("repo/.git/HEAD"))?.trim_end() != "ref: refs/heads/main" {
+        return Err(invalid_fixture("seed repository is not on main"));
+    }
+    for name in ["repo/.git/refs/heads/main", "repo/src/lib.rs"] {
+        if !owned_file(&fs::symlink_metadata(root.join(name))?) {
+            return Err(invalid_fixture("seed repository is incomplete"));
+        }
+    }
+    let config = fs::symlink_metadata(root.join("home/m0-test.gitconfig"))?;
+    if !owned_file(&config) || config.len() != 0 {
+        return Err(invalid_fixture("Git configuration must be an empty file"));
+    }
+    let epoch = root.join("native-epoch.slot");
+    if mode == Mode::Positive {
+        require_private_directory(&root.join("bin"))?;
+        if cfg!(windows) {
+            if !owned_file(&fs::symlink_metadata(&epoch)?) || fs::read(&epoch)? != b"F" {
+                return Err(invalid_fixture("native epoch slot is not fresh"));
+            }
+            return Ok(());
+        }
+    } else {
+        require_absent(&root.join("bin"))?;
+        require_absent(&root.join("pinned-harness.path"))?;
+    }
+    require_absent(&epoch)
+}
+
+fn receipt_directory(local: &Path) -> io::Result<PathBuf> {
+    let Some(name) = env::var_os("ADH_M0_RECEIPTS") else {
+        return Ok(local.to_path_buf());
+    };
+    let name = name
+        .to_str()
+        .filter(|name| private_name(name, "adh-results-"))
+        .ok_or_else(|| invalid_fixture("malformed ADH_M0_RECEIPTS basename"))?;
+    let directory = env::temp_dir().canonicalize()?.join(name);
+    require_private_directory(&directory)?;
+    if directory.canonicalize()? != directory {
+        return Err(invalid_fixture("receipt directory is redirected"));
+    }
+    for entry in fs::read_dir(&directory)? {
+        let entry = entry?;
+        let expected = matches!(entry.file_name().to_str(), Some("task.ok" | "refusal.ok"));
+        if !expected || !owned_file(&fs::symlink_metadata(entry.path())?) {
+            return Err(invalid_fixture("unexpected entry in the receipt directory"));
+        }
+    }
+    Ok(directory)
+}
+
+fn private_name(name: &str, prefix: &str) -> bool {
+    name.strip_prefix(prefix).is_some_and(|suffix| {
+        suffix.len() == 16
+            && suffix
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
+fn pinned_harness(base: &Path, positive: &Path) -> io::Result<PathBuf> {
     let path = positive.join("pinned-harness.path");
     let metadata = fs::symlink_metadata(&path)?;
     if !owned_file(&metadata) {
@@ -318,21 +521,15 @@ fn pinned_harness(raw: &Path, prep: &Path, positive: &Path) -> io::Result<PathBu
             "pinned harness descriptor must contain one native path",
         ));
     }
-    let candidate = Path::new(line);
-    require_absolute(candidate)?;
-    let relative = candidate
-        .strip_prefix(prep)
-        .or_else(|_| candidate.strip_prefix(raw))
-        .map_err(|_| invalid_fixture("pinned harness is outside the prep root"))?;
-    if relative.file_name() != Some(OsStr::new(&format!("harness{}", env::consts::EXE_SUFFIX))) {
+    let path = pinned_executable(Path::new(line))?;
+    if !path.starts_with(base) {
         return Err(invalid_fixture(
-            "descriptor does not name a native harness executable",
+            "pinned harness resolves outside the prepared base",
         ));
     }
-    let path = pinned_executable(&prep.join(relative))?;
-    if !path.starts_with(prep) {
+    if path.file_name() != Some(OsStr::new(&format!("harness{}", env::consts::EXE_SUFFIX))) {
         return Err(invalid_fixture(
-            "pinned harness resolves outside the prep root",
+            "descriptor does not name a native harness executable",
         ));
     }
     Ok(path)
@@ -367,6 +564,28 @@ fn require_directories(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn require_private_directory(path: &Path) -> io::Result<()> {
+    require_directories(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if fs::symlink_metadata(path)?.permissions().mode() & 0o777 != 0o700 {
+            return Err(invalid_fixture("private directory must have mode 0700"));
+        }
+    }
+    Ok(())
+}
+
+fn require_absent(path: &Path) -> io::Result<()> {
+    if present(path)? {
+        return Err(invalid_fixture(&format!(
+            "unexpected fixture entry {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
 fn regular_executable(path: &Path) -> io::Result<PathBuf> {
     require_absolute(path)?;
     let parent = path
@@ -391,10 +610,18 @@ fn regular_executable(path: &Path) -> io::Result<PathBuf> {
 
 fn pinned_executable(path: &Path) -> io::Result<PathBuf> {
     let path = regular_executable(path)?;
-    if !owned_file(&fs::symlink_metadata(&path)?) {
+    let metadata = fs::symlink_metadata(&path)?;
+    if !owned_file(&metadata) {
         return Err(invalid_fixture(
             "pinned executable is not an ordinary owned file",
         ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o777 != 0o700 {
+            return Err(invalid_fixture("pinned executable must have mode 0700"));
+        }
     }
     Ok(path)
 }
