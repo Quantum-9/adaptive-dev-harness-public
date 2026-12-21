@@ -1,4 +1,7 @@
 set -eu
+# EXTERNAL: https://rust-lang.github.io/rustup/environment-variables.html Prevent implicit toolchain installs during version checks.
+RUSTUP_AUTO_INSTALL=0
+export RUSTUP_AUTO_INSTALL
 case $0 in
 */*) setup_dir=${0%/*} ;;
 *) setup_dir=. ;;
@@ -6,9 +9,6 @@ esac
 . "$setup_dir/pins.sh"
 . "$setup_dir/git-env.sh"
 . "$setup_dir/toolchain.sh"
-# EXTERNAL: https://rust-lang.github.io/rustup/environment-variables.html Prevent implicit toolchain installs during version checks.
-RUSTUP_AUTO_INSTALL=0
-export RUSTUP_AUTO_INSTALL
 
 setup_cr=$(printf '\r')
 setup_log=target/setup/setup.log
