@@ -14,6 +14,25 @@ fail() {
 	exit 1
 }
 
+git_names=$(awk 'BEGIN {
+	for (name in ENVIRON) {
+		if (toupper(name) !~ /^GIT_/) continue
+		if (name ~ /[^[:alnum:]_]/) exit 1
+		print name
+	}
+	print "done"
+}') || fail 'cannot enumerate caller Git settings'
+while :; do
+	IFS= read -r git_name || fail 'cannot read caller Git settings'
+	[ "$git_name" = "done" ] && break
+	unset "$git_name" || fail 'cannot remove caller Git setting'
+done <<EOF
+$git_names
+EOF
+unset git_name git_names
+export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ATTR_NOSYSTEM=1
+export GIT_NO_REPLACE_OBJECTS=1 GIT_GRAFT_FILE="$scratch/no-grafts" GIT_TERMINAL_PROMPT=0
+
 fixture() {
 	export HOME="$case_dir/home"
 	export XDG_CONFIG_HOME="$HOME/.config"
