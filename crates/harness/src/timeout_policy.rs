@@ -110,28 +110,29 @@ impl Budget {
         self.command.is_none()
     }
 
+    pub(super) fn next_limit(&self) -> (Duration, Deadline) {
+        let mut next = (self.policy.wall, Deadline::Wall);
+        if let Some(start) = self.command {
+            let limit = start.saturating_add(self.policy.command);
+            if limit < next.0 {
+                next = (limit, Deadline::Command);
+            }
+        }
+        let idle = self.activity.saturating_add(self.policy.inactivity);
+        if idle < next.0 {
+            next = (idle, Deadline::Inactivity);
+        }
+        next
+    }
+
     pub(super) fn poll(&mut self, elapsed: Duration) -> io::Result<Option<Deadline>> {
         if elapsed < self.seen {
             return Err(invalid("timeout clock moved backwards"));
         }
         self.seen = elapsed;
         if self.expired.is_none() {
-            let command = self
-                .command
-                .map(|start| (start.saturating_add(self.policy.command), Deadline::Command));
-            self.expired = [
-                Some((self.policy.wall, Deadline::Wall)),
-                command,
-                Some((
-                    self.activity.saturating_add(self.policy.inactivity),
-                    Deadline::Inactivity,
-                )),
-            ]
-            .into_iter()
-            .flatten()
-            .filter(|(deadline, _)| elapsed >= *deadline)
-            .min_by_key(|(deadline, _)| *deadline)
-            .map(|(_, reason)| reason);
+            let (limit, reason) = self.next_limit();
+            self.expired = (elapsed >= limit).then_some(reason);
         }
         Ok(self.expired)
     }

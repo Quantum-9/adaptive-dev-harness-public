@@ -3,8 +3,6 @@ use std::ffi::OsStr;
 use std::io;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::thread;
-use std::time::{Duration, Instant};
 
 pub(super) fn run_policy(
     executable: &Path,
@@ -12,18 +10,13 @@ pub(super) fn run_policy(
     cwd: &Path,
     home: &Path,
     temp: &Path,
-    deadline: &mut Option<crate::timeout_policy::Deadline>,
     lifecycle: &crate::lifecycle::Lifecycle,
 ) -> io::Result<Outcome> {
     use crate::fixture_stream::FixtureStream;
-    use crate::timeout_policy::Budget;
     let root = home
         .parent()
         .ok_or_else(|| io::Error::other("missing inert root"))?;
-    let clock = Instant::now();
-    let policy = lifecycle.engine_policy()?;
-    let mut stream = FixtureStream::create(&root.join("engine.events"))?;
-    let mut budget = Budget::new(policy);
+    let stream = FixtureStream::create(&root.join("engine.events"), lifecycle)?;
     let mut command = Command::new(executable);
     command
         .arg(task)
@@ -35,98 +28,22 @@ pub(super) fn run_policy(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    let child = LinuxProcess::spawn(&mut command)?;
-    let stop_path = root.join("engine.stop");
-    match run_until_stop(
-        &child,
-        &mut budget,
-        &mut stream,
-        &clock,
-        policy.grace,
-        &stop_path,
-    ) {
-        Ok(Some(reason)) => {
-            child.reap()?;
-            *deadline = Some(reason);
-            Ok(Outcome::TimedOut)
-        }
-        Ok(None) => {
-            let code = child
-                .reap()?
-                .code()
-                .and_then(|value| u32::try_from(value).ok())
-                .ok_or_else(|| io::Error::other("inert fixture terminated without normal exit"))?;
-            Ok(Outcome::Exited(code))
-        }
-        Err(error) => {
-            let _attempted = crate::fixture_stream::request_stop(&stop_path);
-            let cleaned = grace_then_stop(&child, policy.grace);
-            if cleaned.is_err() {
-                child.terminate()?;
-            }
-            reap_bounded(child)?;
-            Err(error)
-        }
-    }
+    let child = lifecycle.launch(Some(root.join("engine.stop")), || {
+        LinuxProcess::spawn(&mut command)
+    })?;
+    crate::fixture_stream::monitor(stream, child, lifecycle)
 }
 
-fn run_until_stop(
-    child: &LinuxProcess,
-    budget: &mut crate::timeout_policy::Budget,
-    stream: &mut crate::fixture_stream::FixtureStream,
-    clock: &Instant,
-    grace: Duration,
-    stop_path: &Path,
-) -> io::Result<Option<crate::timeout_policy::Deadline>> {
-    loop {
-        if let Some(reason) = crate::fixture_stream::observe(budget, stream, clock)? {
-            crate::fixture_stream::request_stop(stop_path)?;
-            grace_then_stop(child, grace)?;
-            return Ok(Some(reason));
-        }
-        if child.exited()? && !live_group(child.group_id()?)? {
-            return crate::fixture_stream::finish(stream, budget, clock);
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
+pub(super) fn exit(child: LinuxProcess) -> io::Result<Outcome> {
+    let code = child
+        .reap()?
+        .code()
+        .and_then(|v| u32::try_from(v).ok())
+        .ok_or_else(|| io::Error::other("fixture terminated abnormally"))?;
+    Ok(Outcome::Exited(code))
 }
 
-pub(super) fn reap_bounded(child: LinuxProcess) -> io::Result<()> {
-    let start = Instant::now();
-    while !child.exited()? {
-        if start.elapsed() >= Duration::from_secs(3) {
-            return Err(io::Error::other("inert root could not be reaped"));
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
-    child.reap().map(drop)
-}
-
-fn grace_then_stop(child: &LinuxProcess, grace: Duration) -> io::Result<()> {
-    let start = Instant::now();
-    loop {
-        if !live_group(child.group_id()?)? {
-            return Ok(());
-        }
-        if start.elapsed() >= grace {
-            break;
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
-    child.terminate()?;
-    let cleanup = Instant::now();
-    while live_group(child.group_id()?)? {
-        if cleanup.elapsed() >= Duration::from_secs(3) {
-            return Err(io::Error::other(
-                "inert Linux fixture group did not quiesce",
-            ));
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
-    Ok(())
-}
-
-fn live_group(group: i32) -> io::Result<bool> {
+pub(super) fn live_group(group: i32) -> io::Result<bool> {
     use std::fs;
     for entry in fs::read_dir("/proc")? {
         let entry = entry?;

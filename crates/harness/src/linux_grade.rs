@@ -5,7 +5,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const INIT: &str = r#"
 set -eu
@@ -153,17 +153,12 @@ pub(super) fn wait(mut command: Command, stage: &Stage<'_>, temp: &Path) -> io::
         }
     }
     stage.check()?;
-    let child = LinuxProcess::spawn(&mut command)?;
+    let child = stage
+        .run
+        .launch(Some(stop), || LinuxProcess::spawn(&mut command))?;
     let mut identity = None;
-    let outcome = await_verdict(&child, stage, &ready, &go, &mut identity);
-    match outcome {
-        Ok(()) => child.reap(),
-        Err(error) => {
-            let _requested = crate::fixture_stream::request_stop(&stop);
-            clean(child, stage.grace(), identity.as_ref())?;
-            Err(error)
-        }
-    }
+    await_verdict(&child, stage, &ready, &go, &mut identity)?;
+    stage.run.quiet(child)?.reap()
 }
 
 fn await_verdict(
@@ -186,6 +181,15 @@ fn await_verdict(
         }
         if identity.is_none() && ready.is_file() {
             let id = establish(child.group_id()?)?;
+            stage.check()?;
+            stage
+                .run
+                .state()
+                .family
+                .as_mut()
+                .ok_or(io::ErrorKind::InvalidData)?
+                .domain = Some(id.clone());
+            stage.check()?;
             OpenOptions::new().write(true).create_new(true).open(go)?;
             *identity = Some(id);
         }
@@ -210,30 +214,7 @@ fn establish(supervisor: i32) -> io::Result<PathBuf> {
     Ok(observed)
 }
 
-fn clean(child: LinuxProcess, grace: Duration, identity: Option<&PathBuf>) -> io::Result<()> {
-    let start = Instant::now();
-    while start.elapsed() < grace {
-        if child.exited().unwrap_or(false)
-            && identity.is_some_and(|id| domain_active(id).is_ok_and(|active| !active))
-        {
-            return child.reap().map(drop);
-        }
-        thread::sleep(POLL);
-    }
-    child.terminate()?;
-    crate::linux_launch::reap_bounded(child)?;
-    let domain = identity.ok_or_else(|| io::Error::other("Judge namespace was not attested"))?;
-    let end = Instant::now();
-    while domain_active(domain)? {
-        if end.elapsed() >= Duration::from_secs(3) {
-            return Err(io::Error::other("Judge namespace did not empty"));
-        }
-        thread::sleep(POLL);
-    }
-    Ok(())
-}
-
-fn domain_active(domain: &Path) -> io::Result<bool> {
+pub(super) fn domain_active(domain: &Path) -> io::Result<bool> {
     for entry in fs::read_dir("/proc")? {
         let entry = entry?;
         if entry
