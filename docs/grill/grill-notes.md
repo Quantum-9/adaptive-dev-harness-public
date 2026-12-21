@@ -106,3 +106,10 @@ Decision A: separate disposable sandboxes for Testers and implementers while bui
 ## Publication boundary
 
 Release follows completion and testing, owner approval, project licensing, dependency and attribution review, a real independent maintenance identity, enforceable ownership and CI. Verify external contributions, documentation, disclosure and conduct processes, release signing, provenance, and secret-free fork handling before publication. The [development snapshot policy](../../README.md#review-and-release-boundary) distinguishes public source visibility from a tested release. This sanitized design record does not authorize a release.
+
+## Round 61 — Mathematical verification (owner decisions, 2026-12-19)
+
+- **Gate.** Start proofs and automated checks alongside the relevant controller code. Require both before offline M0 acceptance, not before earlier implementation or tests. Keep the existing Judge, acceptance, drift-review and runtime isolation gates. See rounds 33–36 (done and testing), round 40 (bootstrap steps 6–9), Rust G10, and round 60 (decision A, items 5–6).
+- **M0 scope.** Prove two rules: (1) no task dispatch before durable authorization; (2) no second dispatch for the same attempt after a crash or restart. If the earlier outcome is unknown, pause and reconcile rather than retry. This makes round 40’s SQLite run record and round 43’s idempotent, resumable task steps precise. State the launcher assumptions; a proof about the controller alone does not establish what the launcher did.
+- **Evidence.** Require an independently reviewed mathematical proof that states its assumptions and shows the rules hold initially and that each allowed transition, including recovery, preserves them. Require automated checks against the actual Rust implementation. Bounded model checking may support the proof but is not, on its own, a general proof. Verify Docker and OS isolation separately on the real runtime.
+- **Later milestones.** Apply the same proof-and-test requirement to safety-critical rules added or changed in M1, M2 or M3. Do not require new proofs for unrelated components.
