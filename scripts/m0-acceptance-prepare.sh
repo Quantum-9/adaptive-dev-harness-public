@@ -136,12 +136,12 @@ case $judge_root in
 *) fail 'mktemp returned a path outside the requested root' ;;
 esac
 [ "${judge_root%/*}" = "$scratch_parent" ] && [ -d "$judge_root" ] && [ ! -L "$judge_root" ] || fail 'invalid private root'
+private_root=$(find "$judge_root" -prune -type d -user "$owner_id" -perm 0700 -print) || fail 'cannot verify private root mode'
+[ "$private_root" = "$judge_root" ] || fail 'private root is not owned with mode 0700'
 trap cleanup EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
-private_root=$(find "$judge_root" -prune -type d -user "$owner_id" -perm 0700 -print) || fail 'cannot verify private root mode'
-[ "$private_root" = "$judge_root" ] || fail 'private root is not owned with mode 0700'
 
 for acceptance_case in positive usage refusal; do
 	case_root=$judge_root/$acceptance_case
