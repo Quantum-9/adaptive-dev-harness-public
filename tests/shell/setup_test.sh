@@ -46,12 +46,21 @@ case $name in
         command_name=$name ;;
     *) command_name=$0 ;;
 esac
+if [ -n "$EARLY_UTILITIES" ]; then
+    command_name="$name (RUSTUP_AUTO_INSTALL=${RUSTUP_AUTO_INSTALL-<unset>})"
+    printf '%s %s\n' "$command_name" "$*" >> "$FIXTURE/startup-calls"
+fi
 if [ "${RUSTUP_AUTO_INSTALL-}" != 0 ]; then
     printf '%s\n' "$command_name" >> "$FIXTURE/fence-errors"
 fi
 if [ "$PATH" != "$EXPECTED_PATH" ]; then
     printf '%s\n' "$command_name" >> "$FIXTURE/path-errors"
 fi
+case " $EARLY_UTILITIES " in
+    *" $name "*)
+        command -p "$name" "$@"
+        exit ;;
+esac
 case $name in
     mkdir)
         if [ -f "$FIXTURE/download-dir" ]; then
@@ -298,6 +307,12 @@ exec "$ZIP_PYTHON" -m zipfile -e "$2" "$4"
 FAKE
 	"$REAL_CHMOD" +x "$WINDOWS_SYSTEM_DIR/tar.exe"
 	fake_commands='uname curl cygpath sha256sum shasum git tar unzip chmod cp mkdir mktemp rm tail'
+	EARLY_UTILITIES=
+	if [ -n "$caller_auto_install" ]; then
+		EARLY_UTILITIES='awk basename cat cut dirname env grep head printenv sed sort tr uniq'
+		fake_commands="$fake_commands $EARLY_UTILITIES"
+	fi
+	export EARLY_UTILITIES
 	for fake in $fake_commands; do
 		"$REAL_CP" "$fakes/dispatch" "$fakes/$fake"
 		"$REAL_CHMOD" +x "$fakes/$fake"
@@ -339,6 +354,7 @@ add_asset() {
 prepare() {
 	FIXTURE=$work/$1
 	MODE=$2
+	caller_auto_install=${4-}
 	PROJECT=$FIXTURE/project
 	fakes=$FIXTURE/fakes
 	DISPATCH=$fakes/dispatch
@@ -611,7 +627,7 @@ check_case() {
 		fi
 		setup_script=$setup_copy/setup.sh
 	fi
-	RUSTUP_AUTO_INSTALL=1
+	RUSTUP_AUTO_INSTALL=${caller_auto_install:-1}
 	EXPECTED_PATH=$fakes:$PATH
 	export RUSTUP_AUTO_INSTALL EXPECTED_PATH
 	status=0
@@ -658,8 +674,10 @@ check_case() {
 	fi
 	[ "$status" -eq "$expected_status" ] ||
 		complain "exit status $status, expected $expected_status (${first:-no stderr})"
-	awk '$0 != (NR == 2 ? "-m" : "-s") { other = 1 } END { exit other || NR < 2 }' "$FIXTURE/uname-calls" ||
-		complain 'fake uname did not record the expected platform probes'
+	if [ -z "$caller_auto_install" ]; then
+		awk '$0 != (NR == 2 ? "-m" : "-s") { other = 1 } END { exit other || NR < 2 }' "$FIXTURE/uname-calls" ||
+			complain 'fake uname did not record the expected platform probes'
+	fi
 
 	rustup=$BIN_DIR/rustup$EXE
 	rustc=$BIN_DIR/rustc$EXE
@@ -879,9 +897,20 @@ check_case() {
 			complain 'the log lacks the pass line of preflight-env.sh'
 		;;
 	esac
+	if [ -n "$caller_auto_install" ]; then
+		printf '%s\n' "$want" >"$FIXTURE/expected-stderr"
+		cmp -s "$FIXTURE/expected-stderr" "$FIXTURE/stderr" ||
+			complain "expected only '$want' on stderr"
+	fi
 	if [ -s "$FIXTURE/fence-errors" ]; then
 		IFS= read -r unfenced <"$FIXTURE/fence-errors"
 		complain "$unfenced did not see RUSTUP_AUTO_INSTALL=0"
+	fi
+	if [ -n "$caller_auto_install" ]; then
+		for probe in -s -m; do
+			grep -Fx -e "uname (RUSTUP_AUTO_INSTALL=0) $probe" "$FIXTURE/startup-calls" >/dev/null ||
+				complain "fake uname did not record $probe"
+		done
 	fi
 	if [ -s "$FIXTURE/path-errors" ]; then
 		IFS= read -r changed_path <"$FIXTURE/path-errors"
@@ -1093,6 +1122,8 @@ run_case setup_installs_msys_assets_with_userprofile_fallback profile-fallback m
 run_case setup_installs_cygwin_assets success cygwin
 run_case setup_uses_home_when_cargo_home_is_unset home-fallback linux
 run_case setup_fails_on_an_unsupported_platform unsupported linux
+run_case setup_rejects_unsupported_platform_with_auto_install_disabled unsupported linux 0
+run_case setup_disables_auto_install_before_any_external_command unsupported linux 1
 run_case setup_fails_when_the_pin_file_is_missing unreadable-pin linux
 run_case setup_fails_on_a_bad_pin_line bad-pin linux
 run_case setup_fails_on_an_unknown_pin_tool unknown-tool linux
