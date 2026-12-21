@@ -370,8 +370,52 @@ add_asset() {
 	printf '%s %s\n' "$tool" "$url" >>"$FIXTURE/urls"
 }
 
+unset_setup_fixture_git_key() {
+	if ! unset -v "$1"; then
+		printf 'setup fixture: cannot unset inherited Git environment key %s\n' "$1" >&2
+		exit 1
+	fi
+}
+
+isolate_setup_fixture_git() {
+	set -- 'BEGIN {
+		for (name in ENVIRON) {
+			if (name !~ /^[Gg][Ii][Tt]_/) continue
+			if (name ~ /[^A-Za-z0-9_]/) exit 1
+			printf "%s ", name
+		}
+		exit
+	}'
+	if ! GIT_SETUP_FIXTURE_KEYS=$(LC_ALL=C command -p awk "$1"); then
+		printf '%s\n' 'setup fixture: cannot enumerate inherited Git environment keys' >&2
+		exit 1
+	fi
+	set -- "$1" "$GIT_SETUP_FIXTURE_KEYS"
+	unset_setup_fixture_git_key GIT_SETUP_FIXTURE_KEYS
+	while [ -n "$2" ]; do
+		unset_setup_fixture_git_key "${2%% *}"
+		set -- "$1" "${2#* }"
+	done
+	if ! GIT_SETUP_FIXTURE_KEYS=$(LC_ALL=C command -p awk "$1"); then
+		printf '%s\n' 'setup fixture: cannot verify removal of inherited Git environment keys' >&2
+		exit 1
+	fi
+	set -- "$GIT_SETUP_FIXTURE_KEYS"
+	unset_setup_fixture_git_key GIT_SETUP_FIXTURE_KEYS
+	if [ -n "$1" ]; then
+		printf '%s\n' 'setup fixture: inherited Git environment keys remain after removal' >&2
+		exit 1
+	fi
+}
+
 prepare() {
+	isolate_setup_fixture_git
 	FIXTURE=$work/$1
+	if ! export GIT_CONFIG_GLOBAL="$FIXTURE/global-gitconfig" GIT_CONFIG_NOSYSTEM=1 \
+		XDG_CONFIG_HOME="$FIXTURE/xdg"; then
+		printf '%s\n' 'setup fixture: cannot export fixture-local Git settings' >&2
+		exit 1
+	fi
 	MODE=$2
 	caller_auto_install=${4-}
 	PROJECT=$FIXTURE/project
@@ -487,11 +531,6 @@ prepare() {
 	EXPECTED_CARGO_HOME=${CARGO_HOME-unset}
 	export FIXTURE MODE PROJECT DISPATCH HOME RUSTUP_HOME CARGO_HOME TMPDIR USERPROFILE
 	export BIN_DIR MACHINE EXE SYSTEM TRIPLE EXPECTED_CARGO_HOME WINDOWS_SYSTEM_DIR WINDOWS_TAB_PATH
-	unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_CONFIG GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS
-	GIT_CONFIG_GLOBAL=$FIXTURE/global-gitconfig
-	GIT_CONFIG_NOSYSTEM=1
-	XDG_CONFIG_HOME=$FIXTURE/xdg
-	export GIT_CONFIG_GLOBAL GIT_CONFIG_NOSYSTEM XDG_CONFIG_HOME
 	mkdir -p "$PROJECT/.config" "$fakes" "$HOME" "$RUSTUP_HOME" "$TMPDIR" \
 		"$FIXTURE/assets" "$FIXTURE/profile" "${BIN_DIR%/bin}" \
 		"$WINDOWS_SYSTEM_DIR" "$FIXTURE/system-tmp"
