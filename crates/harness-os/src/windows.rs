@@ -1,13 +1,10 @@
 use super::Outcome;
-use std::ffi::{OsStr, OsString, c_void};
+use std::ffi::c_void;
 use std::io;
 use std::mem::size_of;
-use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::path::Path;
 use std::ptr::{null, null_mut};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{
     ERROR_INSUFFICIENT_BUFFER, HANDLE, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
@@ -26,41 +23,86 @@ use windows_sys::Win32::System::Threading::{
     UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
-const CLEANUP: Duration = Duration::from_secs(3);
-const POLL: Duration = Duration::from_millis(10);
+#[path = "inspection.rs"]
+mod inspection;
 
-pub(super) fn run(
-    executable: &Path,
-    argument: &OsStr,
-    cwd: &Path,
-    home: &Path,
-    temp: &Path,
-    timeout: Duration,
-) -> io::Result<Outcome> {
-    let executable_z = wide_z(executable.as_os_str())?;
-    let cwd_z = wide_z(cwd.as_os_str())?;
-    let mut arguments = command_line(executable.as_os_str(), argument)?;
-    let environment = private_environment(home, temp)?;
-    let wait_ms = timeout_millis(timeout)?;
+pub use inspection::{PathKind, drive_type, filesystem_name, inspect, security};
+
+pub fn start_windows_wide(
+    executable: &[u16],
+    arguments: &mut [u16],
+    cwd: &[u16],
+    environment: &[u16],
+) -> io::Result<WindowsJob> {
+    if [executable, &*arguments, cwd].into_iter().any(|field| {
+        field
+            .strip_suffix(&[0])
+            .is_none_or(|text| text.is_empty() || text.contains(&0))
+    }) || arguments.len() > 32_767
+        || environment.strip_suffix(&[0, 0]).is_none_or(|body| {
+            body.is_empty()
+                || body.first() == Some(&0)
+                || body.last() == Some(&0)
+                || body.windows(2).any(|pair| pair == [0, 0])
+        })
+    {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
     let job = Job::new()?;
     let mut handles = [job.0.as_raw_handle()];
     let mut attributes = Attributes::new(&mut handles)?;
-    let process = launch(
-        &executable_z,
-        &mut arguments,
-        &cwd_z,
-        &environment,
-        &mut attributes,
-    )?;
-    if let Err(error) = job.check_membership(&process.process) {
-        return Err(process.reject(error));
+    let process = launch(executable, arguments, cwd, environment, &mut attributes)?;
+    job.check_membership(&process.process)
+        .and_then(|()| process.resume())
+        .map_err(|error| process.reject(error))?;
+    Ok(WindowsJob { job, process })
+}
+
+pub struct WindowsJob {
+    job: Job,
+    process: Suspended,
+}
+
+impl WindowsJob {
+    pub fn wait(&self, timeout: Duration) -> io::Result<Outcome> {
+        let millis = timeout_millis(timeout)?;
+        // SAFETY: the process handle remains open throughout this bounded wait.
+        match unsafe { WaitForSingleObject(self.process.process.as_raw_handle(), millis) } {
+            WAIT_OBJECT_0 => {
+                let mut exit = 0;
+                // SAFETY: the handle stays live and exit is writable.
+                check(unsafe {
+                    GetExitCodeProcess(self.process.process.as_raw_handle(), &raw mut exit)
+                })?;
+                Ok(Outcome::Exited(exit))
+            }
+            WAIT_TIMEOUT => Ok(Outcome::TimedOut),
+            WAIT_FAILED => Err(io::Error::last_os_error()),
+            _ => Err(io::Error::other(
+                "unexpected result waiting for Windows process",
+            )),
+        }
     }
-    if let Err(error) = process.resume() {
-        return Err(process.reject(error));
+
+    pub fn active(&self) -> io::Result<u32> {
+        let mut accounting = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+        // SAFETY: job is valid and accounting is writable with the documented size.
+        check(unsafe {
+            QueryInformationJobObject(
+                self.job.0.as_raw_handle(),
+                JobObjectBasicAccountingInformation,
+                (&raw mut accounting).cast(),
+                size_u32::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>()?,
+                null_mut(),
+            )
+        })?;
+        Ok(accounting.ActiveProcesses)
     }
-    let result = process.wait(wait_ms);
-    job.stop()?;
-    result
+
+    pub fn terminate(&self) -> io::Result<()> {
+        // SAFETY: this live job belongs only to the invocation.
+        check(unsafe { TerminateJobObject(self.job.0.as_raw_handle(), 1) })
+    }
 }
 
 struct Job(OwnedHandle);
@@ -102,45 +144,6 @@ impl Job {
             return Err(io::Error::other(
                 "Windows did not assign the suspended child to its job",
             ));
-        }
-        Ok(())
-    }
-
-    fn active(&self) -> io::Result<u32> {
-        let mut accounting = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
-        // SAFETY: job is valid and accounting is writable with the documented size.
-        check(unsafe {
-            QueryInformationJobObject(
-                self.0.as_raw_handle(),
-                JobObjectBasicAccountingInformation,
-                (&raw mut accounting).cast(),
-                size_u32::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>()?,
-                null_mut(),
-            )
-        })?;
-        Ok(accounting.ActiveProcesses)
-    }
-
-    fn stop(&self) -> io::Result<()> {
-        if self.active()? != 0 {
-            // SAFETY: job is a valid owned handle and only contains this invocation's tree.
-            let status = unsafe { TerminateJobObject(self.0.as_raw_handle(), 1) };
-            if status == 0 {
-                let error = io::Error::last_os_error();
-                if self.active()? != 0 {
-                    return Err(error);
-                }
-            }
-        }
-        let start = Instant::now();
-        while self.active()? != 0 {
-            if start.elapsed() >= CLEANUP {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "could not verify Windows job quiescence",
-                ));
-            }
-            thread::sleep(POLL);
         }
         Ok(())
     }
@@ -237,23 +240,6 @@ impl Suspended {
         }
         Ok(())
     }
-
-    fn wait(&self, millis: u32) -> io::Result<Outcome> {
-        // SAFETY: the process handle remains open throughout this bounded wait.
-        match unsafe { WaitForSingleObject(self.process.as_raw_handle(), millis) } {
-            WAIT_OBJECT_0 => {
-                let mut exit = 0;
-                // SAFETY: the handle stays live and exit is writable.
-                check(unsafe { GetExitCodeProcess(self.process.as_raw_handle(), &raw mut exit) })?;
-                Ok(Outcome::Exited(exit))
-            }
-            WAIT_TIMEOUT => Ok(Outcome::TimedOut),
-            WAIT_FAILED => Err(io::Error::last_os_error()),
-            _ => Err(io::Error::other(
-                "unexpected result waiting for Windows process",
-            )),
-        }
-    }
 }
 
 fn launch(
@@ -293,11 +279,9 @@ fn launch(
 }
 
 fn check(result: i32) -> io::Result<()> {
-    if result == 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
+    (result != 0)
+        .then_some(())
+        .ok_or_else(io::Error::last_os_error)
 }
 
 fn size_u32<T>() -> io::Result<u32> {
@@ -306,84 +290,8 @@ fn size_u32<T>() -> io::Result<u32> {
 
 fn timeout_millis(timeout: Duration) -> io::Result<u32> {
     let millis = timeout.as_nanos().div_ceil(1_000_000);
-    if millis == 0 || millis >= u128::from(u32::MAX) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "unsupported job timeout",
-        ));
-    }
-    u32::try_from(millis).map_err(io::Error::other)
-}
-
-fn wide_z(value: &OsStr) -> io::Result<Vec<u16>> {
-    let mut words: Vec<_> = value.encode_wide().collect();
-    if words.contains(&0) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "NUL in Windows argument",
-        ));
-    }
-    words.push(0);
-    Ok(words)
-}
-
-fn command_line(executable: &OsStr, argument: &OsStr) -> io::Result<Vec<u16>> {
-    let mut line = Vec::new();
-    quote(executable, &mut line)?;
-    line.push(u16::from(b' '));
-    quote(argument, &mut line)?;
-    line.push(0);
-    Ok(line)
-}
-
-fn quote(value: &OsStr, output: &mut Vec<u16>) -> io::Result<()> {
-    const QUOTE: u16 = b'"' as u16;
-    const SLASH: u16 = 92;
-    output.push(QUOTE);
-    let mut slashes = 0;
-    for word in value.encode_wide() {
-        match word {
-            0 => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "NUL in Windows argument",
-                ));
-            }
-            SLASH => slashes += 1,
-            _ => {
-                let count = if word == QUOTE {
-                    slashes * 2 + 1
-                } else {
-                    slashes
-                };
-                output.extend(std::iter::repeat_n(SLASH, count));
-                output.push(word);
-                slashes = 0;
-            }
-        }
-    }
-    output.extend(std::iter::repeat_n(SLASH, slashes * 2));
-    output.push(QUOTE);
-    Ok(())
-}
-
-fn private_environment(home: &Path, temp: &Path) -> io::Result<Vec<u16>> {
-    let system = std::env::var_os("SystemRoot")
-        .filter(|p| Path::new(p).is_absolute())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "missing absolute SystemRoot"))?;
-    let mut block = Vec::new();
-    for (name, value) in [
-        ("HOME", home.as_os_str()),
-        ("SystemRoot", system.as_os_str()),
-        ("TEMP", temp.as_os_str()),
-        ("TMP", temp.as_os_str()),
-        ("USERPROFILE", home.as_os_str()),
-    ] {
-        let mut field = OsString::from(name);
-        field.push("=");
-        field.push(value);
-        block.extend(wide_z(&field)?);
-    }
-    block.push(0);
-    Ok(block)
+    u32::try_from(millis)
+        .ok()
+        .filter(|ms| (1..u32::MAX).contains(ms))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "unsupported job timeout"))
 }
