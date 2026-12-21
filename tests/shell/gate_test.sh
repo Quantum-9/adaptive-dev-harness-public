@@ -52,6 +52,17 @@ fake_tools() {
 #!/bin/sh
 set -eu
 printf '%s\n' "${0##*/}" "$@" >>"$record"
+if [ "${1-}" = nextest ] && [ -n "${ADH_M0_RECEIPTS-}" ]; then
+	system=$(uname -s)
+	case "$system" in
+	MINGW* | MSYS*) temp=$(cygpath -au "${TMP:-${TEMP:-/tmp}}") ;;
+	*) temp=${TMPDIR:-/tmp} ;;
+	esac
+	set -C
+	printf 'ok\n' >"$temp/$ADH_M0_RECEIPTS/task.ok"
+	printf 'ok\n' >"$temp/$ADH_M0_RECEIPTS/refusal.ok"
+	set +C
+fi
 cat "$tool_stdout"
 cat "$tool_stderr" >&2
 exit "$tool_status"
