@@ -7,3 +7,6 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+rusqlite = { version = "=0.44.0", default-features = false, features = ["backup", "bundled"] }
