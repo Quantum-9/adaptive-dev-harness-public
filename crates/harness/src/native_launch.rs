@@ -108,13 +108,15 @@ pub(super) fn run_policy(
     home: &Path,
     temp: &Path,
     deadline: &mut Option<crate::timeout_policy::Deadline>,
+    lifecycle: &crate::lifecycle::Lifecycle,
 ) -> io::Result<Outcome> {
     use crate::fixture_stream::FixtureStream;
-    use crate::timeout_policy::{Budget, Policy};
+    use crate::timeout_policy::Budget;
     let root = home
         .parent()
         .ok_or_else(|| io::Error::other("missing native fixture root"))?;
-    let policy = Policy::sealed()?;
+    let clock = Instant::now();
+    let policy = lifecycle.engine_policy()?;
     let mut stream = FixtureStream::create(&root.join("engine.events"))?;
     let mut budget = Budget::new(policy);
     let executable_z = wide_z(executable.as_os_str())?;
@@ -122,7 +124,6 @@ pub(super) fn run_policy(
     let cwd_z = wide_z(cwd.as_os_str())?;
     let mut arguments = command_line(executable.as_os_str(), task)?;
     let environment = private_environment(home, temp)?;
-    let clock = Instant::now();
     let job = harness_os::start_windows_wide(&executable_z, &mut arguments, &cwd_z, &environment)?;
     loop {
         if let Some(reason) = crate::fixture_stream::observe(&mut budget, &mut stream, &clock)? {
@@ -160,10 +161,10 @@ pub(super) fn run_judge_leaf(
     cwd: &Path,
     home: &Path,
     temp: &Path,
-    timeout: Duration,
+    stage: &crate::lifecycle::Stage<'_>,
 ) -> io::Result<bool> {
     let arguments = ["--check", "--edition", "2024", "src/lib.rs"].map(OsString::from);
-    run_judge_process(executable, &arguments, cwd, home, temp, timeout).map(|code| code == 0)
+    run_judge_process(executable, &arguments, cwd, home, temp, stage).map(|code| code == 0)
 }
 
 pub(super) fn run_judge_process(
@@ -172,7 +173,7 @@ pub(super) fn run_judge_process(
     cwd: &Path,
     home: &Path,
     temp: &Path,
-    timeout: Duration,
+    stage: &crate::lifecycle::Stage<'_>,
 ) -> io::Result<u32> {
     let mut line = Vec::new();
     quote(executable.as_os_str(), &mut line)?;
@@ -185,14 +186,24 @@ pub(super) fn run_judge_process(
     let cwd = plain_path(cwd)?;
     let cwd = wide_z(cwd.as_os_str())?;
     let environment = private_environment(home, temp)?;
+    let marker = temp.join("judge.stop");
+    if marker.symlink_metadata().is_ok() {
+        return Err(io::Error::other("Judge stop path is already occupied"));
+    }
+    stage.check()?;
     let job = harness_os::start_windows_wide(&executable, &mut line, &cwd, &environment)?;
-    let outcome = job.wait(timeout);
-    stop(&job)?;
-    match outcome? {
-        Outcome::Exited(code) => Ok(code),
-        Outcome::TimedOut => Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "inner Judge did not exit",
-        )),
+    loop {
+        if let Err(error) = stage.check() {
+            crate::fixture_stream::request_stop(&marker)?;
+            wait_for_grace(&job, stage.grace())?;
+            return Err(error);
+        }
+        if job.active()? == 0 {
+            return match job.wait(Duration::from_millis(1))? {
+                Outcome::Exited(code) => Ok(code),
+                Outcome::TimedOut => Err(io::Error::other("quiet Judge had no terminal receipt")),
+            };
+        }
+        thread::sleep(Duration::from_millis(10));
     }
 }

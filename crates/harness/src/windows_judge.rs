@@ -11,11 +11,12 @@ pub(super) fn on_success(
     git: &Path,
     home: &Path,
     temp: &Path,
+    lifecycle: &crate::lifecycle::Lifecycle,
 ) -> io::Result<bool> {
     let executable = pin(option_env!("ADH_M0_BUILD_WINDOWS_JUDGE_PWSH"))?;
     let script = pin(option_env!("ADH_M0_BUILD_WINDOWS_JUDGE_SCRIPT"))?;
     let revision = pin(option_env!("ADH_M0_BUILD_WINDOWS_JUDGE_REVISION"))?;
-    if target.revision != revision {
+    if target.base_revision != revision {
         return Err(io::Error::other("sealed Windows Judge revision differs"));
     }
     let _executable = hold(Path::new(executable))?;
@@ -23,16 +24,17 @@ pub(super) fn on_success(
     worktree::verify_frozen(target, git, home, temp)?;
     let workspace = crate::native_boundary::plain_path(&target.path)?;
     let arguments = judge_arguments(script, &workspace, git, temp)?;
-    let command_limit = crate::timeout_policy::Policy::sealed()?.command;
+    let stage = lifecycle.stage(Duration::from_secs(600))?;
     let verdict = crate::native_launch::run_judge_process(
         Path::new(executable),
         &arguments,
         &workspace,
         home,
         temp,
-        Duration::from_secs(600).min(command_limit),
+        &stage,
     )?;
     worktree::verify_frozen(target, git, home, temp)?;
+    stage.check()?;
     match verdict {
         0 => Ok(true),
         3 => Ok(false),
