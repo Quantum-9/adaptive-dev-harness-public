@@ -347,17 +347,15 @@ fn pinned_executable(path: &Path) -> io::Result<PathBuf> {
 }
 
 fn owned_file(metadata: &fs::Metadata) -> bool {
-    if !metadata.is_file() || linked(metadata) {
-        return false;
-    }
+    let ordinary = metadata.is_file() && !linked(metadata);
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        metadata.nlink() == 1
+        ordinary && metadata.nlink() == 1
     }
     #[cfg(not(unix))]
     {
-        true
+        ordinary
     }
 }
 
