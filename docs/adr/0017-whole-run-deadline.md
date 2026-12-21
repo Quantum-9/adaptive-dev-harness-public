@@ -36,12 +36,14 @@ reopen permits redispatch.
    and the proposal separate from `attempt_observations`. No reader may
    accept the proposal. Never write `succeeded` provisionally, even if
    cleanup could undo it.
-2. **Decision.** Take the first monotonic reading **after** that commit
-   returns durably. Success requires this reading strictly before D with
-   no latched failure. A commit begun before D but acknowledged at or
-   after D loses. A pre-commit reading cannot substitute. Any remaining
-   work or write that decides the result must itself precede this check
-   and meet D.
+2. **Decision.** Atomically order the first monotonic reading **after**
+   durable commit return against expiry and failure. At that reading,
+   decide success irrevocably only if still pending, strictly before D
+   and free of failure. A pending run expires at D even if the timer is late.
+   A commit acknowledged at or after D loses regardless of start time.
+   No pre-commit sample or deferred decision using a stale reading counts.
+   All result-deciding work must precede this point. A later wall expiry
+   cannot revoke a timely decision or latch a timeout.
 3. **Attestation.** Only the deciding Controller may durably record the
    timely reading and deadline bound to that exact epoch, attempt and
    commit. Atomically record this evidence and reflect the decided result
@@ -51,15 +53,27 @@ reopen permits redispatch.
    a hold. Require confirmed durable attestation for CLI success. An
    uncertain acknowledgement cannot justify exit 0.
 
-On a claim, preserve the first observation. After cleanup record
-`wall-timeout` for known wall expiry, retaining earlier timeout causes
-under ADR 0015. An interruption before confirmation or loss of the
-reading before durable attestation leaves `claimed`, even without cleanup.
-On reopen preserve a valid atomic attestation, including after a lost
-acknowledgement. Otherwise an unresolved claim stays `claimed` and takes
-`indeterminate` when writable. Never infer timing from a proposal, a
-bare state, elapsed time on restart or absence of an observation. Holds
-block ordinary completion under [ADR 0012](0012-hold-unknown-outcomes-and-surgical-hook-fixture.md).
+Enforce pairing at the SQLite store boundary. Insert one immutable
+proposal only on an unheld claim. Recheck that claim and the exact proposal
+in the success transaction. Bind each immutable attestation to exactly
+one proposal and allow at most one per proposal. Reject orphaned or
+mismatched attestations and any ordinary completion bypass. Validate
+the pair on every success read.
+On migration or reopen, fence the epoch of any bare or mismatched
+`succeeded` row, including legacy success. Preserve it unchanged for
+reconciliation. Never accept it, downgrade it, append a claim hold or
+invent an attestation.
+
+Preserve the first observation. After cleanup record `wall-timeout` only
+if wall expiry won, retaining earlier causes under ADR 0015. Interruption
+before confirmation or failed attestation leaves `claimed` even without
+cleanup. Refuse on failed or uncertain attestation. Resolve from durable
+state after writer quiescence. Preserve a valid attested success even if
+its acknowledgement was lost. Otherwise hold an unresolved claim as
+`indeterminate` when writable, including loss of a timely decision before
+attestation. Never infer timing from a proposal, a bare state, elapsed
+time on restart or absence of an observation. Holds block ordinary
+completion under [ADR 0012](0012-hold-unknown-outcomes-and-surgical-hook-fixture.md).
 
 On either OS a repeat run refuses. Before returning, perform bounded
 recovery on the existing verified database only, without creation, once
@@ -98,11 +112,21 @@ Then T + 10 s and F + 10 s bracket D.
   T + 10 s. Roll back the empty writer at F + 10.25 s to permit hold recording.
 * **In-time control** — Repeat the writer barrier and Git release, rolling
   back at T + 8.25 s instead.
+* **Stalled sync** — Without a competing writer, externally stall the
+  provisional commit's real WAL sync before T + 10 s. Keep it blocked
+  through CLI exit or Supervisor termination of the writer. Keep subsequent
+  database writes blocked through exit so no hold can persist. Leave the
+  Supervisor runnable. Restore storage after exit and verify quiescence
+  before inspection.
 
 Require timestamped evidence of each barrier and scheduled release.
+For both lock cases trace the actual proposal writer entering contention
+before rollback and before T + 10 s. Git exit alone is insufficient.
+For sync identify the writer, WAL file and flush call and prove the
+stall spans D with no return before refusal or forced termination.
 Missed synchronization, startup errors or driver kills invalidate the case.
-Require CLI exit by T + 18 s including shutdown and scheduling allowance,
-even with Git blocked. This allowance never extends D.
+Require CLI exit by T + 18 s including shutdown and scheduling allowance
+even with Git or storage blocked. This allowance never extends D.
 
 Capture exit and streams first, then reopen independently before restart
 or repair. Require empty stdout, one exact task witness, quiescence and
@@ -111,28 +135,35 @@ revision and pinned Engine.
 
 | Case | Exit | Stderr | State | All `attempt_observations` rows |
 | --- | --- | --- | --- | --- |
-| Either expiry | 1 | `harness: execution unavailable` plus newline | `claimed` | `(offline-m0, wall-timeout)` |
+| Blocked Git or final write | 1 | `harness: execution unavailable` plus newline | `claimed` | `(offline-m0, wall-timeout)` |
+| Stalled sync | 1 | Same refusal | `claimed` | None |
 | Control | 0 | Empty | `succeeded` | None |
 
-Check that only the control has a matching durable attestation with a
-post-commit reading strictly before its sealed deadline.
-Repeat each case above on the spent epoch. Require refusal, unchanged
-evidence and no second dispatch.
+On first run require no attestation in the three expiry cases. Require
+one matching durable attestation in the control with a post-commit
+reading strictly before its sealed deadline.
+Repeat each case on the spent epoch with writable storage. Require refusal,
+no second dispatch and unchanged evidence except for stalled sync. There,
+the proposal may or may not survive. Require the same claim, no attestation
+and exactly `(offline-m0, indeterminate)` on first recovery. Repeat to
+verify stable refusal and evidence. Never reconstruct a lost timeout.
 
 ### Interruption before confirmation
 
-On each OS use a fresh control fixture. Externally stop the Controller
-at the successful return of the provisional commit, before the deciding
-clock read. For example, use a native execution breakpoint on the return
-path of the real binary. Capture timestamped evidence identifying the
-commit, successful return and stopped instruction before T + 10 s.
+On each OS use a fresh control fixture. Identify every process and thread
+able to decide or write, including delegated writers. Externally stop the
+Controller and all such actors at successful provisional commit return,
+before any deciding read or notification can race ahead. For example, use
+a native execution breakpoint on the real commit return path with peers
+already stopped. Capture timestamped evidence of complete coverage, the
+commit, successful return and stopped instructions before T + 10 s.
 While stopped, independently read the matching committed proposal, the
 single bound `claimed` row, no attestation and no observations. A poll,
 sleep or missing attestation alone cannot establish the interruption
 point. No test branch, patched result, substitute clock or database edit.
 
-Only in this crash case terminate the stopped Controller without resuming
-it. Record abnormal termination and streams, verify quiescence and one
+Only in this crash case terminate all stopped processes without resuming
+any. Record abnormal exits and streams, verify quiescence and one
 exact task witness, then independently reopen before recovery and require
 the same database evidence. Run the identical CLI on the spent epoch
 with writable storage. Require exit 1, empty stdout and the exact refusal
