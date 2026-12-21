@@ -1,4 +1,4 @@
-use crate::storage::{Claim, Store};
+use crate::storage::{Claim, HoldReason, Store};
 use crate::worktree;
 use harness_os::Outcome;
 use std::ffi::OsStr;
@@ -49,18 +49,35 @@ pub(crate) fn run(task: &OsStr) -> io::Result<bool> {
         &home,
         &temp,
         Duration::from_secs(8),
-    )? {
-        Outcome::Exited(code) => {
+    ) {
+        Ok(Outcome::Exited(code)) => {
             if !store.finish(ATTEMPT, code == 0).map_err(io::Error::other)? {
                 return Err(invalid("terminal attempt update refused"));
             }
             Ok(code == 0)
         }
-        Outcome::TimedOut => Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "fixture timed out; reconcile",
-        )),
+        Ok(Outcome::TimedOut) => {
+            hold(&mut store, HoldReason::WallTimeout)?;
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "fixture timed out; reconcile",
+            ))
+        }
+        Err(error) => {
+            hold(&mut store, HoldReason::Indeterminate)?;
+            Err(error)
+        }
     }
+}
+
+fn hold(store: &mut Store, reason: HoldReason) -> io::Result<()> {
+    if !store
+        .record_hold(ATTEMPT, reason)
+        .map_err(io::Error::other)?
+    {
+        return Err(invalid("attempt hold was not recorded; reconcile"));
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
