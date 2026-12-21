@@ -269,12 +269,29 @@ else
 	git reset -q --hard
 fi
 
+hooks_mutate_smoke() {
+	if ! awk '
+		$0 == "    let Some(command) = args.next() else {" {
+			print
+			if (++matched != 1 || getline != 1 || $0 != "        return Ok(ExitCode::SUCCESS);") exit 1
+			print "        return Ok(ExitCode::FAILURE);"
+			next
+		}
+		{ print }
+		END { if (matched != 1) exit 1 }
+	' "$1" >"$2"; then
+		hooks_fail "$hooks_case" "expected exactly one unchanged bare smoke branch"
+		exit 1
+	fi
+}
+
 hooks_case=pre_push_rejects_failing_smoke_test
 if [ -z "$hooks_base" ]; then
 	hooks_fail "$hooks_case" "no clean baseline"
 else
 	git checkout -q -b step14-smoke "$hooks_base"
-	printf '%s\n' 'fn main() -> std::process::ExitCode {' '    std::process::ExitCode::FAILURE' '}' >"$hooks_main"
+	hooks_mutate_smoke "$hooks_main" "$hooks_tmp/main.smoke.rs"
+	mv -- "$hooks_tmp/main.smoke.rs" "$hooks_main"
 	git add -- crates/harness/src/main.rs
 	rm -f "$hooks_gate/nextest.log"
 	hooks_smoke=
