@@ -249,6 +249,64 @@ fn invalid_lines_and_non_utf8_stdin_exit_two() -> Result<()> {
     Ok(())
 }
 
+#[cfg(any(unix, windows))]
+#[test]
+fn non_unicode_argument_exits_two_before_printing_stdout() -> Result<()> {
+    #[cfg(unix)]
+    let invalid = {
+        use std::os::unix::ffi::OsStringExt;
+        std::ffi::OsString::from_vec(vec![0xff])
+    };
+    #[cfg(windows)]
+    let invalid = {
+        use std::os::windows::ffi::OsStringExt;
+        std::ffi::OsString::from_wide(&[0xd800])
+    };
+    let output = Command::new(BINARY)
+        .arg("--marker=marker")
+        .arg(invalid)
+        .output()?;
+    assert_eq!(
+        (
+            output.status.code(),
+            output.stdout,
+            !output.stderr.is_empty()
+        ),
+        (Some(2), Vec::new(), true),
+    );
+    Ok(())
+}
+
+#[test]
+fn invalid_prompt_line_exits_two_even_when_stderr_cannot_be_written() -> Result<()> {
+    let scratch = Marker::new()?;
+    let input = scratch.path();
+    fs::write(&input, b"invalid\n")?;
+    #[cfg(target_os = "linux")]
+    let mut stderr = fs::OpenOptions::new().write(true).open("/dev/full")?;
+    #[cfg(not(target_os = "linux"))]
+    let mut stderr = fs::File::open(&input)?;
+    assert!(
+        stderr.write_all(b"probe").is_err(),
+        "stderr destination accepts writes"
+    );
+    let output = Command::new(BINARY)
+        .arg("--marker=marker")
+        .stdin(Stdio::from(fs::File::open(&input)?))
+        .stderr(Stdio::from(stderr))
+        .output()?;
+    assert_eq!(
+        (
+            output.status.code(),
+            serde_json::Deserializer::from_slice(&output.stdout)
+                .into_iter::<Value>()
+                .collect::<serde_json::Result<Vec<_>>>()?
+        ),
+        (Some(2), vec![session("fake-session")]),
+    );
+    Ok(())
+}
+
 #[test]
 fn wait_exits_only_when_the_marker_exists() -> Result<()> {
     let marker = Marker::new()?;
