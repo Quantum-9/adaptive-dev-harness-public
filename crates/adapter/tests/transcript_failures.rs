@@ -1,4 +1,8 @@
-use adapter::{Claude, Codex, Ending, Event, Fake, Report, Result, Transcript, Usage};
+use adapter::{
+    Adapter, Answer, Claude, Codex, Ending, Event, Fake, Inventory, Launch, Probe, Report, Result,
+    State, Task, Transcript, Usage,
+};
+use serde_json::Value;
 
 const SESSION: &[u8] = b"{\"type\":\"session\",\"id\":\"s\"}\n";
 const CLEAN: &[u8] = b"{\"type\":\"done\",\"usage\":{\"input\":1,\"cache_read\":2,\"cache_written\":3,\"output\":4}}\n";
@@ -23,6 +27,85 @@ fn report(ending: Ending, usage: Option<Usage>) -> Report {
         session: Some("s".into()),
         usage,
     }
+}
+
+struct EndThenValidate;
+
+impl Adapter for EndThenValidate {
+    fn run(&self, task: &Task) -> Result<Launch> {
+        fake().run(task)
+    }
+
+    fn resume(&self, task: &Task, session: &str) -> Result<Launch> {
+        fake().resume(task, session)
+    }
+
+    fn read(&self, line: &Value, state: &mut State) -> Result<()> {
+        if line.get("type").and_then(Value::as_str) == Some("prior") {
+            state.session("s")?;
+            state.turn();
+            state.end(None, Some(USAGE));
+            return Ok(());
+        }
+        state.end(Some("line error"), Some(Usage { input: 99, ..USAGE }));
+        state.session("s")?;
+        if line.get("accepted").and_then(Value::as_bool) != Some(true) {
+            return Err("invalid line".into());
+        }
+        Ok(())
+    }
+
+    fn probe(&self) -> Probe {
+        fake().probe()
+    }
+
+    fn inventory(&self, version: Answer, login: Answer) -> Inventory {
+        fake().inventory(version, login)
+    }
+}
+
+#[test]
+fn rejected_adapter_line_rolls_back_error_session_and_usage() -> Result<()> {
+    let rejected = b"{\"accepted\":false}\n";
+    let mut empty = Transcript::new(&EndThenValidate, None);
+    assert!(
+        empty.push(rejected).is_err(),
+        "adapter rejection was ignored"
+    );
+    assert_eq!(
+        empty.finish(Some(0), true),
+        Report {
+            ending: Ending::Incomplete,
+            session: None,
+            usage: None
+        },
+    );
+
+    let mut prior = Transcript::new(&EndThenValidate, None);
+    assert!(
+        prior
+            .push(&[b"{\"type\":\"prior\"}\n".as_slice(), rejected].concat())
+            .is_err(),
+        "adapter rejection was ignored after a valid line",
+    );
+    assert_eq!(
+        prior.finish(Some(0), true),
+        report(Ending::Incomplete, Some(USAGE))
+    );
+
+    let mut accepted = Transcript::new(&EndThenValidate, None);
+    assert_eq!(
+        accepted.push(b"{\"accepted\":true}\n")?,
+        vec![Event::Activity, Event::Session("s".into())],
+    );
+    assert_eq!(
+        accepted.finish(Some(0), true),
+        report(
+            Ending::Failed("line error".into()),
+            Some(Usage { input: 99, ..USAGE })
+        ),
+    );
+    Ok(())
 }
 
 #[test]
