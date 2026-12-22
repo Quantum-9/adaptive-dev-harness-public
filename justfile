@@ -35,6 +35,12 @@ shell-tests: judge-tools
 proofs:
     @sh tests/proof/run.sh
 
+kani:
+    @sh scripts/kani.sh
+
+tla:
+    @sh scripts/tla.sh
+
 no-skips:
     @sh scripts/shell-tests.sh no-skips
 
