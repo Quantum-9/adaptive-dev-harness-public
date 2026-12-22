@@ -112,6 +112,7 @@ plant_recorders() {
 	printf '%s\n' "$windows" >"$case_dir/windows"
 	printf '%s\n' "$native_host" >"$case_dir/host"
 	cp -- "$root/rustc-version" "$case_dir/rustc-version"
+	cp -- "$root/cargo-version" "$case_dir/cargo-version"
 	cat >"$case_dir/recorder" <<'RECORDER'
 #!/bin/sh
 set -eu
@@ -145,7 +146,7 @@ posix_path() {
 }
 
 native_path() {
-	case "$windows" in yes) cygpath -am "$1" ;; no) printf '%s\n' "$1" ;; esac
+	case "$windows" in yes) cygpath -aw "$1" ;; no) printf '%s\n' "$1" ;; esac
 }
 
 inside() {
@@ -273,7 +274,10 @@ publish() {
 }
 
 case "$phase" in
-rustc:-vV) cat "$base/rustc-version" ;;
+rustc:-vV | cargo:-vV)
+	[ "$#" -eq 1 ] || refuse 'unexpected version query'
+	cat "$base/$tool-version"
+	;;
 rustc:--print)
 	[ "$#" -eq 2 ] && [ "$2" = sysroot ] || refuse 'unexpected rustc query'
 	native_path "$base/toolchain"
@@ -332,14 +336,19 @@ cargo:build)
 	build_temp=$(posix_path "$build_temp")
 	[ -d "$build_temp" ] || refuse 'build temp directory is missing'
 	inside "$build_temp" "$fixture" || refuse 'build temp directory is not private to the base'
-	out='' target='' package='' bin='' locked=no offline=${CARGO_NET_OFFLINE-}
+	out='' target='' package='' bin='' manifest='' locked=no offline=${CARGO_NET_OFFLINE-}
 	while [ "$#" -gt 0 ]; do
 		case "$1" in
-		--target-dir | --target | --package | -p | --bin | --profile)
+		--target-dir | --target | --package | -p | --bin | --profile | --manifest-path)
 			[ "$#" -gt 1 ] || refuse "missing value for $1"
 			;;
 		esac
 		case "$1" in
+		--manifest-path)
+			manifest=$2
+			shift
+			;;
+		--manifest-path=*) manifest=${1#*=} ;;
 		--target-dir)
 			out=$2
 			shift
@@ -366,6 +375,14 @@ cargo:build)
 		esac
 		shift
 	done
+	if [ -n "$manifest" ]; then
+		manifest=$(posix_path "$manifest")
+		case "$manifest" in /*/Cargo.toml) ;; *) refuse 'manifest is not an absolute Cargo.toml' ;; esac
+		workspace=$(CDPATH='' cd "${manifest%/*}" && pwd -P) || refuse 'manifest directory is missing'
+	else
+		workspace=$(pwd -P)
+	fi
+	[ "$workspace" = "$base/repo" ] || refuse 'built another workspace'
 	[ "$target" = "$host" ] || refuse 'build target is not the native host'
 	[ "$package" = harness ] || refuse 'wrong package'
 	[ "$bin" = harness ] || refuse 'wrong binary'
@@ -475,11 +492,17 @@ isolated_case() {
 		cat "$case_dir/refusals" >&2
 		fail "$scenario: a recorder rejected the real preparation or gate"
 	fi
+	for helper in scripts/m0-acceptance-prepare.sh tests/proof/native/m0-acceptance-native.ps1; do
+		[ -f "$case_dir/repo/$helper" ] || fail "$scenario: missing copied per-test helper $helper"
+	done
 	[ -s "$case_dir/nextest.receipts" ] || fail "$scenario: original gate did not receive a private receipt directory"
 	[ ! -e "$case_dir/leaked-pin" ] || fail "$scenario: build pin escaped the pinned build"
 	[ ! -e "$case_dir/leaked-root" ] || fail "$scenario: fixture coordinates escaped original Nextest"
 	for leftover in "$case_dir"/tmp/adh-m0-*; do
 		if [ -e "$leftover" ] || [ -L "$leftover" ]; then fail "$scenario: left a fixture base behind"; fi
+	done
+	for leftover in "$case_dir"/tmp/adh-results-*; do
+		if [ -e "$leftover" ] || [ -L "$leftover" ]; then fail "$scenario: left a receipt directory behind"; fi
 	done
 }
 
@@ -562,6 +585,7 @@ source=$(pwd -P)
 real_git=$(absolute_tool git)
 real_just=$(absolute_tool just)
 real_rustc=$(absolute_tool rustc)
+real_cargo=$(absolute_tool cargo)
 system_path=/usr/bin:/bin:${real_git%/*}
 tmp=$(posix_path "${TMPDIR:-/tmp}")
 if [ "$windows" = yes ]; then
@@ -582,6 +606,17 @@ tab=$(printf '\t')
 "$real_rustc" -vV >"$root/rustc-version"
 native_host=$(awk '$1 == "host:" { sub(/\r$/, "", $2); print $2 }' "$root/rustc-version")
 case "$native_host" in '' | *[!a-zA-Z0-9_-]*) fail 'fixture: invalid native Rust host' ;; esac
+"$real_cargo" -vV >"$root/cargo-version"
+pinned_release=$(awk -F '"' '$1 == "channel = " { print $2 }' "$source/rust-toolchain.toml")
+[ -n "$pinned_release" ] || fail 'fixture: no pinned Rust release'
+for tool in rustc cargo; do
+	awk -v release="$pinned_release" -v host="$native_host" '
+		{ sub(/\r$/, "") }
+		$0 == "release: " release { releases++ }
+		$0 == "host: " host { hosts++ }
+		END { exit !(releases == 1 && hosts == 1) }
+	' "$root/$tool-version" || fail "fixture: $tool is not the pinned native release"
+done
 if [ "$windows" = yes ]; then build_native_recorder; fi
 printf '%s\n' 4 nextest run --locked --workspace >"$root/expected-nextest.argv"
 

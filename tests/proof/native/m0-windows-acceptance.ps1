@@ -34,13 +34,11 @@ function New-PrivateDirectory([string]$Path) {
     if(Test-Path -LiteralPath $Path){throw "Fixture directory already exists: $Path"}
     [IO.FileSystemAclExtensions]::Create([IO.DirectoryInfo]::new($Path),$acl)
 }
-function FileAcl {
-    $acl=[Security.AccessControl.FileSecurity]::new()
-    $acl.SetOwner($sid)
-    $acl.SetAccessRuleProtection($true,$false)
-    $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
-        $sid,[Security.AccessControl.FileSystemRights]::FullControl,[Security.AccessControl.AccessControlType]::Allow))
-    $acl
+function Test-ExactReceipt([string]$Path) {
+    if(-not (Test-Path -LiteralPath $Path -PathType Leaf)){return $false}
+    $item=Get-Item -LiteralPath $Path -Force
+    if(($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $item.LinkType -or $item.Length -ne 3){return $false}
+    [Convert]::ToHexString([IO.File]::ReadAllBytes($Path)) -ceq '6F6B0A'
 }
 
 $root=Join-Path $PrivateRoot ('nextest-native-'+[guid]::NewGuid().ToString('N').Substring(0,12))
@@ -53,19 +51,21 @@ if($rules.Count -eq 0 -or @($rules | Where-Object {
  $_.IdentityReference -ne $sid -or $_.IsInherited -or $_.AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow
 }).Count -ne 0){throw 'PrivateRoot must grant access only to its owner'}
 New-PrivateDirectory $root
-foreach($branch in @('positive','usage','refusal','target','runner','cargo-home')){New-PrivateDirectory (Join-Path $root $branch)}
-foreach($branch in @('positive','usage','refusal')){
- foreach($leaf in @('repo','bin','home','tmp','home\hooks')){New-PrivateDirectory (Join-Path $root "$branch\$leaf")}
-}
+foreach($branch in @('target','runner','cargo-home')){New-PrivateDirectory (Join-Path $root $branch)}
 New-PrivateDirectory "$root\runner\home"
 New-PrivateDirectory "$root\runner\tmp"
-$positive="$root\positive"
-$engine="$positive\bin\m0-fake-engine.exe"
-$epoch="$positive\native-epoch.slot"
-$git=$Git
-$shell=$Sh
 $rustc=Join-Path $RustToolchain 'bin\rustc.exe'
 $cargo=Join-Path $RustToolchain 'bin\cargo.exe'
+$rustfmt=Join-Path $RustToolchain 'bin\rustfmt.exe'
+foreach($tool in @($rustc,$cargo,$rustfmt)){
+ if(-not (Test-Path -LiteralPath $tool -PathType Leaf) -or ((Get-Item -LiteralPath $tool).Attributes -band [IO.FileAttributes]::ReparsePoint)){throw "Missing pinned native Rust tool: $tool"}
+}
+$pwshHome=[IO.Path]::GetFullPath($PSHOME)
+$item=Get-Item -LiteralPath (Join-Path $pwshHome 'pwsh.exe') -Force
+while($null -ne $item){
+ if($item.Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'Redirected PowerShell input'}
+ if($item -is [IO.DirectoryInfo]){$item=$item.Parent}else{$item=$item.Directory}
+}
 New-Item -ItemType Directory -Path "$root\cargo-home\registry" | Out-Null
 foreach($part in @('cache','index')) {
     Copy-Item -LiteralPath (Join-Path (Join-Path $CargoHome 'registry') $part) -Destination "$root\cargo-home\registry" -Recurse
@@ -79,7 +79,7 @@ $common=@{
  'ProgramFiles(x86)'=[Environment]::GetFolderPath('ProgramFilesX86')
  ProgramData=[Environment]::GetFolderPath('CommonApplicationData')
  PROCESSOR_ARCHITECTURE='AMD64'; PATHEXT='.COM;.EXE;.BAT;.CMD'; LC_ALL='C'
- PATH="$(Split-Path -Parent $Git);$(Split-Path -Parent $Sh);$RustToolchain\bin;$ToolBin;$system;$windows"
+ PATH="$(Split-Path -Parent $Git);$(Split-Path -Parent $Sh);$RustToolchain\bin;$ToolBin;$system;$windows;$pwshHome"
  CARGO_HOME="$root\cargo-home"; CARGO_NET_OFFLINE='true'; RUSTC=$rustc; RUSTUP_HOME=$RustupHome
  GIT_CONFIG_GLOBAL="$root\runner\home\gitconfig"; GIT_CONFIG_NOSYSTEM='1'; GIT_TERMINAL_PROMPT='0'
  GIT_ALLOW_PROTOCOL='file'; CARGO_TERM_COLOR='never'
@@ -88,6 +88,9 @@ $common=@{
 $native=Get-OfflineMsvcEnvironment $MsvcToolset $WindowsSdk $WindowsSdkVersion
 foreach($pair in $native.Values.GetEnumerator()){$common[$pair.Key]=$pair.Value}
 $common.PATH="$($native.Bin);$($common.PATH)"
+$common.VCToolsInstallDir=$MsvcToolset.TrimEnd('\')+'\'
+$common.WindowsSdkDir=$WindowsSdk.TrimEnd('\')+'\'
+$common.WindowsSDKVersion=$WindowsSdkVersion+'\'
 function Assert-GradeContinues {
  if ($StopFile -and (Test-Path -LiteralPath $StopFile -PathType Leaf) -and [IO.File]::ReadAllText($StopFile) -ceq "STOP`n") {
     throw 'Controller requested a graceful acceptance stop.'
@@ -131,73 +134,31 @@ Run-Required $git @('-C',$source,'remote','remove','origin') 'remove-workspace-o
 Run-Required $git @('-C',$source,'rev-parse','--verify','HEAD^{commit}') 'source-replay-head'
 if([IO.File]::ReadAllText("$root\source-replay-head.log").Trim() -cne $head){throw 'Workspace replay changed exact commit'}
 $common.GIT_ALLOW_PROTOCOL=''
-foreach($branch in @('positive','usage','refusal')){
- $seed="$root\$branch\repo"
- Run-Required $git @('-C',$seed,'init','--quiet','--initial-branch=main','--template=') "git-init-$branch"
- $manifest=@"
-[package]
-name = "m0-win-acceptance-seed"
-version = "0.0.0"
-edition = "2024"
-"@
- [IO.File]::WriteAllText("$seed\Cargo.toml",$manifest+[char]10)
- New-PrivateDirectory "$seed\src"
- [IO.File]::WriteAllText("$seed\src\lib.rs",'#![forbid(unsafe_code)]'+[char]10)
- Run-Required $git @('-C',$seed,'add','--','Cargo.toml','src/lib.rs') "git-add-$branch"
- Run-Required $git @('-C',$seed,'-c','user.name=M0 Native Fixture','-c','user.email=fixture@example.invalid','commit','--quiet','--no-gpg-sign','-m','Offline native M0 seed') "git-commit-$branch"
+foreach($relative in @('Cargo.toml','scripts\m0-acceptance-prepare.sh','tests\proof\native\m0-acceptance-native.ps1','tests\proof\m0_fake_engine.rs')){
+ $copied=Join-Path $source $relative
+ if(-not (Test-Path -LiteralPath $copied -PathType Leaf) -or ((Get-Item -LiteralPath $copied -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)){
+  throw "Workspace replay lacks a regular acceptance input: $relative"
+ }
 }
-Run-Required $rustc @('--edition','2024',"$Source\tests\proof\m0_fake_engine.rs",'-o',$engine) 'compile-engine'
-Set-Acl -LiteralPath $engine -AclObject (FileAcl)
-
-Add-Type -TypeDefinition @"
-using System;
-using System.Runtime.InteropServices;
-using Microsoft.Win32.SafeHandles;
-public static class AdhM0ProofIdentity {
-    [StructLayout(LayoutKind.Sequential)]
-    public struct FileId { public ulong Volume; public ulong Low; public ulong High; }
-    [DllImport("kernel32.dll", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    public static extern bool GetFileInformationByHandleEx(SafeFileHandle file, int kind, out FileId id, uint bytes);
-    public static string Pin(SafeFileHandle file) {
-        FileId id;
-        if (!GetFileInformationByHandleEx(file, 18, out id, 24))
-            throw new System.ComponentModel.Win32Exception();
-        string low = BitConverter.ToString(BitConverter.GetBytes(id.Low)).Replace("-", "");
-        string high = BitConverter.ToString(BitConverter.GetBytes(id.High)).Replace("-", "");
-        return (id.Volume.ToString("x16") + low + high).ToLowerInvariant();
-    }
-}
-"@
-$slot=[IO.FileSystemAclExtensions]::Create([IO.FileInfo]::new($epoch),
-    [IO.FileMode]::CreateNew,[Security.AccessControl.FileSystemRights]::FullControl,
-    [IO.FileShare]::None,4096,[IO.FileOptions]::WriteThrough,(FileAcl))
-try {
-    $slot.WriteByte(70)
-    $slot.Flush($true)
-    $common.ADH_M0_BUILD_NATIVE_EPOCH=[AdhM0ProofIdentity]::Pin($slot.SafeFileHandle)
-} finally { $slot.Dispose() }
-
-$common.ADH_BUILD_ENGINE_PIN=$engine
-$common.ADH_M0_BUILD_GIT=$git
-$rustfmt=Join-Path $RustToolchain 'bin\rustfmt.exe'
-if(-not (Test-Path -LiteralPath $rustfmt -PathType Leaf) -or ((Get-Item -LiteralPath $rustfmt).Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'Missing pinned native Rustfmt'}
-$common.ADH_M0_BUILD_INNER_RUSTFMT=$rustfmt
-Run-Required $cargo @('build','--offline','--locked','--manifest-path',"$Source\Cargo.toml",'-p','harness','--bin','harness','--target-dir',"$root\target\pinned") 'build-pinned-controller'
-$exe="$root\target\pinned\debug\harness.exe"
-Set-Acl -LiteralPath $exe -AclObject (FileAcl)
-[IO.File]::WriteAllText("$positive\pinned-harness.path","$exe`n")
-Set-Acl -LiteralPath "$positive\pinned-harness.path" -AclObject (FileAcl)
-foreach($pin in @('ADH_BUILD_ENGINE_PIN','ADH_M0_BUILD_GIT','ADH_M0_BUILD_NATIVE_EPOCH','ADH_M0_BUILD_INNER_RUSTFMT')){$common.Remove($pin)}
-$common.ADH_M0_JUDGE_ROOT=$root
+$receiptName='adh-results-'+[Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(8)).ToLowerInvariant()
+if($receiptName -cnotmatch '\Aadh-results-[0-9a-f]{16}\z'){throw 'Malformed receipt directory name'}
+$output="$root\runner\tmp\$receiptName"
+New-PrivateDirectory $output
+if(@(Get-ChildItem -LiteralPath $output -Force).Count -ne 0){throw 'Receipt directory is not fresh'}
 $common.CARGO_TARGET_DIR="$root\target\unpinned"
-$status=Invoke-FixtureTool $shell @('scripts/gate.sh','nextest') 'nextest-ordinary' $source
-$receipts=@("$positive\task.ok","$root\refusal\refusal.ok")
-$allReceipts=$true
-foreach($receipt in $receipts){
- $valid=(Test-Path -LiteralPath $receipt -PathType Leaf) -and ([IO.File]::ReadAllText($receipt) -ceq "ok`n")
+$common.ADH_M0_RECEIPTS=$receiptName
+$status=Invoke-FixtureTool $cargo @('nextest','run','--locked','--workspace') 'nextest-ordinary' $source
+Copy-Item -LiteralPath "$root\nextest-ordinary.log" -Destination "$root\nextest-full.log"
+$allReceipts=(Test-Path -LiteralPath $output -PathType Container) -and
+ -not ((Get-Item -LiteralPath $output -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)
+if($allReceipts){
+ $names=@(Get-ChildItem -LiteralPath $output -Force | ForEach-Object { $_.Name } | Sort-Object)
+ $allReceipts=($names -join '|') -ceq 'refusal.ok|task.ok'
+}
+"$allReceipts $output" | Tee-Object -FilePath "$root\receipts.txt" -Append
+foreach($receipt in @("$output\task.ok","$output\refusal.ok")){
+ $valid=Test-ExactReceipt $receipt
  "$valid $receipt" | Tee-Object -FilePath "$root\receipts.txt" -Append
  $allReceipts=$allReceipts -and $valid
 }
-if(Test-Path -LiteralPath "$Source\target\gate\nextest.log"){Copy-Item -LiteralPath "$Source\target\gate\nextest.log" -Destination "$root\nextest-full.log"}
 if($status -ne 0 -or -not $allReceipts){throw "Ordinary unfiltered nextest or terminal receipts failed, status=$status; see $root"}
