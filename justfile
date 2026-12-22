@@ -1,6 +1,6 @@
 lint: (gate "packages") (gate "shellcheck") (gate "shfmt") (gate "actionlint") (gate "fmt") (gate "clippy")
 
-check: (gate "packages") (gate "shellcheck") (gate "shfmt") (gate "actionlint") (gate "deny") (gate "fmt") (gate "clippy") m0-acceptance
+check: (gate "packages") (gate "shellcheck") (gate "shfmt") (gate "actionlint") (gate "deny") (gate "fmt") (gate "clippy") (gate "nextest")
 
 deny: (gate "deny")
 
@@ -53,13 +53,9 @@ gate name: preflight
 preflight:
     @sh scripts/preflight.sh
 
-[private]
-m0-acceptance:
-    @sh scripts/m0-acceptance-prepare.sh
-
 ci-offline snapshot: (check-offline snapshot) shell-tests (m0-offline-proofs snapshot) (shell-case "m0_judge_wiring") m0-offline-hook-routing no-skips
 
-check-offline snapshot: (gate "shellcheck") (gate "shfmt") (gate "actionlint") (m0-offline-deny snapshot) (gate "fmt") (gate "clippy") m0-acceptance
+check-offline snapshot: (gate "shellcheck") (gate "shfmt") (gate "actionlint") (m0-offline-deny snapshot) (gate "fmt") (gate "clippy") (gate "nextest")
 
 [positional-arguments]
 [private]
