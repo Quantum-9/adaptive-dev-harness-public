@@ -1,7 +1,7 @@
 # 5. Isolate the setup test fixture's Git environment
 
 Date: 2026-12-20 (Asia/Kolkata)
-Status: Proposed, throwaway Round 64 clone only
+Status: Proposed. [Round 64](../grill/grill-notes.md#round-64) authorization was limited to a disposable offline clone.
 
 ## Context
 
@@ -9,9 +9,9 @@ The setup test spec requires fixture-local state. In the sealed presence-only re
 
 ## Decision
 
-Apply the requirements in [Setup test conventions](../../tests/shell/setup.spec.md#test-conventions) to the setup test fixture only. Clean its inherited Git environment before the first fixture-owned Git call, isolate the fixture defaults, and keep intentional test inputs confined to the process under test. Do not change production setup, the gate or suite runner, or Round 63's distinct gate fixture decision.
+Apply the requirements in [Setup test conventions](../../tests/shell/setup.spec.md#test-conventions) to the setup test fixture only. Clean its inherited Git environment before the first fixture-owned Git call, isolate the fixture defaults, and keep intentional test inputs confined to the process under test. Do not change production setup, the gate or suite runner, or the separate [gate fixture decision](0004-gate-fixture-startup.md).
 
-A separate Tester will demonstrate the intended red with an inert recorder before any implementation is made. Reuse that regression for green. The owner authorized the original ADR and fixture spec in one disposable offline commit and then one spec-only amendment for opt-in verification. Regression implementation, affected checks, and any live change are outside those authorizations.
+Require a separate Tester to demonstrate red with an inert recorder before implementation and reuse that regression for green. The owner authorized one commit for the ADR and fixture spec, then one spec-only amendment for opt-in verification. Those approvals excluded regression implementation, affected checks and live changes.
 
 ## Opt-in verification
 

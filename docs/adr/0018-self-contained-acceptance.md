@@ -1,6 +1,6 @@
 # ADR 0018. Self-contained M0 acceptance
 
-Owner decision for disposable M0. Supersedes the preparation order and fixture
+Owner decision for the offline M0 candidate. Supersedes the preparation order and fixture
 handoff in [ADR 0008](0008-offline-m0-dual-acceptance.md). Keep the production
 CLI, controller, Judge policy, hooks and isolation intact.
 
@@ -82,8 +82,8 @@ The output directory cannot supply fixtures or executables. Plain runs verify
 locally. Keep native replay, stop handling, logs and both receipt checks using
 the same output protocol.
 
-The protected wiring recorder expects a build before Nextest and omits the
-Rust suite. Its old order contradicts this decision. Under supervised G10/G15
+The previous protected wiring recorder expected a build before Nextest and
+omitted the Rust suite. That order is superseded. Under supervised G10/G15
 review, first red-test the restored order. Keep real Just recorder checks for
 exact order, argv, isolation, both missing receipts and gate failure. Exercise
 missing source, failed build and missing artifact through the actual test

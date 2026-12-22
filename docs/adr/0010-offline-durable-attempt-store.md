@@ -1,6 +1,6 @@
 # ADR 0010: Durable attempt state for the offline M0 controller
 
-Status: Owner-approved for the disposable clone only, 2026-12-20.
+Status: The 2026-12-20 approval covered the store in one disposable clone.
 The authoritative Round 61 and the M0 gate do not change. This slice does
 not launch an engine, advertise runtime isolation, change Judge policy, or
 make a copied database launchable.
@@ -35,5 +35,5 @@ Run independent regression tests against the real Rust/SQLite implementation
 in private scratch, checked offline with the existing policies. Review the
 Round 61 transitions separately. Tests on SQLite alone do not satisfy the
 pinned fake-engine E2E, Windows Job Objects, or the full offline M0 gate.
-The ordinary RustSec hook proof, future fixture/worktree wiring, and Round
-40 adapter deferral to M2/M3 remain as before this decision.
+The ordinary RustSec hook proof and fixture/worktree wiring are separate
+requirements. See the updated [M0 adapter scope](../grill/grill-notes.md#m0-adapter-scope).

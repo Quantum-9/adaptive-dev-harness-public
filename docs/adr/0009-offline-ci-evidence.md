@@ -1,6 +1,6 @@
-# ADR 0009: One disposable offline CI evidence lane
+# ADR 0009: Offline CI evidence for the M0 candidate
 
-Status: Owner-approved for this disposable M0 clone only (2026-12-20).
+Status: The 2026-12-20 approval covered one disposable offline clone.
 This is not precedent, normal CI, an acceptance waiver, or permission to modify the live checkout.
 
 ## Why
@@ -32,5 +32,5 @@ the checker gets a new private Cargo home containing the verified advisory DB.
 No dependency, vulnerability policy, acceptance oracle, test filter or hook changes.
 
 The cleanroom operator establishes the network boundary. This recipe does not
-establish sandbox isolation or prove operating-system runtime isolation. Round 40
-Claude Code adapter verification remains deferred to M2/M3. M0 stays on HOLD.
+establish sandbox isolation or prove operating-system runtime isolation. M0 stays on HOLD.
+See the updated [M0 adapter scope](../grill/grill-notes.md#m0-adapter-scope).
