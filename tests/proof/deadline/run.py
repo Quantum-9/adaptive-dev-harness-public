@@ -17,14 +17,18 @@ SUFFIX = ".exe" if WINDOWS else ""
 SOURCES = Path(__file__).resolve().parent
 EXPIRY = ("blocked-git", "final-write")
 CRASH = "engine-entry-crash"
-CASES = (*EXPIRY, "control", CRASH)
 RECOVERY = "recovery-bare-success"
-SELECTABLE = (*CASES, RECOVERY)
-GAPS = (
-    "NOT-RUN commit-confirmation-interrupt: no commit-return breakpoint is implemented",
-    "NOT-RUN stalled-sync: no external storage stall is implemented",
-    "NOT-PROVED proposal-writer-contention: no writer trace is implemented",
-    "NOT-PROVED attestation-order: values are checked, sampling after commit return is not observed",
+FAILURES = {"engine-write": "EngineExit(7)", "judge-write": "JudgeRejected"}
+CRASH_SERIES = "crash-restart"
+SELECTABLE = (*EXPIRY, "control", CRASH, RECOVERY, *FAILURES, CRASH_SERIES)
+STAGES = ("proposal-commit", "proposal-returned", "decided", "attested")
+LOCK_EVENTS = ("proposal-busy", "proposal-acquired")
+LATE_EVENTS = ("wall-expired", "write-delayed")
+EVENTS = (*LOCK_EVENTS, *LATE_EVENTS, *FAILURES, *STAGES)
+REQUIRED_KILLS = 100
+SCOPE = (
+    "ACCEPTED-LIMIT stalled-disk: ADR 0017 accepts a nonreturning OS disk write for offline M0",
+    f"SCOPE {sys.platform} only: the other OS, controlled clock, proptest and simulation run separately",
 )
 PARTIAL_EXIT = 3
 CRASH_SIGNAL = 86 if WINDOWS else signal.SIGKILL
@@ -39,16 +43,27 @@ RECEIPT = re.compile(
 )
 TOKEN = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 COMMIT_ID = re.compile(r"[0-9a-f]{32}")
+EVENT_LINE = re.compile(
+    rb"(0|[1-9][0-9]{0,19}) ([1-9][0-9]{0,19}) "
+    rb"(Pending|JudgeRejected|Indeterminate|(?:EngineExit|Timely)\([0-9]+\)|Expired\([A-Za-z]+\))\n?"
+)
+WALL_EXPIRED = re.compile(r"Expired\([A-Za-z]*Wall[A-Za-z]*\)")
+TIMELY = re.compile(r"Timely\(([0-9]+)\)")
+FIXTURE_ROOT = re.compile(rb"deadline-[0-9a-f]{12}-[a-z0-9-]+")
 DESCENDANT = b"--adh-proof-descendant"
 TASK = "deadline check"
 ATTEMPT = "offline-m0"
 WITNESS = b"1\0deadline check\0"
 SEED = b"#![forbid(unsafe_code)]\n"
 GREEN = b"\nconst _ADH_WORKTREE_WITNESS: bool = true;\n"
+UNFORMATTED = b"\nconst _ADH_WORKTREE_WITNESS:bool=true;\n"
 REFUSAL = b"harness: execution unavailable\n"
 POLICY = "command_ms=30000\ninactivity_ms=30000\nwall_ms=10000\ngrace_ms=500"
 WALL = 10.0
+WALL_NS = 10_000_000_000
 FIRST_GIT_LIMIT = 0.5
+FAILURE_RELEASE = 9.0
+WRITE_DELAY_LIMIT = 1.0
 GIT_RELEASE = 8.0
 CONTROL_ROLLBACK = 8.25
 EXPIRY_ROLLBACK = 10.25
@@ -79,6 +94,29 @@ def safe(value):
     return f"sha256:{hashlib.sha256(raw).hexdigest()}"
 
 
+def fixture_action(inputs, action, root):
+    return subprocess.run(
+        [
+            str(inputs.pwsh), "-NoProfile", "-NonInteractive", "-File",
+            str(SOURCES / "windows-fixture.ps1"), "-Action", action, "-Root", str(root),
+        ],
+        stdin=subprocess.DEVNULL, capture_output=True, text=True,
+    )
+
+
+def parse_event(name, raw):
+    if name == "proposal-returned":
+        if raw not in (b"proposal-returned", b"proposal-returned\n"):
+            raise Invalid("probe event proposal-returned is malformed")
+        return None, None
+    match = EVENT_LINE.fullmatch(raw)
+    if match is None:
+        raise Invalid(f"probe event {name} is malformed")
+    if int(match[2]) != WALL_NS:
+        raise Invalid(f"probe event {name} does not carry the sealed wall budget")
+    return int(match[1]), match[3].decode()
+
+
 class Session:
     def __init__(self, process, start):
         self.process = process
@@ -93,15 +131,18 @@ class Session:
 
 
 class Case:
-    def __init__(self, name, inputs):
+    def __init__(self, name, inputs, stage):
         self.name = name
-        self.flow = "control" if name == RECOVERY else name
-        self.kind = "synthetic-recovery" if name == RECOVERY else "ordinary"
+        self.stage = stage
+        self.pause = stage or (name if name in FAILURES else None)
+        self.flow = "control" if name == RECOVERY else "crash" if stage else name
+        self.kind = "synthetic-recovery" if name == RECOVERY else stage or "ordinary"
         self.inputs = inputs
         self.root = inputs.scratch / f"deadline-{uuid.uuid4().hex[:12]}-{name}"
         self.positive = self.root / "positive"
         self.repo = self.positive / "repo"
         self.barrier = self.root / "barrier"
+        self.probe = self.root / "probe"
         self.evidence = self.root / "evidence"
         self.tools = self.root / "tools"
         self.store = self.positive / "attempts.sqlite3"
@@ -143,6 +184,12 @@ class Case:
                 for name in ("run_epoch", "proposals", "attestations")
             },
         )
+
+    def probe_events(self):
+        return {
+            name: parse_event(name, (self.probe / name).read_bytes())
+            for name in EVENTS if (self.probe / name).exists()
+        }
 
     def failed(self):
         return list(dict.fromkeys(item["check"] for item in self.checks if not item["passed"]))
@@ -199,11 +246,7 @@ class Case:
         return env
 
     def helper(self, action):
-        command = [
-            str(self.inputs.pwsh), "-NoProfile", "-NonInteractive", "-File",
-            str(SOURCES / "windows-fixture.ps1"), "-Action", action, "-Root", str(self.root),
-        ]
-        result = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+        result = fixture_action(self.inputs, action, self.root)
         if result.returncode != 0:
             if self.evidence.is_dir():
                 (self.evidence / f"helper-{action}.log").write_text(result.stderr, encoding="utf-8")
@@ -237,7 +280,7 @@ class Case:
             self.helper("prepare")
             return
         for leaf in (
-            "", "barrier", "tools", "target", "evidence", "positive", "positive/repo",
+            "", "barrier", "probe", "tools", "evidence", "positive", "positive/repo",
             "positive/repo/src", "positive/bin", "positive/home", "positive/home/hooks",
             "positive/tmp",
         ):
@@ -263,11 +306,21 @@ class Case:
         if not WINDOWS:
             destination.chmod(0o700)
 
+    def verify_pins(self, label, binary, pins):
+        content = binary.read_bytes()
+        if any(pin.encode() not in content for pin in pins):
+            raise Invalid(f"{label} does not carry every pin of this case")
+        own = {self.root.name.encode(), self.inputs.target.name.encode()}
+        if set(FIXTURE_ROOT.findall(content)) - own:
+            raise Invalid(f"{label} carries a pin of another case")
+
     def binaries(self):
         base = {key: value for key, value in os.environ.items() if not key.upper().startswith("ADH_")}
         base.pop("CARGO_BUILD_TARGET", None)
-        base.update(CARGO_NET_OFFLINE="true", RUSTC=str(self.inputs.rustc))
-        target = self.root / "target"
+        base.update(
+            CARGO_NET_OFFLINE="true", CARGO_PROFILE_DEV_DEBUG="0", RUSTC=str(self.inputs.rustc)
+        )
+        target = self.inputs.target
         proof = dict(
             base,
             ADH_PROOF_REAL_GIT=str(self.inputs.git),
@@ -283,6 +336,7 @@ class Case:
                 proof, target,
             )
             self.install(output, destination)
+            self.verify_pins(source, destination, (str(self.barrier),))
         pins = dict(
             base,
             ADH_BUILD_ENGINE_PIN=str(self.engine),
@@ -290,9 +344,12 @@ class Case:
             ADH_M0_BUILD_CANDIDATE_FILE="src/lib.rs",
             ADH_M0_BUILD_INNER_RUSTFMT=str(self.inputs.rustfmt),
             ADH_M0_BUILD_TEST_TIMEOUT_POLICY=POLICY,
+            ADH_M0_BUILD_TEST_PROBE=str(self.probe),
         )
+        unique = [str(self.engine), str(self.forwarder), str(self.probe)]
         if WINDOWS:
             pins["ADH_M0_BUILD_NATIVE_EPOCH"] = self.helper("epoch")
+            unique.append(pins["ADH_M0_BUILD_NATIVE_EPOCH"])
         self.build(
             "build-harness",
             [
@@ -303,6 +360,7 @@ class Case:
             pins, self.inputs.workspace,
         )
         self.install(target / "harness" / "debug" / f"harness{SUFFIX}", self.harness)
+        self.verify_pins("harness", self.harness, unique)
         if WINDOWS:
             self.helper("seal")
         self.observe(
@@ -328,6 +386,15 @@ class Case:
                 raise Invalid("forwarder does not preserve Git results")
         if any(self.barrier.iterdir()):
             raise Invalid("unarmed forwarder wrote a barrier")
+        if any(self.probe.iterdir()):
+            raise Invalid("probe directory is not fresh")
+        if self.flow == "judge-write":
+            formatted = subprocess.run(
+                [str(self.inputs.rustfmt), "--edition", "2024"], cwd=self.tools,
+                env=self.runtime_env(), input=SEED + UNFORMATTED, capture_output=True,
+            )
+            if (formatted.returncode, formatted.stdout) != (0, SEED + GREEN):
+                raise Invalid("real Rustfmt does not reformat the rejected edit into the green edit")
 
     def prepare(self):
         self.directories()
@@ -571,30 +638,50 @@ def engine_entry(case, session):
     return marker
 
 
-def crash(case, session, marker):
+def crash(case, session, engine_gone):
     start = session.start
+    if session.poll():
+        raise Invalid("harness exited before the crash")
+    os.kill(session.process.pid, CRASH_SIGNAL)
+    session.injected = True
+    while not session.poll():
+        if clock() >= start + WALL:
+            raise Invalid("missed synchronization: crash was not confirmed before T + 10 s")
+        pause()
+    case.event("controller-crashed", start, session.exited)
+    if session.exited >= start + WALL or session.process.returncode != CRASH_EXIT:
+        raise Invalid("harness did not end by the injected crash before T + 10 s")
+    (case.barrier / "abort").touch(exist_ok=False)
+    limit = clock() + QUIESCENCE_LIMIT
+    while not (engine_gone() and quiescent(case)):
+        if clock() > limit:
+            raise Failure("owned processes outlived the crashed Controller")
+        pause()
+    case.event("crash-quiescent", start, clock())
+
+
+def entry_crash(case, session, marker):
     watch = Watch(case.engine, marker, 1)
     try:
-        if session.poll():
-            raise Invalid("harness exited before the crash")
-        os.kill(session.process.pid, CRASH_SIGNAL)
-        session.injected = True
-        while not session.poll():
-            if clock() >= start + WALL:
-                raise Invalid("missed synchronization: crash was not confirmed before T + 10 s")
-            pause()
-        case.event("controller-crashed", start, session.exited)
-        if session.exited >= start + WALL or session.process.returncode != CRASH_EXIT:
-            raise Invalid("harness did not end by the injected crash before T + 10 s")
-        (case.barrier / "abort").touch(exist_ok=False)
-        limit = clock() + QUIESCENCE_LIMIT
-        while not (watch.gone() and quiescent(case)):
-            if clock() > limit:
-                raise Failure("owned processes outlived the crashed Controller")
-            pause()
-        case.event("crash-quiescent", start, clock())
+        crash(case, session, watch.gone)
     finally:
         watch.close()
+
+
+def stage_crash(case, session):
+    start = session.start
+    at = until(session, start + WALL - SLACK, f"{case.stage} barrier", (case.probe / case.stage).exists)
+    case.event(f"{case.stage}-paused", start, at)
+    try:
+        paused = read_store(case)
+    except sqlite3.Error as error:
+        raise Invalid(f"paused store read failed: {type(error).__name__}") from error
+    case.verify_attempt("paused", paused["attempts"], final_state(case))
+    case.check("paused: claim unheld", paused["observations"] == [])
+    case.check("paused: proposal count", len(paused["proposals"]) == int(case.stage != "proposal-commit"))
+    case.check("paused: attestation count", len(paused["attestations"]) == int(case.stage == "attested"))
+    crash(case, session, lambda: True)
+    case.check("crash preserved the paused store", read_store(case) == paused)
 
 
 def blocked_git(case, session, first):
@@ -621,6 +708,50 @@ def blocked_git(case, session, first):
             case.check("Git was never released", not (case.barrier / "hold.expired").exists())
     finally:
         watch.close()
+
+
+def await_while_locked(case, session, name, limit):
+    marker = case.probe / name
+    observed = False
+    while not observed and clock() < limit:
+        session.poll()
+        observed = marker.exists()
+        pause()
+    if observed:
+        case.event(f"{name}-observed", session.start, clock())
+    case.check(f"{name} published while the writer lock was held", observed)
+
+
+def delayed_failure(case, session, first):
+    start = session.start
+    due = start + FAILURE_RELEASE
+    gate = "engine.release"
+    if case.flow == "judge-write":
+        gate = "status.release"
+        paused = until(
+            session, due - SLACK, "second replay status", (case.barrier / "status.paused").exists
+        )
+        case.event("status-paused", start, paused)
+    sleep_until(session, due)
+    if session.exited is not None:
+        raise Invalid("harness exited before the delayed release")
+    (case.barrier / gate).touch(exist_ok=False)
+    released = clock()
+    case.event(f"{gate} published", start, released)
+    on_time(released, due, "delayed release")
+    entered = until(session, start + WALL, f"{case.flow} barrier", (case.probe / case.flow).exists)
+    case.event(f"{case.flow}-paused", start, entered)
+    delayed = until(
+        session, first + WALL + WRITE_DELAY_LIMIT, "write-delayed", (case.probe / "write-delayed").exists
+    )
+    case.event("write-delayed-observed", start, delayed)
+    held = read_store(case)
+    case.verify_attempt("write held", held["attempts"], "claimed")
+    case.check("write held: no hold raced the failure", held["observations"] == [])
+    (case.probe / f"release-{case.flow}").touch(exist_ok=False)
+    case.event(f"{case.flow}-released", start, clock())
+    wait_exit(session)
+    case.event("harness-exit", start, session.exited)
 
 
 def held_write(case, session, first):
@@ -664,7 +795,14 @@ def held_write(case, session, first):
         if confirmed >= limit:
             raise Invalid("missed synchronization: Git exit confirmed late")
         case.event("git-exit-confirmed", start, confirmed)
+        await_while_locked(case, session, "proposal-busy", limit)
+        if case.flow == "final-write":
+            await_while_locked(case, session, "wall-expired", scheduled)
         sleep_until(session, scheduled)
+        case.check(
+            "proposal not acquired before the writer rollback",
+            not (case.probe / "proposal-acquired").exists(),
+        )
         case.event("writer-rollback-started", start, clock())
         writer.execute("ROLLBACK")
         rolled = clock()
@@ -700,6 +838,7 @@ def snapshot(case):
         "epoch": optional(case.positive / "native-epoch.slot"),
         "candidate": optional(worktree / "src" / "lib.rs"),
         "worktree_head": head,
+        "events": {name: optional(case.probe / name) for name in EVENTS},
     }
 
 
@@ -748,42 +887,120 @@ def verify_attestation(case, state):
     )
     case.check("attestation times are integers", integers)
     case.check("attestation deadline is the epoch deadline", deadline == epoch["deadline_ns"])
+    case.check("attestation deadline is the sealed wall budget", deadline == WALL_NS)
     case.check("attestation reading is not negative", integers and confirmed >= 0)
     case.check("attestation reading is strictly before the deadline", integers and confirmed < deadline)
 
 
+def final_state(case):
+    if case.flow == "control" or case.stage == "attested":
+        return "succeeded"
+    return "failed" if case.flow in FAILURES else "claimed"
+
+
 def verify_decision(case, state):
-    if case.flow == "control":
+    if final_state(case) == "succeeded":
         verify_attestation(case, state)
         return
     case.check("no attestation", state["attestations"] == [])
-    if case.flow != "final-write":
+    if case.stage in ("proposal-returned", "decided"):
+        verify_proposal(case, state)
+    elif case.flow != "final-write":
         case.check("no proposal", state["proposals"] == [])
     elif state["proposals"]:
         verify_proposal(case, state)
 
 
+def event_contract(case):
+    if case.flow == "control":
+        required = (*LOCK_EVENTS, *STAGES)
+    elif case.stage:
+        required = STAGES[:STAGES.index(case.stage) + 1]
+    elif case.flow == "final-write":
+        required = ("proposal-busy", "wall-expired")
+    elif case.flow in FAILURES:
+        required = (case.flow, "write-delayed")
+    else:
+        required = ()
+    forbidden = {"decided", "attested", *FAILURES}
+    if case.flow != "final-write":
+        forbidden.update(STAGES)
+        if not case.stage:
+            forbidden.update(LOCK_EVENTS)
+    return required, sorted(forbidden.difference(required))
+
+
+def decision_exact(case, name, decision):
+    if name in ("decided", "attested"):
+        timely = TIMELY.fullmatch(decision)
+        return timely is not None and int(timely[1]) < WALL_NS
+    if name == "wall-expired":
+        return WALL_EXPIRED.fullmatch(decision) is not None
+    return decision == FAILURES.get(case.flow, "Pending")
+
+
+def verify_events(case, state):
+    seen = case.probe_events()
+    case.observe("probe events", **seen)
+    required, forbidden = event_contract(case)
+    for name in required:
+        case.check(f"event {name} present", name in seen)
+    for name in forbidden:
+        case.check(f"event {name} absent", name not in seen)
+    for name in required:
+        if name not in seen or name == "proposal-returned":
+            continue
+        elapsed, decision = seen[name]
+        case.check(f"event {name} decision exact", decision_exact(case, name, decision))
+        if name not in ("decided", "attested"):
+            case.check(f"event {name} on its side of D", (elapsed >= WALL_NS) == (name in LATE_EVENTS))
+    elapsed = [seen[name][0] for name in required if name in seen and name != "proposal-returned"]
+    case.check("events in order", elapsed == sorted(elapsed))
+    if "decided" in seen and "proposal-commit" in seen:
+        decision = seen["decided"][1]
+        timely = TIMELY.fullmatch(decision)
+        reading = int(timely[1]) if timely else None
+        case.check(
+            "timely reading follows the commit request",
+            reading is not None and reading >= seen["proposal-commit"][0],
+        )
+        for attestation in state["attestations"]:
+            case.check("attestation records the timely reading", attestation["confirmed_ns"] == reading)
+        if "attested" in seen:
+            case.check("attestation kept the decision", seen["attested"][1] == decision)
+    if case.flow in FAILURES:
+        case.observe(
+            "red signature",
+            missing_latch=seen[case.flow][1] != FAILURES[case.flow],
+            wrong_timeout=(ATTEMPT, "wall-timeout") in state["observations"],
+        )
+
+
 def verify_first(case, session, state):
     out, err = case.streams("first")
     expiry = case.flow in EXPIRY
-    crashed = case.flow == CRASH
-    code = CRASH_EXIT if crashed else 1 if expiry else 0
+    refused = expiry or case.flow in FAILURES
+    entry_crashed = case.flow == CRASH
+    code = CRASH_EXIT if session.injected else 1 if refused else 0
     case.check("exit code", session.process.returncode == code)
     case.check("stdout empty", out == b"")
-    case.check("stderr exact", err == (REFUSAL if expiry else b""))
-    if expiry:
+    case.check("stderr exact", err == (REFUSAL if refused else b""))
+    if refused:
         case.check("no refusal before T + 10 s", session.exited >= session.start + WALL)
-    case.verify_attempt("first", state["attempts"], "succeeded" if case.flow == "control" else "claimed")
-    expected = [(ATTEMPT, "wall-timeout")] if expiry else []
+    case.verify_attempt("first", state["attempts"], final_state(case))
+    reason = "wall-timeout" if expiry else "judge-rejection" if case.flow == "judge-write" else None
+    expected = [(ATTEMPT, reason)] if reason else []
     case.check("observations exact", state["observations"] == expected)
     verify_decision(case, state)
-    if crashed:
+    verify_events(case, state)
+    if entry_crashed:
         case.check("no task witness", state["witness"] is None)
     else:
         case.check("one exact task witness", state["witness"] == WITNESS.hex())
     case.check("one engine launch", state["launches"] == b"launch\n".hex())
-    if not expiry or state["worktree_head"] is not None:
-        candidate = SEED if crashed else SEED + GREEN
+    if not refused or state["worktree_head"] is not None:
+        edit = b"" if entry_crashed or case.flow == "engine-write" else GREEN
+        candidate = SEED + (UNFORMATTED if case.flow == "judge-write" else edit)
         case.check("worktree at seed revision", state["worktree_head"] == case.revision)
         case.check("candidate exact", state["candidate"] == candidate.hex())
     if WINDOWS:
@@ -857,6 +1074,8 @@ def recover_bare_success(case, control):
 def execute(case):
     case.prepare()
     (case.barrier / "armed").touch(exist_ok=False)
+    if case.pause:
+        (case.probe / f"pause-{case.pause}").touch(exist_ok=False)
     session = case.spawn("first")
     start = session.start
     try:
@@ -866,12 +1085,18 @@ def execute(case):
         case.event("first-git", start, first)
         marker = engine_entry(case, session)
         if case.name == CRASH:
-            crash(case, session, marker)
+            entry_crash(case, session, marker)
+        elif case.name == "engine-write":
+            delayed_failure(case, session, first)
         else:
             (case.barrier / "engine.release").touch(exist_ok=False)
             case.event("engine-released", start, clock())
             if case.name == "blocked-git":
                 blocked_git(case, session, first)
+            elif case.name == "judge-write":
+                delayed_failure(case, session, first)
+            elif case.stage:
+                stage_crash(case, session)
             else:
                 held_write(case, session, first)
         case.check("run quiescent", quiescent(case))
@@ -882,8 +1107,11 @@ def execute(case):
     case.observe_store("first", state)
     verify_first(case, session, state)
     (case.barrier / "armed").unlink()
-    if case.name == CRASH:
-        expected = dict(state, observations=[(ATTEMPT, "indeterminate")])
+    if case.pause:
+        (case.probe / f"pause-{case.pause}").unlink()
+    if session.injected:
+        held = [] if case.stage == "attested" else [(ATTEMPT, "indeterminate")]
+        expected = dict(state, observations=held)
         restart(case, "restart", expected)
         restart(case, "restart-repeat", expected)
     elif case.name == RECOVERY:
@@ -892,7 +1120,11 @@ def execute(case):
         restart(case, "restart", state)
 
 
-def observe_failed_store(case):
+def observe_failure(case):
+    try:
+        case.observe("after failure probe events", **case.probe_events())
+    except (Invalid, OSError) as error:
+        case.observe("after failure probe events", unreadable=type(error).__name__)
     try:
         if case.store.is_file():
             case.observe_store("after failure", read_store(case))
@@ -902,8 +1134,8 @@ def observe_failed_store(case):
         case.observe("after failure store", unreadable=type(error).__name__)
 
 
-def run_case(name, inputs):
-    case = Case(name, inputs)
+def run_case(name, inputs, stage=None):
+    case = Case(name, inputs, stage)
     try:
         execute(case)
         failed = case.failed()
@@ -917,7 +1149,7 @@ def run_case(name, inputs):
     except OSError as error:
         result, reason = "INVALID", f"driver I/O error: {type(error).__name__} {error.errno}"
     if result != "PASS":
-        observe_failed_store(case)
+        observe_failure(case)
     if case.evidence.is_dir():
         report = {
             "case": name, "kind": case.kind, "platform": sys.platform, "result": result,
@@ -926,6 +1158,9 @@ def run_case(name, inputs):
         }
         (case.evidence / "result.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(f"{result} {name} [{case.kind}]" + (f": {reason}" if reason else ""), flush=True)
+    if stage and result == "PASS":
+        print(f"  evidence: {case.root.name}/evidence", flush=True)
+        return result
     for item in case.events:
         print(f"  {item['seconds']:>10.6f} {item['event']}", flush=True)
     for item in case.observed:
@@ -933,6 +1168,37 @@ def run_case(name, inputs):
         print(f"  observed {item['observed']}: {json.dumps(values)}", flush=True)
     print(f"  evidence: {case.root.name}/evidence", flush=True)
     return result
+
+
+def run_crashes(inputs):
+    results = []
+    kills = dict.fromkeys(STAGES, 0)
+    for index in range(inputs.crash_count):
+        if index >= len(STAGES) and set(results) != {"PASS"}:
+            print(f"STOPPED {CRASH_SERIES}: {len(results)} of {inputs.crash_count} attempted", flush=True)
+            break
+        stage = STAGES[index % len(STAGES)]
+        result = run_case(f"crash-{index + 1:03}", inputs, stage)
+        results.append(result)
+        kills[stage] += result == "PASS"
+    print(f"KILLS {json.dumps(kills)}", flush=True)
+    return results
+
+
+def private_target(inputs):
+    target = inputs.scratch / f"deadline-{uuid.uuid4().hex[:12]}-cargo"
+    if not WINDOWS:
+        target.mkdir(mode=0o700)
+    elif fixture_action(inputs, "target", target).returncode != 0:
+        raise Invalid("private cargo target could not be created")
+    return target
+
+
+def crash_count(value):
+    count = int(value)
+    if count < len(STAGES):
+        raise argparse.ArgumentTypeError("expected at least one crash per barrier")
+    return count
 
 
 def absolute(value):
@@ -948,6 +1214,7 @@ def parse():
         parser.add_argument(f"--{name}", type=absolute, required=True)
     parser.add_argument("--pwsh", type=absolute, required=WINDOWS)
     parser.add_argument("--case", choices=SELECTABLE, action="append")
+    parser.add_argument("--crash-count", type=crash_count, default=REQUIRED_KILLS)
     inputs = parser.parse_args()
     if sys.platform not in ("win32", "linux"):
         parser.error("only native Windows and Linux are supported")
@@ -969,12 +1236,25 @@ def main():
     if not WINDOWS:
         os.umask(0o077)
     selected = inputs.case or SELECTABLE
-    results = [run_case(name, inputs) for name in selected]
+    try:
+        inputs.target = private_target(inputs)
+    except (Invalid, OSError) as error:
+        print(f"GATE INVALID: {type(error).__name__} creating the private cargo target", flush=True)
+        return 2
+    results = []
     gaps = [f"NOT-RUN {name}: not selected" for name in SELECTABLE if name not in selected]
-    gaps.extend(GAPS)
-    for gap in gaps:
-        print(gap, flush=True)
-    print(f"COVERED {results.count('PASS')}/{len(results)} selected cases passed", flush=True)
+    for name in selected:
+        if name != CRASH_SERIES:
+            results.append(run_case(name, inputs))
+            continue
+        crashes = run_crashes(inputs)
+        results.extend(crashes)
+        confirmed = crashes.count("PASS")
+        if confirmed < REQUIRED_KILLS:
+            gaps.append(f"PARTIAL {CRASH_SERIES}: {confirmed} of {REQUIRED_KILLS} required kills passed")
+    for line in (*SCOPE, *gaps):
+        print(line, flush=True)
+    print(f"COVERED {results.count('PASS')}/{len(results)} selected fixtures passed", flush=True)
     if "FAIL" in results:
         print("GATE FAILED", flush=True)
         return 1
