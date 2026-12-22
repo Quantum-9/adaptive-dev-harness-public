@@ -5,7 +5,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use crate::history::{git, patch};
+use crate::history::{blob_bytes, changes, git, patch};
 use crate::{Result, json};
 
 const TRIAGE: &str = ".config/mutants-triage.txt";
@@ -264,13 +264,39 @@ fn fail(reason: &str, log: &Path) -> Result<u8> {
     Ok(1)
 }
 
+const PROOFS_ONLY: &[u8] = b"#![cfg(kani)]";
+
+fn holds_only_proofs(sha: &str, path: &str) -> Result<bool> {
+    if !git(&["ls-tree", sha, "--", path])?.starts_with("100") {
+        return Ok(false);
+    }
+    let text = blob_bytes(sha, path)?;
+    let first = text.split(|byte| *byte == b'\n').next().unwrap_or_default();
+    Ok(first.strip_suffix(b"\r").unwrap_or(first) == PROOFS_ONLY)
+}
+
+fn judged(base: &str) -> Result<Vec<u8>> {
+    let start = git(&["merge-base", "--", base, "HEAD"])?;
+    let start = start.trim();
+    let mut pathspecs = vec!["*.rs".to_owned()];
+    for (path, status) in changes(start, "HEAD")? {
+        if status != "D"
+            && Path::new(&path).extension().is_some_and(|end| end == "rs")
+            && holds_only_proofs("HEAD", &path)?
+            && (status == "A" || holds_only_proofs(start, &path)?)
+        {
+            pathspecs.push(format!(":(top,literal,exclude){path}"));
+        }
+    }
+    let pathspecs: Vec<&str> = pathspecs.iter().map(String::as_str).collect();
+    patch(&["-U3", "--full-index"], start, "HEAD", &pathspecs)
+}
+
 pub(crate) fn diff(args: &[String]) -> Result<u8> {
     let [base] = args else {
         return Err("mutants: expected one base revision".into());
     };
-    let diff = git(&["merge-base", "--", base, "HEAD"])
-        .and_then(|start| patch(&["-U3", "--full-index"], start.trim(), "HEAD", "*.rs"))
-        .map_err(|e| format!("mutants: {e}"))?;
+    let diff = judged(base).map_err(|e| format!("mutants: {e}"))?;
     io::stdout().write_all(&diff)?;
     Ok(0)
 }

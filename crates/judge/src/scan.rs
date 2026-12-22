@@ -28,7 +28,7 @@ fn changed_lines(
     c: &str,
     path: &str,
 ) -> Result<(BTreeSet<usize>, BTreeMap<usize, usize>)> {
-    let diff = String::from_utf8(patch(&["-U0"], p, c, &format!(":(literal){path}"))?)?;
+    let diff = String::from_utf8(patch(&["-U0"], p, c, &[&format!(":(literal){path}")])?)?;
     let mut added = BTreeSet::new();
     let mut unchanged_from = BTreeMap::from([(1, 1)]);
     for hunk in diff.lines().filter(|s| s.starts_with("@@ ")) {

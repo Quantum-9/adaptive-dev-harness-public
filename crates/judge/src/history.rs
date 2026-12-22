@@ -115,7 +115,7 @@ pub(crate) fn changes(parent: &str, sha: &str) -> Result<BTreeMap<String, String
     Ok(paths)
 }
 
-pub(crate) fn patch(options: &[&str], old: &str, new: &str, pathspec: &str) -> Result<Vec<u8>> {
+pub(crate) fn patch(options: &[&str], old: &str, new: &str, pathspecs: &[&str]) -> Result<Vec<u8>> {
     let fixed = [
         "diff-tree",
         "-r",
@@ -130,7 +130,7 @@ pub(crate) fn patch(options: &[&str], old: &str, new: &str, pathspec: &str) -> R
         "--diff-algorithm=myers",
         "--indent-heuristic",
     ];
-    git_bytes(&[&fixed, options, &[old, new, "--", pathspec]].concat())
+    git_bytes(&[&fixed, options, &[old, new, "--"], pathspecs].concat())
 }
 
 pub(crate) fn message(sha: &str) -> Result<String> {
@@ -140,8 +140,12 @@ pub(crate) fn message(sha: &str) -> Result<String> {
     Ok(message.to_owned())
 }
 
+pub(crate) fn blob_bytes(sha: &str, path: &str) -> Result<Vec<u8>> {
+    git_bytes(&["cat-file", "blob", &format!("{sha}:{path}")])
+}
+
 pub(crate) fn blob(sha: &str, path: &str) -> Result<String> {
-    git(&["cat-file", "blob", &format!("{sha}:{path}")])
+    Ok(String::from_utf8(blob_bytes(sha, path)?)?)
 }
 
 pub struct Declaration<'a> {
