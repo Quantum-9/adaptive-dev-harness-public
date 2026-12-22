@@ -1,0 +1,4 @@
+{"type":"thread.started","thread_id":"01a29ac9-36fc-7921-8a2a-b2a6e0db9793"}
+{"type":"item.completed","item":{"id":"item_0","type":"error","message":"Model metadata for `gpt-mock` not found. Defaulting to fallback metadata; this can degrade performance and cause issues.","severity":"warning"}}
+{"type":"turn.started"}
+{"type":"item.started","item":{"id":"item_1","type":"command_execution","command":"/bin/sh -lc 'sleep 20'","aggregated_output":"","exit_code":null,"status":"in_progress"}}
