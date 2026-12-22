@@ -487,9 +487,13 @@ case_no_rust_changes_skip_cargo_mutants() {
 }
 
 spec_diff() {
+	diff_base=$1
+	diff_output=$2
+	shift 2
+	if [ "$#" -eq 0 ]; then set -- '*.rs'; fi
 	git -C "$fx/repo" -c core.attributesFile=/dev/null -c core.quotePath=false -c diff.suppressBlankEmpty=false \
 		diff-tree -r -p -U3 --no-renames --ignore-submodules=none --no-ext-diff --no-textconv --text --no-color \
-		--full-index --inter-hunk-context=0 --diff-algorithm=myers --indent-heuristic "$1" HEAD -- '*.rs' >"$2"
+		--full-index --inter-hunk-context=0 --diff-algorithm=myers --indent-heuristic "$diff_base" HEAD -- "$@" >"$diff_output"
 }
 
 case_diff_holds_only_rust_files() {
@@ -511,6 +515,82 @@ case_diff_holds_only_rust_files() {
 	want_no_text "$fx/seen.diff" 'TEXTCONV USED'
 	want_no_text "$fx/seen.diff" "$esc"
 	cmp -s "$fx/expected.diff" "$fx/seen.diff" || complain 'pr.diff differs from the merge-base Rust diff'
+}
+
+case_diff_leaves_out_kani_proof_files() {
+	fixture other
+	guard='#![cfg(kani)]'
+	printf '%s\n' "$guard" 'pub fn before() {}' >"$fx/repo/src/changed_kani.rs"
+	printf '%s\r\n' "$guard" 'pub fn before() {}' >"$fx/repo/src/changed_crlf.rs"
+	printf 'pub fn converted() {}\n' >"$fx/repo/src/converted.rs"
+	printf '%s\n' "$guard" 'pub fn before() {}' >"$fx/repo/src/proof_to_link.rs"
+	printf '%s' "$guard" >"$fx/link-target"
+	link_blob=$(git -C "$fx/repo" hash-object -w "$fx/link-target")
+	git -C "$fx/repo" add -- src
+	git -C "$fx/repo" update-index --add --cacheinfo "120000,$link_blob,src/link_to_proof.rs"
+	git -C "$fx/repo" commit -qm 'add gated fixture base'
+	git -C "$fx/repo" branch proof-base
+
+	printf '%s\n' "$guard" 'pub fn after() {}' >"$fx/repo/src/changed_kani.rs"
+	printf '%s\r\n' "$guard" 'pub fn after() {}' >"$fx/repo/src/changed_crlf.rs"
+	printf '%s\n' "$guard" 'pub fn added() {}' >"$fx/repo/src/new_kani.rs"
+	printf '%s\r\n' "$guard" 'pub fn added() {}' >"$fx/repo/src/new_crlf.rs"
+	printf '%s\n' "$guard" 'pub fn converted() {}' >"$fx/repo/src/converted.rs"
+	printf '%s\n' "$guard" 'pub fn after() {}' >"$fx/repo/src/link_to_proof.rs"
+	printf '%s\n' '//! Fixture docs' "$guard" 'pub fn second() {}' >"$fx/repo/src/second_line.rs"
+	printf '\n%s\n' "$guard" 'pub fn blank() {}' >"$fx/repo/src/after_blank.rs"
+	printf '%s\n' "$guard // other text" 'pub fn suffix() {}' >"$fx/repo/src/suffix.rs"
+	printf '%s\n' '#![cfg(not(kani))]' 'pub fn shipped() {}' >"$fx/repo/src/other_condition.rs"
+	printf '\npub fn additional() {}\n' >>"$fx/repo/src/lib.rs"
+	git -C "$fx/repo" add -- src
+	git -C "$fx/repo" update-index --add --cacheinfo "120000,$link_blob,src/proof_to_link.rs"
+	git -C "$fx/repo" commit -qm 'change production and gated fixtures'
+
+	printf '%s\n' 'pub fn worktree_only() {}' >"$fx/repo/src/new_kani.rs"
+	printf '%s\n' "$guard" 'pub fn worktree_only() {}' >"$fx/repo/src/lib.rs"
+	spec_diff proof-base "$fx/expected.diff" \
+		src/after_blank.rs src/converted.rs src/lib.rs src/link_to_proof.rs src/other_condition.rs \
+		src/proof_to_link.rs src/second_line.rs src/suffix.rs
+	plan caught "$m_true"
+	variant=mixed
+	run_script 0 proof-base
+	expect_pass 1 0 0 0
+	check_invocation
+	cmp -s "$fx/expected.diff" "$fx/seen.diff" || complain 'pr.diff did not preserve exactly the Rust changes outside Kani-only files'
+	first_run_dir=$run_dir
+
+	git -C "$fx/repo" branch proof-only-base
+	printf '%s\r\n' "$guard" 'pub fn proof_only() {}' >"$fx/repo/src/new_crlf.rs"
+	git -C "$fx/repo" add -- src/new_crlf.rs
+	git -C "$fx/repo" commit -qm 'change only a gated fixture'
+	variant=proof-only
+	run_script 0 proof-only-base
+	want_status 0
+	want_lines "$fx/stdout" 'pass mutants: no Rust changes'
+	want_empty "$fx/stderr"
+	want_cargo_runs 0
+	set -- "$fx/repo/target/mutants"/*/pr.diff
+	[ "$#" -eq 2 ] || complain 'expected one diff per run'
+	for recorded_diff; do
+		case $recorded_diff in
+		*/"${first_run_dir##*/}"/pr.diff) ;;
+		*) want_empty "$recorded_diff" ;;
+		esac
+	done
+
+	git -C "$fx/repo" branch conversion-only-base
+	{
+		printf '%s\n' "$guard"
+		git -C "$fx/repo" show HEAD:src/lib.rs
+	} >"$fx/repo/src/lib.rs"
+	git -C "$fx/repo" add -- src/lib.rs
+	git -C "$fx/repo" commit -qm 'gate only the shipped file'
+	spec_diff conversion-only-base "$fx/expected.diff" src/lib.rs
+	variant=conversion-only
+	run_script 0 conversion-only-base
+	expect_pass 1 0 0 0
+	check_invocation
+	cmp -s "$fx/expected.diff" "$fx/seen.diff" || complain 'pr.diff did not preserve the newly gated shipped file'
 }
 
 settings_fixture() {
@@ -1206,6 +1286,7 @@ run_case() {
 run_case fixture_version_is_the_cargo_mutants_pin
 run_case no_rust_changes_skip_cargo_mutants
 run_case diff_holds_only_rust_files
+run_case diff_leaves_out_kani_proof_files
 run_case git_settings_do_not_change_the_mutation_diff
 run_case untriaged_survivor_fails_naming_it
 run_case triaged_survivor_passes_even_after_its_line_moves
