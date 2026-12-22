@@ -2,6 +2,7 @@
 
 Status: The 2026-12-20 approval covered fixture dispatch in a disposable offline clone.
 No live checkout, existing specification, gate relaxation, or real Engine.
+ADR 0030 supersedes the Linux process group part.
 
 ## Decision
 
