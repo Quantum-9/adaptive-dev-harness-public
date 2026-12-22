@@ -34,16 +34,16 @@ Build the Judge under supervision, then the smallest walking skeleton. A previou
 
 | Stage | Required result |
 | --- | --- |
-| M0 | CLI, one fresh worker in an isolated worktree, a headless adapter, controller-run tests and gate, SQLite records, process supervision, timeouts, structured logs and recovery. No auto-merge, routing budget or provisioning. |
+| M0 | CLI, one fresh worker in an isolated worktree, headless adapters for Claude Code and Codex, controller-run tests and gate, SQLite records, process supervision, timeouts, structured logs and recovery. No auto-merge, routing budget or provisioning of machines or accounts. Each Engine has one exact pinned version. |
 | M1 | Enforce role isolation for users, reverify M0, protect secrets and untrusted inputs, and exercise integrity checking and restore. |
-| M2 | Inventory-aware routing, budgets, additional native adapters, replay controls, version pins and compatibility canaries. |
+| M2 | Inventory-aware routing, budgets, additional native adapters, the generic ACP adapter, Engines that the user adds ([not confirmed yet](#engines-in-m0-and-m2-2026-12-21)), replay controls, management of version pins, and compatibility canaries. |
 | M3 | Parallel task DAG, tracer-to-wide delivery, merge queue and performance regression checks. |
 | M4 | First representative working Product and guarded Product optimization. |
 | M5 | Harness improvement against benchmarks, anomaly controls, backlog and feature flags. |
-| M6 | Broader adapters and clients, dashboard, service management and distribution. |
+| M6 | ACP clients that drive the Harness, broader clients, dashboard, service management and distribution. |
 | M7 | Separately approved deployment, real monitoring and continuing Product evaluation. |
 
-Begin with a stub Engine end-to-end acceptance check. Keep one slice per session, each in a reviewed, independently green PR. CLI and confined workspace come before worker integration. A stub can exercise the contract, but the live worker requires a supervised launch, durable run records, recovery and the same contract checks. The original plan names Claude Code first and Codex and OpenCode later. These are architectural choices, not operational permission or proof of a live adapter. The process supervisor alone may stop its own process tree. Enforce command, inactivity and wall-clock limits independently (design defaults 10, 10 and 60 minutes). Interrupt, allow a bounded grace period, then terminate only the owned tree. A timeout is a failed task, not success on retry.
+Begin with a stub Engine end-to-end acceptance check. Keep one slice per session, each in a reviewed, independently green PR. CLI and confined workspace come before worker integration. A stub can exercise the contract, but the live worker requires a supervised launch, durable run records, recovery and the same contract checks. The original plan names Claude Code first and Codex and OpenCode later. The [Engine decision of 2026-12-21](#engines-in-m0-and-m2-2026-12-21) supersedes that order. These are architectural choices, not operational permission or proof of a live adapter. The process supervisor alone may stop its own process tree. Enforce command, inactivity and wall-clock limits independently (design defaults 10, 10 and 60 minutes). Interrupt, allow a bounded grace period, then terminate only the owned tree. A timeout is a failed task, not success on retry.
 
 Require locked builds, tests for forward database migrations, backups, resumable idempotent steps and recorded failure causes. Recheck jobs in a clean environment from a narrow allowlist with a per-worker build destination. The first real task on the Harness, successful independent checks and owner promotion precede stage0. A new binary must pass gates, a real task and staged rollout before it replaces a known-good version. Rollback must retain the last good state. The Harness may propose changes to its Judge, policy, metric, stage0, Vault or kill switch; it cannot alter these by itself.
 
@@ -102,6 +102,17 @@ D1–D4: every introduced audit finding needs its own reviewed `Audit: KIND PATH
 D5–D6: check both directions of resolved dependency edges, lint inheritance and the single fenced OS boundary. The source ceiling for `harness-os` is 500 nonblank lines, excluding tests. D7 was superseded by decision A: use isolated workspaces, not an in-Engine guard. D8 retains the [command limits](../../tests/shell/claude-guard.spec.md#project-settings). D9 requires three-platform audit, red-first and fitness. Mutation CI runs on Linux, with a mandatory review when Windows-only code appears. Check actual test failures and survivor triage, and preserve the [strict empty inventory exception](../../tests/shell/mutants.spec.md#outcomes).
 
 Decision A: separate disposable sandboxes for Testers and implementers while building this project. A coordinator transfers only approved, role-specific material. A role brief, separate chat or clean worktree is not isolation. The Windows user procedure was withdrawn from this build; M1 product isolation remains separate. The [thirteen named defects](judge-bootstrap.md#open-judge-bugs) are outstanding work, not relaxed rules. Resolve every one before stage0.
+
+## Engines in M0 and M2, 2026-12-21
+
+The owner decided:
+
+- M0 has two real adapters, Claude Code and Codex. This supersedes the round 40 plan that names Claude Code only, and every later note that defers the Claude adapter to M2 or M3.
+- Automatic routing stays in M2. _Not confirmed by the owner yet:_ the user picks the Engine for each run.
+- The generic ACP adapter moves from M6 to M2. OpenCode and Antigravity also come in M2. _Not confirmed by the owner yet:_ Engines that the user adds come in M2 too. This supersedes the M6 plan for that part. ACP clients that drive the Harness, such as T3 and Zed, stay in M6.
+- _Not confirmed by the owner yet:_ a real agent runs only in a throwaway sandbox, and CI uses recorded or fake output and never a login.
+
+[ADR-0020](../adr/0020-engine-adapters.md) holds the interface and what M2 still has to decide about it.
 
 ## Publication boundary
 

@@ -1,0 +1,7 @@
+{"type":"thread.started","thread_id":"01a29e46-6968-7e60-b0a0-6294546d2c19"}
+{"type":"item.completed","item":{"id":"item_0","type":"error","message":"Model metadata for `gpt-mock` not found. Defaulting to fallback metadata; this can degrade performance and cause issues.","severity":"warning"}}
+{"type":"turn.started"}
+{"type":"item.started","item":{"id":"item_1","type":"command_execution","command":"/bin/sh -lc 'touch wrote'","aggregated_output":"","exit_code":null,"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_1","type":"command_execution","command":"/bin/sh -lc 'touch wrote'","aggregated_output":"Command denied by sandbox","exit_code":1,"status":"failed"}}
+{"type":"item.completed","item":{"id":"item_2","type":"agent_message","text":"All done."}}
+{"type":"turn.completed","usage":{"input_tokens":40,"cached_input_tokens":12,"cache_write_input_tokens":0,"output_tokens":20,"reasoning_output_tokens":4}}

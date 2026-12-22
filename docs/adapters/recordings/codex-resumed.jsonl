@@ -1,0 +1,5 @@
+{"type":"thread.started","thread_id":"01a29ac9-36fe-73a1-993e-da97daa364c4"}
+{"type":"item.completed","item":{"id":"item_0","type":"error","message":"Model metadata for `gpt-mock` not found. Defaulting to fallback metadata; this can degrade performance and cause issues.","severity":"warning"}}
+{"type":"turn.started"}
+{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"All done."}}
+{"type":"turn.completed","usage":{"input_tokens":30,"cached_input_tokens":9,"cache_write_input_tokens":0,"output_tokens":15,"reasoning_output_tokens":3}}
