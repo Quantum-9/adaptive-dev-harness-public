@@ -46,33 +46,28 @@ jobs:
         if: ${{ !cancelled() && github.event_name != 'schedule' && runner.os == 'Linux' }}
         run: |
           set +e
-          uname -r
-          grep PRETTY_NAME /etc/os-release
-          dpkg-query -W apparmor bubblewrap util-linux
-          for key in kernel/apparmor_restrict_unprivileged_userns kernel/apparmor_restrict_unprivileged_unconfined kernel/unprivileged_userns_clone user/max_user_namespaces; do
-            echo "$key = $(cat "/proc/sys/$key" 2>&1)"
-          done
-          echo "own profile: $(cat /proc/self/attr/current 2>&1)"
-          grep -lE "userns|bwrap|unshare" /etc/apparmor.d/* 2>/dev/null
-          sudo -n grep -E "userns|unshare|bwrap" /sys/kernel/security/apparmor/profiles
-          denials() { sudo -n journalctl -k -b --no-pager -o short-precise | grep -iE "apparmor=.(DENIED|AUDIT)" | tail -n 40; }
-          echo "== kernel log after the gate, before the probes"
-          denials
-          echo "== the call of linux_grade::command"
-          /usr/bin/unshare --user --map-current-user --pid --fork --mount-proc --kill-child=SIGKILL -- /usr/bin/true
-          echo "exit $?"
-          echo "== user namespace only"
-          /usr/bin/unshare --user -- /usr/bin/true
-          echo "exit $?"
-          echo "== the namespaces of linux_grade::reference_command"
-          /usr/bin/bwrap --unshare-user --unshare-pid --unshare-net --as-pid-1 --die-with-parent --ro-bind / / --dev /dev --proc /proc -- /usr/bin/true
-          echo "exit $?"
-          echo "== the same unshare call as an administrator"
-          sudo -n /usr/bin/unshare --pid --fork --mount-proc -- /usr/bin/true
-          echo "exit $?"
-          sleep 2
-          echo "== kernel log after the probes"
-          denials
+          echo "apparmor_restrict_unprivileged_userns = $(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>&1)"
+          copy=$(mktemp -d)/copy
+          cp -R . "$copy"
+          cd "$copy" || exit 0
+          perl -0pi -e 's/supervisor::run\(task\)\.unwrap_or\(false\)/supervisor::run(task).unwrap_or_else(|error| { eprintln!("PROBE harness: {error}"); false })/ or die "main.rs"' crates/harness/src/main.rs
+          perl -0pi -e 's/(linux_grade::command.*?)\.stderr\(Stdio::null\(\)\)/$1.stderr(Stdio::inherit())/s or die "inner_judge.rs"' crates/harness/src/inner_judge.rs
+          perl -0pi -e 's/("real harness failed after dispatch: \{status\})"/$1 PROBE stderr: {}", String::from_utf8_lossy(&output.stderr)/ or die "m0_acceptance.rs"' crates/harness/tests/m0_acceptance.rs
+          probe() {
+            echo "== $1"
+            start=$(date '+%F %T')
+            date -u '+start %T.%N'
+            cargo nextest run --locked -p harness --no-capture -E 'test(=run_dispatches_exact_task_to_pinned_fake_engine)' 2>&1 | tail -n 25
+            date -u '+end %T.%N'
+            sleep 2
+            sudo -n journalctl -k --since "$start" --no-pager -o short-precise | grep -E 'apparmor="(DENIED|AUDIT)"'
+          }
+          cargo nextest run --locked -p harness --no-run 2>&1 | tail -n 2
+          probe 'the failing test alone, in a copy that prints what the Harness and unshare say'
+          perl -0pi -e 's{Command::new\("/usr/bin/unshare"\);\n    command\n        \.args\(\[.*?\]\)}{Command::new("/usr/bin/bwrap");\n    command\n        .args(["--unshare-user", "--unshare-pid", "--as-pid-1", "--die-with-parent", "--dev-bind", "/", "/", "--proc", "/proc", "--"])}s or die "linux_grade.rs"' crates/harness/src/linux_grade.rs
+          cargo nextest run --locked -p harness --no-run 2>&1 | tail -n 2
+          echo "the changed Harness still names unshare: $(grep -c '/usr/bin/unshare' target/debug/harness)"
+          probe 'the same copy, but bwrap makes these namespaces instead of unshare'
           exit 0
 
   audit:
