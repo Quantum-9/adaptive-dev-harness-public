@@ -31,6 +31,7 @@ pub(super) fn on_success(
         &workspace,
         home,
         temp,
+        None,
         &stage,
     )?;
     worktree::verify_frozen(target, git, home, temp)?;
