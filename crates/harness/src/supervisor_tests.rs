@@ -679,3 +679,111 @@ fn control_failures_first_observed_at_or_after_sealed_deadline_lose_to_wall_expi
         }
     }
 }
+
+fn decision_after_error(at: u64, error: Option<&std::io::Error>) -> Decision {
+    let budget = std::time::Duration::from_nanos(TEN_SECONDS);
+    let policy = crate::timeout_policy::Policy {
+        command: budget,
+        inactivity: budget,
+        wall: budget,
+        grace: std::time::Duration::ZERO,
+    };
+    let start = std::time::Instant::now();
+    let run = super::Lifecycle::with_policy(start, policy).expect("representable wall");
+    let mut state = run.state();
+    state.clock = super::Clock::Controlled(start + std::time::Duration::from_nanos(at));
+    state.failed(error);
+    state.observed(start)
+}
+
+#[test]
+fn an_unresolved_error_latches_its_cause_before_the_deadline_only() {
+    let last = TEN_SECONDS - 1;
+    let ambiguous = std::io::Error::other("lost");
+    let idle = crate::lifecycle::expired(Inactivity);
+    for (at, error, decision) in [
+        (last, None, Decision::Indeterminate),
+        (last, Some(&ambiguous), Decision::Indeterminate),
+        (last, Some(&idle), Expired(Inactivity)),
+        (TEN_SECONDS, None, Expired(Wall)),
+        (TEN_SECONDS, Some(&ambiguous), Expired(Wall)),
+        (TEN_SECONDS, Some(&idle), Expired(Wall)),
+    ] {
+        assert_eq!(
+            decision_after_error(at, error),
+            decision,
+            "rule: the first cause wins at {at} ns for {error:?}"
+        );
+    }
+}
+
+#[test]
+fn cleanup_waits_for_an_outstanding_launch() {
+    let run = super::Lifecycle::begin().expect("sealed policy");
+    run.state().launching = true;
+    let launcher = run.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        launcher.state().launching = false;
+    });
+    let outcome = super::cleanup(&run, None, super::HoldReason::Indeterminate, false, None);
+    assert!(
+        matches!(outcome, Ok(false)),
+        "rule: cleanup waits for an outstanding launch: {outcome:?}"
+    );
+    assert!(!run.state().launching);
+}
+
+fn supervised(
+    wall: std::time::Duration,
+    receive: std::sync::mpsc::Receiver<std::io::Result<bool>>,
+) -> Result<Option<bool>, std::sync::mpsc::RecvTimeoutError> {
+    let policy = crate::timeout_policy::Policy {
+        command: wall,
+        inactivity: wall,
+        wall,
+        grace: std::time::Duration::ZERO,
+    };
+    let run = super::Lifecycle::with_policy(std::time::Instant::now(), policy)
+        .expect("representable wall");
+    let (send, result) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        send.send(super::supervise(&run, &receive).map(|outcome| outcome.expect("worker result")))
+    });
+    result.recv_timeout(std::time::Duration::from_secs(10))
+}
+
+#[test]
+fn supervision_returns_the_result_of_a_timely_worker() {
+    for accepted in [true, false] {
+        let (send, receive) = std::sync::mpsc::channel();
+        send.send(Ok(accepted)).expect("queued worker result");
+        assert_eq!(
+            supervised(std::time::Duration::from_secs(3600), receive),
+            Ok(Some(accepted)),
+            "rule: supervision keeps the result of a timely worker"
+        );
+    }
+}
+
+#[test]
+fn supervision_stops_waiting_for_a_blocked_worker_at_the_deadline() {
+    let (blocked, receive) = std::sync::mpsc::channel();
+    assert_eq!(
+        supervised(std::time::Duration::from_millis(50), receive),
+        Ok(None),
+        "rule: a blocked worker cannot hold the run past its deadline"
+    );
+    drop(blocked);
+}
+
+#[test]
+fn supervision_takes_no_result_from_a_lost_worker() {
+    let (lost, receive) = std::sync::mpsc::channel();
+    drop(lost);
+    assert_eq!(
+        supervised(std::time::Duration::from_secs(3600), receive),
+        Ok(None),
+        "rule: a lost worker gives no result"
+    );
+}

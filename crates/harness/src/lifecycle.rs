@@ -216,3 +216,7 @@ pub(super) fn reason(error: &io::Error) -> Option<Deadline> {
         .downcast_ref::<Exhausted>()
         .map(|value| value.0)
 }
+
+#[cfg(test)]
+#[path = "lifecycle_tests.rs"]
+mod tests;

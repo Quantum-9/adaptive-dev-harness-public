@@ -174,3 +174,7 @@ fn grade(
 fn invalid(reason: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason)
 }
+
+#[cfg(test)]
+#[path = "controller_tests.rs"]
+mod tests;

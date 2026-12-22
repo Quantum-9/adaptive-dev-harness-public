@@ -120,3 +120,15 @@ fn malformed_policy_is_never_a_default() {
         );
     }
 }
+
+#[test]
+fn a_run_is_idle_only_between_commands() -> io::Result<()> {
+    let mut budget = Budget::new(policy(30, 50, 100, 5)?);
+    assert!(budget.idle());
+    assert!(budget.event(Event::Started, ms(5))?.is_none());
+    assert!(budget.event(Event::Activity, ms(6))?.is_none());
+    assert!(!budget.idle(), "rule: a started command is unfinished");
+    assert!(budget.event(Event::Finished, ms(7))?.is_none());
+    assert!(budget.idle());
+    Ok(())
+}

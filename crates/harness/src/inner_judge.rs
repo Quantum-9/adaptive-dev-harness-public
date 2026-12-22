@@ -126,3 +126,7 @@ fn run(
     let _ceiling = Duration::from_secs(15);
     Err(io::ErrorKind::Unsupported.into())
 }
+
+#[cfg(test)]
+#[path = "inner_judge_tests.rs"]
+mod tests;
