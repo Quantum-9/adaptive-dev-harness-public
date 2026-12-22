@@ -3,6 +3,7 @@ use harness_os::Outcome;
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::OwnedHandle;
 use std::path::Path;
 use std::thread;
 use std::time::Duration;
@@ -113,23 +114,13 @@ pub(super) fn run_policy(
     crate::fixture_stream::monitor(stream, job, lifecycle)
 }
 
-pub(super) fn run_judge_leaf(
-    executable: &Path,
-    cwd: &Path,
-    home: &Path,
-    temp: &Path,
-    stage: &crate::lifecycle::Stage<'_>,
-) -> io::Result<bool> {
-    let arguments = ["--check", "--edition", "2024", "src/lib.rs"].map(OsString::from);
-    run_judge_process(executable, &arguments, cwd, home, temp, stage).map(|code| code == 0)
-}
-
 pub(super) fn run_judge_process(
     executable: &Path,
     arguments: &[OsString],
     cwd: &Path,
     home: &Path,
     temp: &Path,
+    output: Option<OwnedHandle>,
     stage: &crate::lifecycle::Stage<'_>,
 ) -> io::Result<u32> {
     let mut line = Vec::new();
@@ -154,7 +145,7 @@ pub(super) fn run_judge_process(
             &mut line,
             &cwd,
             &environment,
-            None,
+            output,
             stage.run.epoch_file()?,
             || stage.check(),
         )
@@ -212,7 +203,7 @@ pub(super) fn git(
             &mut line,
             &cwd,
             &environment,
-            Some(writer),
+            Some(writer.into()),
             stage.run.epoch_file()?,
             || stage.check(),
         )

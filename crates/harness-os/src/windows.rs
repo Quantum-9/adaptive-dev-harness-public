@@ -34,7 +34,7 @@ pub fn start_windows_wide(
     arguments: &mut [u16],
     cwd: &[u16],
     environment: &[u16],
-    output: Option<std::io::PipeWriter>,
+    output: Option<OwnedHandle>,
     epoch: &std::fs::File,
     permit: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<WindowsJob> {
@@ -56,7 +56,7 @@ pub fn start_windows_wide(
         .map_or(null_mut(), AsRawHandle::as_raw_handle);
     let mut handles = [job.0.as_raw_handle(), lease.as_raw_handle(), writer];
     if !writer.is_null() {
-        // SAFETY: the pipe writer remains owned until process creation returns.
+        // SAFETY: the output handle remains owned until process creation returns.
         check(unsafe { SetHandleInformation(writer, 1, 1) })?;
     }
     let mut attributes = Attributes::new(&mut handles)?;
