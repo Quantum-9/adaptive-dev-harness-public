@@ -1,6 +1,7 @@
 mod claude;
 mod codex;
 mod fake;
+mod launch;
 mod transcript;
 
 use serde_json::Value;
@@ -103,5 +104,25 @@ pub trait Adapter: Sync {
 }
 
 pub fn by_name(name: &str) -> Result<&'static dyn Adapter> {
-    Err(format!("not built: {name}").into())
+    match name {
+        "claude-code" => Ok(&Claude),
+        "codex" => Ok(&Codex),
+        other => Err(format!("unknown Engine: {other}").into()),
+    }
+}
+
+impl Answer<'_> {
+    fn is_line(&self, expected: &str) -> bool {
+        self.exit == Some(0) && self.stdout.lines().eq([expected])
+    }
+}
+
+fn text<'a>(object: &'a Value, key: &str) -> Option<&'a str> {
+    object.get(key).and_then(Value::as_str)
+}
+
+fn needed<'a>(object: &'a Value, key: &str) -> Result<&'a str> {
+    text(object, key)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| format!("missing or invalid {key}").into())
 }
