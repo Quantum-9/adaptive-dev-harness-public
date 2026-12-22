@@ -13,9 +13,45 @@ pub(super) use harness_os::LinuxProcess as Process;
 #[cfg(windows)]
 pub(super) use harness_os::WindowsJob as Process;
 
+#[path = "observation.rs"]
+pub(crate) mod observation;
+
+#[cfg(test)]
+#[path = "probe.rs"]
+mod probe;
+#[cfg(test)]
+pub(crate) use probe::{Event, Probe, sqlite_roundtrip};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Decision {
+    Pending,
+    EngineExit(u32),
+    JudgeRejected,
+    Expired(Deadline),
+    Indeterminate,
+    Timely(u64),
+}
+
 const POLL: Duration = Duration::from_millis(5);
 const EVIDENCE: Duration = Duration::from_secs(3);
 const CLEANUP: Duration = Duration::from_secs(3);
+
+#[derive(Clone, Copy)]
+pub(crate) enum Clock {
+    System,
+    #[cfg(test)]
+    Controlled(Instant),
+}
+
+impl Clock {
+    pub(crate) fn now(self) -> Instant {
+        match self {
+            Self::System => Instant::now(),
+            #[cfg(test)]
+            Self::Controlled(now) => now,
+        }
+    }
+}
 
 pub(super) struct State {
     pub(super) wall: (Instant, Deadline),
@@ -25,6 +61,9 @@ pub(super) struct State {
     pub(super) claim: Option<Arc<Reservation>>,
     pub(super) decision: Option<Instant>,
     failure: Option<HoldReason>,
+    writing: Option<Decision>,
+    proposal_busy: bool,
+    pub(super) clock: Clock,
 }
 
 impl State {
@@ -38,7 +77,14 @@ impl State {
             claim: None,
             decision: None,
             failure: None,
+            writing: None,
+            proposal_busy: false,
+            clock: Clock::System,
         }
+    }
+
+    pub(super) fn now(&self) -> Instant {
+        self.clock.now()
     }
 
     pub(super) fn remaining(&mut self, now: Instant) -> io::Result<Duration> {
@@ -56,7 +102,7 @@ impl State {
     }
 
     fn failed(&mut self, error: Option<&io::Error>) {
-        if self.remaining(Instant::now()).is_ok() {
+        if self.remaining(self.now()).is_ok() {
             self.failure = Some(
                 error
                     .and_then(lifecycle::reason)
@@ -65,11 +111,11 @@ impl State {
         }
     }
 
-    fn allowance(&mut self) -> Duration {
+    fn allowance(&mut self, now: Instant) -> Duration {
         if let Some(decision) = self.decision {
-            EVIDENCE.saturating_sub(decision.elapsed())
+            EVIDENCE.saturating_sub(now.duration_since(decision))
         } else {
-            self.remaining(Instant::now()).unwrap_or_default()
+            self.remaining(now).unwrap_or_default()
         }
     }
 }
@@ -157,7 +203,10 @@ pub(super) fn run(task: std::ffi::OsString) -> io::Result<bool> {
         delivery
     })?;
     let result = loop {
-        let wait = run.state().allowance();
+        let wait = match run.poll() {
+            Ok(wait) => wait,
+            Err(error) => break Err(error),
+        };
         if wait.is_zero() {
             break Err(io::ErrorKind::TimedOut.into());
         }
@@ -171,7 +220,8 @@ pub(super) fn run(task: std::ffi::OsString) -> io::Result<bool> {
     };
     let (claim, reason, success) = {
         let mut state = run.state();
-        let allowed = !state.allowance().is_zero();
+        let now = state.now();
+        let allowed = !state.allowance(now).is_zero();
         let reason = state.failure.unwrap_or(HoldReason::Indeterminate);
         let success = allowed && state.decision.is_some() && matches!(result, Ok(true));
         (state.claim.take(), reason, success)
@@ -213,3 +263,7 @@ fn cleanup(
     }
     Ok(success)
 }
+
+#[cfg(test)]
+#[path = "supervisor_tests.rs"]
+mod tests;

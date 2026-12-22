@@ -5,6 +5,7 @@ use crate::linux_launch::run_policy;
 use crate::native_launch::run_policy;
 use crate::reservation::Reservation;
 use crate::storage::{Claim, Store};
+use crate::supervisor::Decision;
 use crate::timeout_policy::Deadline;
 use crate::worktree;
 use harness_os::Outcome;
@@ -42,15 +43,16 @@ pub(super) fn execute(task: &OsStr, lifecycle: &Lifecycle) -> io::Result<bool> {
     #[cfg(windows)]
     let _worktree = reservation.boundary.confirm_worktree(&target.path)?;
     let mut store = claim_attempt(&reservation, task, &target, engine_pin, lifecycle)?;
+    store.observe(lifecycle, root)?;
     #[cfg(windows)]
     let _engine = reservation.boundary.confirm_engine(engine)?;
     lifecycle.remaining()?;
     match run_policy(engine, task, &target.path, &home, &temp, lifecycle)? {
         Outcome::Exited(0) => (),
-        Outcome::Exited(_) => {
-            lifecycle.remaining()?;
-            store.finish(ATTEMPT, false).map_err(io::Error::other)?;
-            return Ok(false);
+        Outcome::Exited(code) => {
+            return lifecycle.record_failure(Decision::EngineExit(code), || {
+                store.finish(ATTEMPT, false).map(drop)
+            });
         }
         Outcome::TimedOut => return Err(crate::lifecycle::expired(Deadline::Wall)),
     }
@@ -63,17 +65,12 @@ pub(super) fn execute(task: &OsStr, lifecycle: &Lifecycle) -> io::Result<bool> {
         &target
     };
     let accepted = grade(grading_target, git, &home, &temp, lifecycle)?;
-    lifecycle.remaining()?;
     if !accepted {
-        store.reject_judge(ATTEMPT).map_err(io::Error::other)?;
-        return Ok(false);
+        return lifecycle.record_failure(Decision::JudgeRejected, || store.reject_judge(ATTEMPT));
     }
-    publish(
-        &mut store,
-        &reservation.epoch,
-        &grading_target.revision,
-        lifecycle,
-    )
+    lifecycle.remaining()?;
+    let revision = &grading_target.revision;
+    publish(&mut store, &reservation.epoch, revision, lifecycle)
 }
 
 fn publish(
@@ -88,9 +85,11 @@ fn publish(
         .propose(ATTEMPT, epoch, revision)
         .map_err(io::Error::other)?;
     let confirmed = lifecycle.confirm()?;
+    lifecycle.barrier("decided")?;
     store
         .attest(proposal, ATTEMPT, epoch, confirmed, deadline)
         .map_err(io::Error::other)?;
+    lifecycle.barrier("attested")?;
     Ok(true)
 }
 

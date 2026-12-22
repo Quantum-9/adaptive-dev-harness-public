@@ -105,6 +105,7 @@ name = "harness"
 version = "0.0.0"
 dependencies = [
  "harness-os",
+ "proptest",
  "rusqlite",
 ]
 
