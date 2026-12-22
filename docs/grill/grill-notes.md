@@ -182,3 +182,47 @@ Two limits are accepted for offline M0 only.
 - **Windows descendants after a controller crash** — Windows kills the Job on last handle close, but restart cannot prove all descendants gone. Restart still refuses dispatch. Close this gap before any real agent on Windows.
 
 Neither exception permits false success or a second dispatch. Keep all other evidence, severity and acceptance gates unchanged.
+
+## Offline M0 candidate
+
+The stub description above records the earlier snapshot. The public candidate
+covers one offline slice with an inert Engine. [ADR 0018](../adr/0018-self-contained-acceptance.md)
+supersedes pre-Nextest fixture preparation and handoff. Linux and Windows
+require supervised dispatch evidence. macOS requires pinned refusal.
+Publication confers no acceptance, merge approval or gate waiver.
+
+### M0 adapter scope
+
+On 2026-12-21 the owner superseded the earlier adapter deferral. Both real
+Claude Code and Codex are required later in M0, outside this fixture slice.
+
+### Round 40
+
+Bootstrap steps 6–9 require a real CLI acceptance test with a stub Engine
+first, then successive reviewed slices for the CLI, worktree, supervision,
+gate, SQLite and Windows Job Objects. Require checks across Linux, Windows
+and macOS, audit protected paths, skips and test counts, then run one real
+task on the Harness itself before stage0. Owner promotion remains required.
+
+Round 61 cites rounds 33–36 for done and testing, and Round 43 for
+idempotent, resumable task steps.
+
+### Round 62
+
+[ADR 0003](../adr/0003-setup-auto-install-fence.md) requires setup to disable
+implicit toolchain installation before any command runs.
+
+### Round 63
+
+[ADR 0004](../adr/0004-gate-fixture-startup.md) isolates the gate fixture
+from inherited Git settings while retaining fixture-selected indexes.
+
+### Round 64
+
+[ADR 0005](../adr/0005-setup-fixture-git-isolation.md) covers setup fixture
+isolation and opt-in startup verification.
+
+### Round 65
+
+[ADR 0006](../adr/0006-rust-test-scratch-ownership.md) requires exclusive
+acquisition before Rust test fixtures may clean up scratch trees.

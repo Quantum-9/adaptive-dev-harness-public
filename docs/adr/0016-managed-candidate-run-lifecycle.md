@@ -2,7 +2,7 @@
 
 ## Decision
 
-For the disposable M0 proof, the controller captures the exact allowed inert
+For the offline M0 proof, the controller captures the exact allowed inert
 engine edit from its managed worktree. It admits only the pinned, bounded
 fixture edit and checks the surrounding inventory before replay. The Judge
 receives an independent, detached Git replay of the captured bytes and their
@@ -24,6 +24,7 @@ archives and index, not an extracted source cache.
 This covers the controlled offline candidate edit and managed process trees.
 The admission, replay and terminal SQLite operations are checked at boundaries;
 uninterruptible controller-local I/O is not proven to obey a hard deadline.
-It does not establish general untrusted-candidate promotion or hosted CI, and
-does not accept the deferred Round 40 Claude Code adapter. Existing
-authoritative documentation and online checks remain unchanged.
+[ADR 0017](0017-whole-run-deadline.md) extends the deadline to blocking I/O.
+This proof covers neither general untrusted-candidate promotion nor hosted CI.
+The [real M0 adapters](../grill/grill-notes.md#m0-adapter-scope) require separate evidence.
+Existing authoritative documentation and online checks remain unchanged.

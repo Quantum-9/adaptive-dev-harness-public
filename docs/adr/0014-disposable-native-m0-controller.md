@@ -1,6 +1,6 @@
 # ADR 0014: Native Windows pinned M0 fixture admission
 
-Status: Disposable offline candidate only. The live specification, normal CI,
+Status: Offline M0 candidate. The live specification, normal CI,
 branch protection, and M0 approval gate remain unchanged.
 
 ## Decision
@@ -48,5 +48,5 @@ timeouts, or full production graceful-interrupt behavior.
 
 The independent admission, timeout and crash/restart oracles exercise the
 actual Windows controller with offline, inert inputs. They do not substitute
-for Linux offline CI or owner approval. Round 40's real Claude adapter proof
-remains deferred to M2/M3.
+for Linux offline CI or owner approval.
+See the updated [M0 adapter scope](../grill/grill-notes.md#m0-adapter-scope).

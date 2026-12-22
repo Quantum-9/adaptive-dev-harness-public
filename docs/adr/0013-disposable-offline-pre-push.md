@@ -1,6 +1,6 @@
 # ADR 0013: Pinned RustSec for the disposable offline hook proof only
 
-Status: Explicit owner approval, 2026-12-21. Disposable clone only.
+Status: The 2026-12-21 approval covered one disposable proof clone.
 This is not permission to change the live checkout, existing docs, the
 ordinary hook gate, GitHub, or M0 acceptance.
 
