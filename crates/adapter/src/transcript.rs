@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 const LINE_LIMIT: usize = 16 * 1024 * 1024;
 const REASON_LIMIT: usize = 500;
 
+#[derive(Clone)]
 enum Cause {
     Failed(String),
     Unreadable,
@@ -157,9 +158,11 @@ impl<'a> Transcript<'a> {
         }
         self.state.events.push(Event::Activity);
         let session = self.state.session.clone();
+        let cause = self.state.cause.clone();
         let usage = self.state.usage;
         self.adapter.read(&line, &mut self.state).inspect_err(|_| {
             self.state.session = session;
+            self.state.cause = cause;
             self.state.usage = usage;
         })
     }
