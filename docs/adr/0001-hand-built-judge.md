@@ -2,7 +2,7 @@
 
 Date: 2026-12-10
 Status: Accepted
-Extended by: ADR-0002 (second supervised Judge session)
+Extended by: ADR-0002 (second supervised Judge session), ADR-0028 (every check holds on one machine)
 
 Scope: The whole Judge bootstrap through the step 24 merge ([rounds 54–59](../grill/grill-notes.md#round-54-judge-session-pre-flight-2026-12-10-fresh-eyes-grill-before-bootstrap-step-1)), including [CI's fresh Cargo and rustup homes and PATH before `just`](../../scripts/ci-env.sh) and [`multiple-versions-include-dev = true`](../../deny.toml) so duplicate crate checks cover dev dependencies.
 

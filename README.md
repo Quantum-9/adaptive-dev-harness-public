@@ -2,7 +2,7 @@
 
 A Rust project for coordinating coding agents and independently checking their work. The current snapshot contains the Judge, its tests and the design for the controller. **The Harness executable is still a stub.** This is pre-M0 development source, not a working agent service or a production release.
 
-Start with the [design decisions](docs/grill/grill-notes.md), [glossary](GLOSSARY.md) and [13 open Judge defects](docs/grill/judge-bootstrap.md#open-judge-bugs). The [Rust rules](docs/rust.md), [shell checks](docs/shell.md) and [role boundaries](docs/agent-isolation.md) describe how changes are to be evaluated.
+Start with the [design decisions](docs/grill/grill-notes.md), [glossary](GLOSSARY.md) and [13 open Judge defects](docs/grill/judge-bootstrap.md#open-judge-bugs). The [Rust rules](docs/rust.md), [shell checks](docs/shell.md) and [role boundaries](docs/agent-isolation.md) describe how changes are to be evaluated. One rule stands above them: [the Harness is the safety net and CI is a temporary stand-in](docs/adr/0028-the-harness-is-the-safety-net.md), so every check must hold on a single machine.
 
 ## Agent handoff
 
