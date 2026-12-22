@@ -63,7 +63,9 @@ switch ($Action) {
         }
     }
     'seal' {
-        foreach ($leaf in @('positive\bin\m0-fake-engine.exe', 'tools\git.exe', 'tools\harness.exe')) {
+        $leaves = @('positive\bin\m0-fake-engine.exe', 'tools\git.exe', 'tools\harness.exe')
+        if (Test-Path -LiteralPath (Join-Path $Root 'tools\rustfmt.exe')) { $leaves += 'tools\rustfmt.exe' }
+        foreach ($leaf in $leaves) {
             Set-Acl -LiteralPath (Join-Path $Root $leaf) -AclObject (New-FileAcl)
         }
     }

@@ -22,6 +22,7 @@ ORDINARY = (
     ("blocked-git", "ordinary"), ("final-write", "ordinary"), ("control", "ordinary"),
     ("engine-entry-crash", "ordinary"), ("recovery-bare-success", "synthetic-recovery"),
     ("engine-write", "ordinary"), ("judge-write", "ordinary"),
+    ("judge-abort", "ordinary"), ("judge-exit-101", "ordinary"),
 )
 GATES = {
     0: "GATE COMPLETE", 1: "GATE FAILED", 2: "GATE INVALID",
@@ -176,7 +177,7 @@ def gate_output(code):
         lines += [f"PASS {name} [{kind}]" for name, kind in ORDINARY]
         lines += [f"PASS crash-{index + 1:03} [{STAGES[index % 4]}]" for index in range(100)]
         lines.append("KILLS " + json.dumps(dict.fromkeys(STAGES, 25)))
-        lines.append("COVERED 107/107 selected fixtures passed")
+        lines.append("COVERED 109/109 selected fixtures passed")
     lines.append(GATES[code])
     return "".join(line + "\n" for line in lines)
 
