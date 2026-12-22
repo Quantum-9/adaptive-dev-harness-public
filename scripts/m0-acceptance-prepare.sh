@@ -8,22 +8,40 @@ fail() {
 	exit 1
 }
 
-cleanup() {
-	cleanup_status=$?
-	trap - EXIT
-	if ! rm -rf "$judge_root"; then
-		printf 'm0 acceptance preparation: private root cleanup failed\n' >&2
-		[ "$cleanup_status" -ne 0 ] || cleanup_status=1
-	fi
-	exit "$cleanup_status"
+[ "$#" -eq 1 ] || fail 'expected one acceptance mode'
+mode=$1
+case $mode in
+usage | refusal | positive) ;;
+*) fail 'unknown acceptance mode' ;;
+esac
+
+platform=$(uname -s)
+case $platform in
+MINGW* | MSYS* | CYGWIN*)
+	exec pwsh.exe -NoProfile -NonInteractive -File tests/proof/native/m0-acceptance-native.ps1 -Mode "$mode"
+	;;
+Linux) scratch_parent=${TMPDIR-/tmp} ;;
+Darwin) scratch_parent=${TMPDIR-$(getconf DARWIN_USER_TEMP_DIR)} ;;
+*) fail 'unsupported platform' ;;
+esac
+
+base_identity() {
+	[ -d "$base" ] && [ ! -L "$base" ] || fail 'lost private root'
+	case $platform in
+	Darwin) stat -f '%d:%i:%u:%Lp' "$base" ;;
+	Linux) stat -c '%d:%i:%u:%a' "$base" ;;
+	esac
 }
 
-native_path() {
-	if [ -n "$exe_suffix" ]; then
-		cygpath -aw "$1" || fail "cannot translate $2"
-	else
-		printf '%s\n' "$1"
+cleanup() {
+	status=$?
+	trap - EXIT
+	current=$(base_identity)
+	[ "$current" = "$identity" ] || fail 'private root changed'
+	if ! rm -rf "$base"; then
+		fail 'private root cleanup failed'
 	fi
+	exit "$status"
 }
 
 verify_scratch_parent() {
@@ -44,14 +62,12 @@ verify_scratch_parent() {
 }
 
 fixture_git() {
-	git_root=$1
-	shift
-	env -i PATH=/usr/bin:/bin LC_ALL=C HOME="$git_root/home" XDG_CONFIG_HOME="$git_root/home" TMPDIR="$git_root/tmp" \
-		GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ATTR_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 \
+	env -i PATH=/usr/bin:/bin LC_ALL=C HOME="$root/home" XDG_CONFIG_HOME="$root/home" TMPDIR="$root/tmp" \
+		GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$root/home/m0-test.gitconfig" GIT_ATTR_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 \
 		GIT_AUTHOR_NAME='Offline M0 Fixture' GIT_AUTHOR_EMAIL=fixture@example.invalid GIT_AUTHOR_DATE=2000-01-01T00:00:00Z \
 		GIT_COMMITTER_NAME='Offline M0 Fixture' GIT_COMMITTER_EMAIL=fixture@example.invalid GIT_COMMITTER_DATE=2000-01-01T00:00:00Z \
-		"$git_path" -C "$git_root/repo" -c core.hooksPath="$git_root/home/hooks" "$@" ||
-		fail "Git fixture $1 failed in ${git_root##*/}"
+		"$git_path" -C "$root/repo" -c core.hooksPath="$root/home/hooks" "$@" ||
+		fail "Git fixture $1 failed in $mode"
 }
 
 require_owned_file() {
@@ -68,143 +84,120 @@ require_absent() {
 	fi
 }
 
-require_receipt() {
+require_private_executable() {
 	require_owned_file "$1" "$2"
-	receipt_size=$(wc -c <"$1") || fail "cannot measure $2"
-	[ "$receipt_size" -eq 3 ] || fail "$2 must contain exactly ok followed by LF"
-	IFS= read -r receipt_line <"$1" || fail "cannot read $2"
-	[ "$receipt_line" = ok ] || fail "$2 must contain exactly ok followed by LF"
+	private=$(find "$1" -prune -type f -links 1 -perm 0700 -print)
+	[ "$private" = "$1" ] && [ -x "$1" ] || fail "invalid $2 permissions or link count"
 }
 
-[ "$#" -eq 0 ] || fail 'unexpected arguments'
-coordinator_names=$(awk 'BEGIN {
-	for (name in ENVIRON)
-		if (toupper(name) ~ /^(ADH_BUILD_ENGINE_PIN|ADH_M0_[A-Z0-9_]*)$/) print name
-}') || fail 'cannot identify inherited coordinator variables'
-for coordinator_name in $coordinator_names; do
-	unset "$coordinator_name"
-done
+build_tool() {
+	env -i PATH="$PATH" LC_ALL=C HOME="$HOME" TMPDIR="$base/build-tmp" \
+		CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" \
+		RUSTUP_AUTO_INSTALL=0 CARGO_NET_OFFLINE=true CARGO_BUILD_BUILD_DIR="$base/build" "$@"
+}
 
-rustc_path=$(command -v rustc) || fail 'pinned rustc is not on PATH'
-case $rustc_path in
-/*) ;;
-*) fail 'pinned rustc must resolve to an absolute tool path' ;;
-esac
-rustc_version=$("$rustc_path" -vV) || fail 'pinned rustc identity command failed'
-native_host=$(awk '
-	{ sub(/\r$/, "") }
-	$1 == "host:" {
-		if (NF != 2 || seen++) exit 2
-		host = $2
-	}
-	END { if (seen != 1) exit 2; print host }
-' <<EOF_HOST
-$rustc_version
-EOF_HOST
-) || fail 'pinned rustc did not report exactly one native host'
-case $native_host in
-'' | -* | *[!a-z0-9_-]*) fail 'pinned rustc reported an invalid native host' ;;
-esac
-
-scratch_parent=${TMPDIR:-/tmp}
-exe_suffix=
-case $native_host in
-*-pc-windows-msvc)
-	exe_suffix=.exe
-	scratch_parent=$(cygpath -au "$scratch_parent") || fail 'cannot translate the native scratch parent'
-	;;
-*-unknown-linux-gnu | *-apple-darwin) ;;
-*) fail 'unsupported native host for the offline acceptance build' ;;
-esac
+lf='
+'
+cr=$(printf '\r')
 case $scratch_parent in
+*"$lf"* | *"$cr"*) fail 'scratch parent must be one line' ;;
 /*) ;;
 *) fail 'scratch parent must be absolute' ;;
 esac
 scratch_parent=$(CDPATH='' cd -P "$scratch_parent" && pwd -P) || fail 'cannot resolve the scratch parent'
 [ "$scratch_parent" != / ] || fail 'refusing the filesystem root as scratch parent'
-[ -z "$exe_suffix" ] || fail 'native Windows scratch preflight requires verified private NTFS ACLs'
 owner_id=$(id -u) || fail 'cannot identify the scratch owner'
 verify_scratch_parent
-git_path=$(command -v git) || fail 'Git is not on the verified tool PATH'
+df -Pl "$scratch_parent" >/dev/null || fail 'scratch parent must be local'
+git_path=$(command -v git) || fail 'Git is not on PATH'
 case $git_path in
 /*) ;;
 *) fail 'Git must resolve to an absolute tool path' ;;
 esac
-judge_root=$(mktemp -d "$scratch_parent/adh-m0-acceptance.XXXXXXXX") || fail 'cannot create a private root'
-case $judge_root in
-"$scratch_parent"/adh-m0-acceptance.*) ;;
-*) fail 'mktemp returned a path outside the requested root' ;;
+[ -f "$git_path" ] && [ -x "$git_path" ] || fail 'Git executable is unavailable'
+
+random=$(od -An -N8 -tx1 /dev/urandom)
+suffix=$(printf '%s' "$random" | tr -d ' ')
+case $suffix in
+*[!0-9a-f]*) fail 'invalid scratch suffix' ;;
 esac
-[ "${judge_root%/*}" = "$scratch_parent" ] && [ -d "$judge_root" ] && [ ! -L "$judge_root" ] || fail 'invalid private root'
-private_root=$(find "$judge_root" -prune -type d -user "$owner_id" -perm 0700 -print) || fail 'cannot verify private root mode'
-[ "$private_root" = "$judge_root" ] || fail 'private root is not owned with mode 0700'
-trap cleanup EXIT
+[ "${#suffix}" -eq 16 ] || fail 'incomplete scratch suffix'
+base=$scratch_parent/adh-m0-$suffix
+mkdir -m 700 "$base" || fail 'cannot create a private root'
+trap 'rmdir "$base" || fail "cannot remove empty private root"' EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
+identity=$(base_identity)
+trap cleanup EXIT
+[ "${identity#*:*:}" = "$owner_id:700" ] || fail 'private root is not owned with mode 0700'
 
-for acceptance_case in positive usage refusal; do
-	case_root=$judge_root/$acceptance_case
-	mkdir -m 700 "$case_root" "$case_root/repo" "$case_root/home" "$case_root/home/hooks" "$case_root/tmp" ||
-		fail "cannot prepare $acceptance_case root"
-	fixture_git "$case_root" init --quiet --initial-branch=main --template=
-	[ -d "$case_root/repo/.git" ] && [ ! -L "$case_root/repo/.git" ] || fail "missing standalone $acceptance_case Git repository"
-	mkdir -m 700 "$case_root/repo/src"
-	printf 'pub fn m0_fixture() {}\n' >"$case_root/repo/src/lib.rs"
-	fixture_git "$case_root" add -- src/lib.rs
-	fixture_git "$case_root" commit --quiet --allow-empty --no-gpg-sign -m "Offline M0 $acceptance_case fixture"
-	fixture_git "$case_root" rev-parse --verify 'HEAD^{commit}' >/dev/null
-done
-positive_root=$judge_root/positive
-pinned_target=$judge_root/pinned-target
-mkdir -m 700 "$positive_root/bin" "$pinned_target" || fail 'cannot prepare private build directories'
-fake_engine=$positive_root/bin/m0-fake-engine$exe_suffix
-positive_receipt=$positive_root/task.ok
-refusal_receipt=$judge_root/refusal/refusal.ok
-fixture_source=tests/proof/m0_fake_engine.rs
-[ -f "$fixture_source" ] && [ ! -L "$fixture_source" ] && [ -s "$fixture_source" ] || fail 'fixed fake engine source is missing, linked or empty'
-native_fake_engine=$(native_path "$fake_engine" 'fixed fake engine path')
-native_git=$(native_path "$git_path" 'fixture Git path')
-native_pinned_target=$(native_path "$pinned_target" 'private Cargo target path')
-native_judge_root=$(native_path "$judge_root" 'private Judge root')
+root=$base/$mode
+mkdir -m 700 "$root" "$root/repo" "$root/home" "$root/home/hooks" "$root/tmp" "$root/repo/src"
+set -C
+: >"$root/home/m0-test.gitconfig"
+fixture_git init --quiet --initial-branch=main --template= >&2
+[ -d "$root/repo/.git" ] && [ ! -L "$root/repo/.git" ] || fail 'missing standalone Git repository'
+printf 'pub fn m0_fixture() {}\n' >"$root/repo/src/lib.rs"
+fixture_git add -- src/lib.rs >&2
+fixture_git commit --quiet --no-gpg-sign -m "Offline M0 $mode fixture" >&2
+fixture_git rev-parse --verify 'HEAD^{commit}' >/dev/null
 
-"$rustc_path" --edition=2024 --crate-name m0_fake_engine --target "$native_host" -D warnings "$fixture_source" -o "$native_fake_engine" ||
-	fail 'fixed fake engine compilation failed'
-require_owned_file "$fake_engine" 'fixed fake engine'
-[ -x "$fake_engine" ] || fail 'fixed fake engine is not executable'
+if [ "$mode" = positive ]; then
+	workspace=$(pwd -P)
+	fixture_source=tests/proof/m0_fake_engine.rs
+	source_parent=$(CDPATH='' cd -P "$workspace/tests/proof" && pwd -P)
+	[ "$source_parent" = "$workspace/tests/proof" ] || fail 'linked fake engine source directory'
+	[ -f "$fixture_source" ] && [ ! -L "$fixture_source" ] && [ -s "$fixture_source" ] || fail 'fixed fake engine source is missing, linked or empty'
+	target=$base/pinned-target
+	mkdir -m 700 "$root/bin" "$target" "$base/build" "$base/build-tmp"
+	rustc_version=$(build_tool rustc -vV)
+	native_host=$(awk '
+		$1 == "host:" {
+			if (NF != 2 || seen++) exit 2
+			host = $2
+		}
+		END { if (seen != 1) exit 2; print host }
+	' <<EOF_HOST
+$rustc_version
+EOF_HOST
+	) || fail 'pinned rustc did not report exactly one native host'
+	case $platform-$native_host in
+	Linux-x86_64-unknown-linux-gnu | Darwin-aarch64-apple-darwin) ;;
+	*) fail 'unsupported native host for the offline acceptance build' ;;
+	esac
+	toolchain=$(build_tool rustc --print sysroot)
+	case $toolchain in
+	/*) ;;
+	*) fail 'pinned Rustfmt path must be absolute' ;;
+	esac
+	formatter_parent=$(CDPATH='' cd -P "$toolchain/bin" && pwd -P)
+	formatter=$formatter_parent/rustfmt
+	[ -f "$formatter" ] && [ ! -L "$formatter" ] && [ -x "$formatter" ] ||
+		fail 'pinned Rustfmt is unavailable for the inner Judge check'
 
-toolchain=$("$rustc_path" --print sysroot) || fail 'cannot resolve the pinned Rustfmt toolchain'
-formatter=$toolchain/bin/rustfmt$exe_suffix
-[ -f "$formatter" ] && [ ! -L "$formatter" ] && [ -x "$formatter" ] ||
-	fail 'pinned Rustfmt is unavailable for the inner Judge check'
-native_formatter=$(native_path "$formatter" 'pinned inner Judge Rustfmt')
+	fake_engine=$root/bin/m0-fake-engine
+	build_tool rustc --edition=2024 --crate-name m0_fake_engine --target "$native_host" -D warnings "$fixture_source" -o "$fake_engine" >&2
+	require_private_executable "$fake_engine" 'fixed fake engine'
 
-ADH_BUILD_ENGINE_PIN=$native_fake_engine ADH_M0_BUILD_GIT=$native_git ADH_M0_BUILD_INNER_RUSTFMT=$native_formatter CARGO_NET_OFFLINE=true cargo build --locked --package harness --bin harness \
-	--target "$native_host" --target-dir "$native_pinned_target" --profile dev || fail 'pinned harness build failed'
-pinned_harness=$pinned_target/$native_host/debug/harness$exe_suffix
-require_owned_file "$pinned_harness" 'pinned harness artifact'
-[ -x "$pinned_harness" ] || fail 'pinned harness artifact is not executable'
-detached_harness=$(mktemp "${pinned_harness%/*}/.adh-m0-harness.XXXXXXXX") || fail 'cannot create detached harness file'
-cp "$pinned_harness" "$detached_harness" || fail 'cannot copy pinned harness bytes'
-chmod 700 "$detached_harness" || fail 'cannot make the detached harness executable'
-require_owned_file "$detached_harness" 'detached harness artifact'
-cmp -s "$pinned_harness" "$detached_harness" || fail 'detached harness bytes differ'
-mv -f "$detached_harness" "$pinned_harness" || fail 'cannot install the detached harness at the Cargo path'
-require_owned_file "$pinned_harness" 'pinned harness artifact'
-[ -x "$pinned_harness" ] || fail 'installed pinned harness is not executable'
-native_harness=$(native_path "$pinned_harness" 'pinned harness path')
-lf='
-'
-cr=$(printf '\r')
-case $native_harness in
-*"$lf"* | *"$cr"*) fail 'pinned harness path is not one line' ;;
-esac
-require_absent "$positive_root/pinned-harness.path" 'pinned harness descriptor'
-printf '%s\n' "$native_harness" >"$positive_root/pinned-harness.path" || fail 'cannot write pinned harness descriptor'
+	build_tool ADH_BUILD_ENGINE_PIN="$fake_engine" ADH_M0_BUILD_GIT="$git_path" ADH_M0_BUILD_INNER_RUSTFMT="$formatter" \
+		cargo build --locked --package harness --bin harness --target "$native_host" --target-dir "$target" --profile dev >&2
+	pinned_harness=$target/$native_host/debug/harness
+	require_owned_file "$pinned_harness" 'pinned harness artifact'
+	[ -x "$pinned_harness" ] || fail 'pinned harness artifact is not executable'
+	detached=$base/harness
+	require_absent "$detached" 'detached harness'
+	cat "$pinned_harness" >"$detached"
+	chmod 700 "$detached"
+	require_private_executable "$detached" 'detached harness'
+	cmp -s "$pinned_harness" "$detached" || fail 'detached harness bytes differ'
+	require_private_executable "$fake_engine" 'fixed fake engine'
+	require_absent "$root/task.witness" 'positive task witness'
+	require_absent "$root/pinned-harness.path" 'pinned harness descriptor'
+	printf '%s\n' "$detached" >"$root/pinned-harness.path"
+fi
 
-require_absent "$positive_root/task.witness" 'positive task witness'
-require_absent "$positive_receipt" 'positive terminal receipt'
-require_absent "$refusal_receipt" 'refusal terminal receipt'
-ADH_M0_JUDGE_ROOT=$native_judge_root sh scripts/gate.sh nextest || exit "$?"
-require_receipt "$positive_receipt" 'positive terminal receipt'
-require_receipt "$refusal_receipt" 'refusal terminal receipt'
+current=$(base_identity)
+[ "$current" = "$identity" ] || fail 'private root changed'
+printf '%s\n' "$base"
+trap - EXIT
