@@ -1,6 +1,6 @@
 # ADR 0017: Enforce one deadline through terminal publication
 
-Owner decision, 2026-12-21, disposable offline M0 on native Windows and Linux.
+Owner decision, 2026-12-21, for the offline M0 fixture on native Windows and Linux.
 Extends [ADR 0016](0016-managed-candidate-run-lifecycle.md) to blocking I/O.
 Keep all existing specs, Judge checks, hooks, isolation and Round 61 gates.
 

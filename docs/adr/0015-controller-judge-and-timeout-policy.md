@@ -1,6 +1,6 @@
 # ADR 0015: Seal offline controller Judge and timeout contracts
 
-Status: Owner-authorized disposable M0 candidate only. Existing authoritative
+Status: Owner authorization covered the offline M0 candidate only. Existing authoritative
 docs, normal Judge recipes, hooks, and remote CI are unchanged.
 
 ## Evaluation
@@ -17,10 +17,11 @@ offline RustSec archive and Cargo deny policy. Its acceptance runner creates
 a private replay. A sealed inner fixture uses real Rustfmt on its tracked
 one-file seed, not another full Judge. There is no run-time no-Judge switch.
 
-The full proof currently grades frozen reference worktrees; it refuses
+The original proof grades frozen reference worktrees. It refuses
 changed, dirty or mismatched references rather than claiming that an
 agent-writable Judge is trustworthy. The import and broader production
-candidate evaluation remain owner gates.
+candidate evaluation remain owner gates. [ADR 0016](0016-managed-candidate-run-lifecycle.md)
+extends grading to the captured fixture edit.
 
 ## Timeout and shutdown
 
@@ -40,8 +41,8 @@ kill-on-close. Linux checks the scoped inert process group in the disposable
 runtime. An unconfirmed result does not permit replay or ordinary success.
 
 This proof does not establish graceful interruption or event authenticity
-for the deferred real Claude adapter, nor stronger adversarial process
-isolation beyond the existing scope. Verify real native Windows and Linux
+for the [real M0 adapters](../grill/grill-notes.md#m0-adapter-scope) or
+stronger adversarial process isolation. Verify real native Windows and Linux
 inert traces, closed-review assumptions, and the unchanged offline CI and
 protected-path audit before any owner review.
 

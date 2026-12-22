@@ -10,7 +10,7 @@ The [gate test runner](../../tests/shell/gate.spec.md#test-conventions) creates 
 
 ## Decision
 
-The owner approved this boundary in Round 63, item 1 (fixture repository and index): the fixture starts without inherited Git settings, including an index chosen by the caller. A case may then select its own fixture index to test the real hook contract. Keep the [suite’s environment pass-through](../../tests/shell/shell-tests.spec.md#run) and [the gate’s hook-index exception](../../tests/shell/audit.spec.md#git-settings) intact.
+The owner approved this boundary in [Round 63](../grill/grill-notes.md#round-63), item 1 (fixture repository and index): the fixture starts without inherited Git settings, including an index chosen by the caller. A case may then select its own fixture index to test the real hook contract. Keep the [suite’s environment pass-through](../../tests/shell/shell-tests.spec.md#run) and [the gate’s hook-index exception](../../tests/shell/audit.spec.md#git-settings) intact.
 
 ## Considered options
 

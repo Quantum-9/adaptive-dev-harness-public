@@ -6,7 +6,7 @@ Extends: ADR-0001 The hand-built judge
 
 ## Context
 
-[The setup contract](../../tests/shell/setup.spec.md) requires every command to see `RUSTUP_AUTO_INSTALL=0`. An inherited `1` currently reaches a command run while setup sources a helper. The observed failure is the inherited value, not an observed toolchain installation. The owner approved supervising this narrow correction in Round 62.
+[The setup contract](../../tests/shell/setup.spec.md) requires every command to see `RUSTUP_AUTO_INSTALL=0`. An inherited `1` currently reaches a command run while setup sources a helper. The observed failure is the inherited value, not an observed toolchain installation. The owner approved supervising this narrow correction in [Round 62](../grill/grill-notes.md#round-62).
 
 ## Decision
 
