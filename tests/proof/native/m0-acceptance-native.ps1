@@ -541,9 +541,6 @@ function New-Positive([string] $Base, [string] $Root, [string] $Git, [hashtable]
     $triple = 'x86_64-pc-windows-msvc'
     $userRoot = Get-KnownFolder UserProfile
     $cache = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { "$userRoot\.cargo" }
-    # Resolve the caller's native launchers once. Do not inherit its build environment.
-    $launcher = Get-PathProgram rustc.exe
-    $cargo = Get-PathProgram cargo.exe
     $work = "$Base\build"
     foreach ($path in @("$Root\bin", $work, "$work\tmp", "$work\home", "$work\target", "$work\intermediate")) {
         [M0Scratch]::MakeDirectory($path)
@@ -572,16 +569,19 @@ function New-Positive([string] $Base, [string] $Root, [string] $Git, [hashtable]
     } elseif ([IO.Directory]::Exists("$userRoot\.rustup")) {
         $variables.RUSTUP_HOME = [M0Scratch]::Folder("$userRoot\.rustup")
     }
-    Assert-RustVersion $launcher $variables $workspace $release $triple
-    $sysroot = Get-RustSysroot $launcher $variables $workspace
-    $bin = [M0Scratch]::Folder("$sysroot\bin")
-    $rustc = [M0Scratch]::ProgramPath("$bin\rustc.exe")
+    $rustup = Get-PathProgram rustup.exe
+    $reportedRustc = Invoke-FixtureTool $rustup @('which', '--toolchain', "$release-$triple", 'rustc') $variables $workspace
+    $rustc = [M0Scratch]::ProgramPath($reportedRustc.TrimEnd([char[]]"`r`n"))
+    $bin = [IO.Path]::GetDirectoryName($rustc)
+    if ($rustc -cne "$bin\rustc.exe") { throw 'Unexpected Rust compiler path' }
+    $cargo = [M0Scratch]::ProgramPath("$bin\cargo.exe")
     $formatter = [M0Scratch]::ProgramPath("$bin\rustfmt.exe")
     $variables.RUSTC = $rustc
     $variables.PATH = "$bin;$($variables.PATH)"
     Set-NativeBuildEnvironment $variables $workspace
     Assert-RustVersion $rustc $variables $workspace $release $triple
-    if ((Get-RustSysroot $rustc $variables $workspace) -cne $sysroot) { throw 'Unexpected Rust sysroot' }
+    $sysroot = Get-RustSysroot $rustc $variables $workspace
+    if ("$sysroot\bin" -cne $bin) { throw 'Unexpected Rust sysroot' }
     Assert-RustVersion $cargo $variables $workspace $release $triple
     $compile = @('--edition=2024', '--crate-name', 'm0_fake_engine', '--target', $triple, '-D', 'warnings',
         '-C', "linker=$($variables.CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER)", $source, '-o', "$work\engine.exe")
