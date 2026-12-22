@@ -1,5 +1,5 @@
 param(
-    [Parameter(Mandatory)][ValidateSet('prepare','seal','epoch','processes')][string]$Action,
+    [Parameter(Mandatory)][ValidateSet('target','prepare','seal','epoch','processes')][string]$Action,
     [Parameter(Mandatory)][string]$Root
 )
 $ErrorActionPreference = 'Stop'
@@ -49,11 +49,15 @@ function Assert-PrivateParent([string]$Path) {
 }
 
 switch ($Action) {
+    'target' {
+        Assert-PrivateParent (Split-Path -Parent $Root)
+        New-PrivateDirectory $Root | Out-Null
+    }
     'prepare' {
         Assert-PrivateParent (Split-Path -Parent $Root)
         New-PrivateDirectory $Root | Out-Null
         foreach ($leaf in @(
-            'barrier', 'tools', 'target', 'evidence', 'positive', 'positive\repo', 'positive\repo\src',
+            'barrier', 'probe', 'tools', 'evidence', 'positive', 'positive\repo', 'positive\repo\src',
             'positive\bin', 'positive\home', 'positive\home\hooks', 'positive\tmp')) {
             New-PrivateDirectory (Join-Path $Root $leaf) | Out-Null
         }

@@ -8,6 +8,9 @@ use std::time::{Duration, Instant};
 
 const TASK: &str = "deadline check";
 const GREEN: &[u8] = b"\nconst _ADH_WORKTREE_WITNESS: bool = true;\n";
+const UNFORMATTED: &[u8] = b"\nconst _ADH_WORKTREE_WITNESS:bool=true;\n";
+const FAILURE_CODE: i32 = 7;
+const CASE: &str = env!("ADH_PROOF_CASE");
 const POSITIVE: &str = env!("ADH_PROOF_POSITIVE");
 const BARRIER: &str = env!("ADH_PROOF_BARRIER");
 const HOLD_LIMIT: Duration = Duration::from_secs(10);
@@ -37,17 +40,29 @@ fn run(positive: &Path) -> io::Result<()> {
     if env::current_dir()?.canonicalize()? != worktree {
         return Err(io::Error::other("engine is outside the managed worktree"));
     }
-    let mut candidate = OpenOptions::new()
-        .append(true)
-        .open(worktree.join("src/lib.rs"))?;
-    candidate.write_all(GREEN)?;
-    candidate.sync_all()?;
+    match CASE {
+        "engine-write" => {}
+        "judge-write" => edit(&worktree, UNFORMATTED)?,
+        _ => edit(&worktree, GREEN)?,
+    }
     let mut witness = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(positive.join("task.witness"))?;
     witness.write_all(format!("1\0{TASK}\0").as_bytes())?;
-    witness.sync_all()
+    witness.sync_all()?;
+    if CASE == "engine-write" {
+        process::exit(FAILURE_CODE);
+    }
+    Ok(())
+}
+
+fn edit(worktree: &Path, change: &[u8]) -> io::Result<()> {
+    let mut candidate = OpenOptions::new()
+        .append(true)
+        .open(worktree.join("src/lib.rs"))?;
+    candidate.write_all(change)?;
+    candidate.sync_all()
 }
 
 fn enter(barrier: &Path) -> io::Result<()> {
