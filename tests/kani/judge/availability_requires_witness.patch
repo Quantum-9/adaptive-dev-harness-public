@@ -1,0 +1,16 @@
+Rule: Without a witness the first runnable commit requires `Red:` even across a rename.
+Source: tests/shell/red-first.spec.md
+Limits: All eight combinations of new runnability, prior compilation and a base witness for an availability declaration. The input booleans describe the resolved identity. Excludes parsing, rename resolution, looking up the witness, and test execution.
+
+diff --git a/crates/judge/src/identity.rs b/crates/judge/src/identity.rs
+--- a/crates/judge/src/identity.rs
++++ b/crates/judge/src/identity.rs
+@@ -141,6 +141,6 @@
+-fn acceptable(mode: Option<Mode>, added: bool, existing: bool, witness: bool) -> bool {
++fn acceptable(mode: Option<Mode>, added: bool, existing: bool, _witness: bool) -> bool {
+     match mode {
+-        Some(Mode::Availability) => added && existing && witness,
++        Some(Mode::Availability) => added && existing,
+         Some(Mode::Control) => added && !existing,
+         Some(Mode::Red) => true,
+         None => !added,
