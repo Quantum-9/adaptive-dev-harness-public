@@ -95,6 +95,11 @@ A bug in a check is a defect, never a rule. An agent that finds one pauses the a
 Example: the audit spec once said "no finding of that kind", so an `allow` list could grow unseen. The spec line was wrong and was fixed. The gap was not renamed a limit.
 Prose: telling a bug from a limit needs judgement.
 
+### G16 Every check holds on one machine
+A check must catch what it is meant to catch on a single machine, on each supported operating system. It may not rely on CI or on another system. The Harness is the safety net, and CI only stands in for it ([ADR-0028](adr/0028-the-harness-is-the-safety-net.md)).
+Example: a planted bug that Linux catches and Windows misses still fails on Windows, because a Windows user has no Linux run.
+Prose: whether a check is complete on one machine needs judgement. The ADR lists the checks that do not comply yet.
+
 ## Reviewer rubric
 
 The reviewer sees the diff and the spec, never the author's reasoning. Checks already cover formatting, lints and tests, so the review covers only what they can't.
@@ -111,7 +116,8 @@ Signals (raise them; they don't block on their own):
 - a change without a findable why (G8, G9);
 - a fact repeated instead of pointed to (G13);
 - a "done" claim without evidence from the running program (G14);
-- a new suppression whose `Why:` doesn't justify it (G15).
+- a new suppression whose `Why:` doesn't justify it (G15);
+- a check that is complete only with CI or another system (G16).
 
 Each finding gives the rule id, the location, the concrete problem and the smallest fix. No praise, no restating what a check already enforces. Loosening a check is never a fix; it may only be proposed to the owner.
 
