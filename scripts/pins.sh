@@ -12,7 +12,7 @@ pins_fail() {
 
 pins_need_tool() {
 	case $1 in
-	rustup | just | cargo-nextest | cargo-deny | shellcheck | shfmt | actionlint | cargo-mutants) ;;
+	rustup | just | cargo-nextest | cargo-deny | shellcheck | shfmt | actionlint | cargo-mutants | kani | tlc | temurin-jre) ;;
 	*) pins_fail "$2" ;;
 	esac
 }
@@ -21,6 +21,28 @@ pins_need_triple() {
 	case $1 in
 	x86_64-unknown-linux-gnu | x86_64-pc-windows-msvc | aarch64-apple-darwin) ;;
 	*) pins_fail "$2" ;;
+	esac
+}
+
+pins_need_version() {
+	pins_number=$2
+	if [ "$1" = temurin-jre ]; then
+		case $2 in
+		*[!0-9.+]*) pins_fail "$3" ;;
+		*+*+* | *+ | *+*[!0-9]*) pins_fail "$3" ;;
+		*+*) pins_number=${2%+*} ;;
+		*) pins_fail "$3" ;;
+		esac
+		case $pins_number in
+		*.*.*.*.* | *.) pins_fail "$3" ;;
+		*.*.*.*) pins_number=${pins_number%.*} ;;
+		*) ;;
+		esac
+	fi
+	case $pins_number in
+	*[!0-9.]* | *..* | *.*.*.*) pins_fail "$3" ;;
+	[0-9]*.[0-9]*.[0-9]*) ;;
+	*) pins_fail "$3" ;;
 	esac
 }
 
@@ -45,11 +67,7 @@ EOF
 		[ -n "$pins_sha256" ] && [ -z "$pins_rest" ] || pins_fail "$pins_where: expected 4 fields"
 		pins_need_tool "$pins_tool" "$pins_where: unknown tool '$pins_tool'"
 		pins_need_triple "$pins_triple" "$pins_where: unknown triple '$pins_triple'"
-		case $pins_version in
-		*[!0-9.]* | *..* | *.*.*.*) pins_fail "$pins_where: bad version '$pins_version'" ;;
-		[0-9]*.[0-9]*.[0-9]*) ;;
-		*) pins_fail "$pins_where: bad version '$pins_version'" ;;
-		esac
+		pins_need_version "$pins_tool" "$pins_version" "$pins_where: bad version '$pins_version'"
 		case $pins_sha256 in
 		*[!0-9a-f]*) pins_fail "$pins_where: bad sha256" ;;
 		*) [ "${#pins_sha256}" -eq 64 ] || pins_fail "$pins_where: bad sha256" ;;

@@ -15,6 +15,7 @@ Run `sh scripts/setup.sh` at the repository root with network access. Add the pr
 | `just check` | The lint checks, with cargo-deny before compilation and nextest after Clippy | [pre-push](../.githooks/pre-push) |
 | `just ci` | The full gate, then `just shell-tests` and `just proofs` | [CI](../.github/workflows/ci.yml) on PRs and pushes to main |
 | `just no-skips` | Reads the shell test logs and fails for skips or unreadable logs | Linux and macOS after CI. Windows cannot reproduce some permission and filename cases. |
+| `just kani`, `just tla` | The [proofs and the model](../tests/shell/proof-tools.spec.md), each with a planted bug that it must catch | `just tla`: Linux, Windows and macOS. `just kani`: Linux and macOS. CI runs `just kani` on Linux. |
 | `just deny` | The supply-chain check alone | Scheduled CI on main |
 
 The [justfile](../justfile) defines the order. [gate.sh](../scripts/gate.sh) owns the commands and writes a log per check under `target/gate/`. A failed check names the log and shows its tail. Test-file lint reports only a count to the implementer. Only a Tester reads the detailed test-lint logs. [shell-tests.sh](../scripts/shell-tests.sh) keeps suite logs under `target/shell/` and runs every suite even after a failure.

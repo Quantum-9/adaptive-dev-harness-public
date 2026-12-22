@@ -141,3 +141,21 @@ jobs:
       - name: Mutation testing
         if: ${{ !cancelled() }}
         run: just mutants "$BASE"
+
+  kani:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Fresh install folders
+        run: sh scripts/ci-env.sh
+      - name: Setup
+        run: sh scripts/setup.sh
+      - name: Proof tool tests
+        run: just shell-case proof_tools
+      - name: Kani proofs and their planted bugs
+        if: ${{ !cancelled() }}
+        run: just kani

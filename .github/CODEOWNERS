@@ -6,6 +6,8 @@
 /tests/shell/ @Quantum-9
 /tests/proof/ @Quantum-9
 /tests/fitness/ @Quantum-9
+/tests/kani/ @Quantum-9
+/tests/tla/ @Quantum-9
 /crates/fitness/ @Quantum-9
 /crates/judge/ @Quantum-9
 /justfile @Quantum-9
