@@ -1,4 +1,4 @@
-use super::{Decision, EVIDENCE, HoldReason, Lifecycle, POLL, State};
+use super::{Decision, EVIDENCE, FailureWrite, Lifecycle, POLL, State};
 use crate::timeout_policy::Deadline;
 use std::fs::{self, File};
 use std::io::{self, Write};
@@ -32,7 +32,7 @@ pub(crate) fn enabled(root: &Path) -> io::Result<bool> {
     Ok(true)
 }
 
-fn publish(name: &str, line: &str, pause: bool) -> io::Result<()> {
+fn publish(name: &str, line: &str) -> io::Result<()> {
     let Some(path) = directory() else {
         return Ok(());
     };
@@ -44,10 +44,16 @@ fn publish(name: &str, line: &str, pause: bool) -> io::Result<()> {
     let mut file = File::create_new(&temporary)?;
     writeln!(file, "{line}")?;
     drop(file);
-    fs::rename(temporary, marker)?;
-    if pause && path.join(format!("pause-{name}")).try_exists()? {
+    fs::rename(temporary, marker)
+}
+
+fn pause(path: &Path, name: &str, end: Option<Instant>) -> io::Result<()> {
+    if path.join(format!("pause-{name}")).try_exists()? {
         let release = path.join(format!("release-{name}"));
         for _ in 0..EVIDENCE.as_millis() / POLL.as_millis() {
+            if end.is_some_and(|deadline| Instant::now() >= deadline) {
+                break;
+            }
             if release.try_exists()? {
                 return Ok(());
             }
@@ -64,13 +70,7 @@ impl State {
             let elapsed = confirmed.duration_since(start).as_nanos();
             return Decision::Timely(u64::try_from(elapsed).unwrap_or(u64::MAX));
         }
-        match self.failure {
-            None => Decision::Pending,
-            Some(HoldReason::WallTimeout) => Decision::Expired(Deadline::Wall),
-            Some(HoldReason::CommandTimeout) => Decision::Expired(Deadline::Command),
-            Some(HoldReason::InactivityTimeout) => Decision::Expired(Deadline::Inactivity),
-            Some(HoldReason::Indeterminate) => Decision::Indeterminate,
-        }
+        self.failure.unwrap_or(Decision::Pending)
     }
 
     fn line(&self, start: Instant, now: Instant) -> String {
@@ -87,6 +87,9 @@ impl Lifecycle {
         write: impl FnOnce() -> rusqlite::Result<()>,
     ) -> io::Result<bool> {
         self.before_write(cause)?;
+        if cause == Decision::EngineExit(0) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
         let result = write();
         self.write_returned();
         result.map_err(io::Error::other)?;
@@ -97,12 +100,37 @@ impl Lifecycle {
         let mut state = self.state();
         let now = state.now();
         state.remaining(now)?;
-        state.writing.get_or_insert(cause);
+        match cause {
+            Decision::EngineExit(0) => return Ok(()),
+            Decision::EngineExit(_) | Decision::JudgeRejected => (),
+            Decision::Expired(_)
+            | Decision::Timely(_)
+            | Decision::Pending
+            | Decision::Indeterminate => {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+        }
+        // Resolve the cause and start its single evidence budget in the same
+        // critical section. Only the write may continue past the run deadline.
+        state.failure = Some(cause);
+        state.writing = Some(FailureWrite {
+            end: now
+                .checked_add(EVIDENCE)
+                .ok_or(io::ErrorKind::InvalidInput)?,
+            delayed_reported: false,
+        });
         Ok(())
     }
 
+    pub(crate) fn failure_deadline(&self) -> Option<Instant> {
+        self.state().writing.as_ref().map(|write| write.end)
+    }
+
     pub(super) fn write_returned(&self) -> bool {
-        self.state().writing.take().is_some()
+        let mut state = self.state();
+        let now = state.now();
+        state.resolve_due(now);
+        state.writing.take().is_some()
     }
 
     pub(super) fn poll(&self) -> io::Result<Duration> {
@@ -110,9 +138,13 @@ impl Lifecycle {
         let now = state.now();
         let wait = state.allowance(now);
         if now >= state.wall.0 && directory().is_some() {
-            let name = if state.writing.is_some() {
+            let name = if let Some(write) = &mut state.writing
+                && !write.delayed_reported
+            {
+                write.delayed_reported = true;
                 "write-delayed"
-            } else if state.proposal_busy && matches!(state.failure, Some(HoldReason::WallTimeout))
+            } else if state.proposal_busy
+                && state.failure == Some(Decision::Expired(Deadline::Wall))
             {
                 state.proposal_busy = false;
                 "wall-expired"
@@ -121,22 +153,25 @@ impl Lifecycle {
             };
             let line = state.line(self.started, now);
             drop(state);
-            publish(name, &line, false)?;
+            publish(name, &line)?;
         }
         Ok(wait)
     }
 
     pub(crate) fn barrier(&self, name: &str) -> io::Result<()> {
-        if directory().is_none() {
+        let Some(path) = directory() else {
             return Ok(());
-        }
+        };
         if name == "proposal-returned" {
-            return publish(name, name, true);
+            publish(name, name)?;
+            return pause(path, name, None);
         }
         let state = self.state();
         let line = state.line(self.started, state.now());
+        let end = state.writing.as_ref().map(|write| write.end);
         drop(state);
-        publish(name, &line, true)
+        publish(name, &line)?;
+        pause(path, name, end)
     }
 
     pub(crate) fn proposal_wait(&self, busy: bool) -> io::Result<()> {
@@ -149,7 +184,7 @@ impl Lifecycle {
         } else {
             "proposal-acquired"
         };
-        publish(name, &line, false)
+        publish(name, &line)
     }
 
     pub(crate) fn proposal_error(&self, busy: bool) -> io::Result<()> {
@@ -159,11 +194,11 @@ impl Lifecycle {
             && busy
             && now >= state.wall.0
             && state.remaining(now).is_err()
-            && matches!(state.failure, Some(HoldReason::WallTimeout))
+            && state.failure == Some(Decision::Expired(Deadline::Wall))
         {
             let line = state.line(self.started, now);
             drop(state);
-            publish("wall-expired", &line, false)?;
+            publish("wall-expired", &line)?;
         }
         Ok(())
     }

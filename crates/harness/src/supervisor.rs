@@ -53,6 +53,11 @@ impl Clock {
     }
 }
 
+struct FailureWrite {
+    end: Instant,
+    delayed_reported: bool,
+}
+
 pub(super) struct State {
     pub(super) wall: (Instant, Deadline),
     pub(super) limit: (Instant, Deadline),
@@ -60,8 +65,8 @@ pub(super) struct State {
     pub(super) launching: bool,
     pub(super) claim: Option<Arc<Reservation>>,
     pub(super) decision: Option<Instant>,
-    failure: Option<HoldReason>,
-    writing: Option<Decision>,
+    failure: Option<Decision>,
+    writing: Option<FailureWrite>,
     proposal_busy: bool,
     pub(super) clock: Clock,
 }
@@ -87,15 +92,18 @@ impl State {
         self.clock.now()
     }
 
+    fn resolve_due(&mut self, now: Instant) {
+        if self.decision.is_none() && self.failure.is_none() && now >= self.limit.0 {
+            self.failure = Some(Decision::Expired(self.limit.1));
+        }
+    }
+
     pub(super) fn remaining(&mut self, now: Instant) -> io::Result<Duration> {
-        if self.decision.is_some() {
-            return Err(io::ErrorKind::InvalidData.into());
+        self.resolve_due(now);
+        if let Some(Decision::Expired(reason)) = self.failure {
+            return Err(lifecycle::expired(reason));
         }
-        if now >= self.limit.0 {
-            self.failure.get_or_insert_with(|| timeout(self.limit.1));
-            return Err(lifecycle::expired(self.limit.1));
-        }
-        if self.failure.is_some() {
+        if self.decision.is_some() || self.failure.is_some() {
             return Err(io::ErrorKind::InvalidData.into());
         }
         Ok(self.limit.0.duration_since(now))
@@ -106,7 +114,7 @@ impl State {
             self.failure = Some(
                 error
                     .and_then(lifecycle::reason)
-                    .map_or(HoldReason::Indeterminate, timeout),
+                    .map_or(Decision::Indeterminate, Decision::Expired),
             );
         }
     }
@@ -114,6 +122,8 @@ impl State {
     fn allowance(&mut self, now: Instant) -> Duration {
         if let Some(decision) = self.decision {
             EVIDENCE.saturating_sub(now.duration_since(decision))
+        } else if let Some(write) = &self.writing {
+            write.end.saturating_duration_since(now)
         } else {
             self.remaining(now).unwrap_or_default()
         }
@@ -187,6 +197,23 @@ impl Family {
     }
 }
 
+fn supervise(
+    run: &Lifecycle,
+    receive: &mpsc::Receiver<io::Result<bool>>,
+) -> Option<io::Result<bool>> {
+    loop {
+        let wait = run.poll().ok()?;
+        if wait.is_zero() {
+            return None;
+        }
+        match receive.recv_timeout(wait.min(POLL)) {
+            Ok(result) => return Some(result),
+            Err(mpsc::RecvTimeoutError::Timeout) => (),
+            Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+        }
+    }
+}
+
 pub(super) fn run(task: std::ffi::OsString) -> io::Result<bool> {
     let run = Lifecycle::begin()?;
     let worker = run.clone();
@@ -202,28 +229,18 @@ pub(super) fn run(task: std::ffi::OsString) -> io::Result<bool> {
         let _release = released.recv_timeout(shutdown);
         delivery
     })?;
-    let result = loop {
-        let wait = match run.poll() {
-            Ok(wait) => wait,
-            Err(error) => break Err(error),
-        };
-        if wait.is_zero() {
-            break Err(io::ErrorKind::TimedOut.into());
-        }
-        match receive.recv_timeout(wait.min(POLL)) {
-            Ok(result) => break result,
-            Err(mpsc::RecvTimeoutError::Timeout) => (),
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                break Err(io::ErrorKind::BrokenPipe.into());
-            }
-        }
-    };
+    let result = supervise(&run, &receive);
+    let outstanding = result.is_none().then_some(receive);
     let (claim, reason, success) = {
         let mut state = run.state();
         let now = state.now();
         let allowed = !state.allowance(now).is_zero();
-        let reason = state.failure.unwrap_or(HoldReason::Indeterminate);
-        let success = allowed && state.decision.is_some() && matches!(result, Ok(true));
+        let reason = if let Some(Decision::Expired(limit)) = state.failure {
+            timeout(limit)
+        } else {
+            HoldReason::Indeterminate
+        };
+        let success = allowed && state.decision.is_some() && matches!(result, Some(Ok(true)));
         (state.claim.take(), reason, success)
     };
     let wait = if run.state().decision.is_some() {
@@ -233,7 +250,7 @@ pub(super) fn run(task: std::ffi::OsString) -> io::Result<bool> {
     };
     let (tx, rx) = mpsc::channel();
     thread::Builder::new().spawn(move || {
-        let outcome = cleanup(&run, claim, reason, success);
+        let outcome = cleanup(&run, claim, reason, success, outstanding);
         tx.send(outcome)
     })?;
     let outcome = rx.recv_timeout(wait).map_err(io::Error::other)?;
@@ -246,6 +263,7 @@ fn cleanup(
     claim: Option<Arc<Reservation>>,
     reason: HoldReason,
     success: bool,
+    outstanding: Option<mpsc::Receiver<io::Result<bool>>>,
 ) -> io::Result<bool> {
     let start = Instant::now();
     while run.state().launching {
@@ -259,6 +277,16 @@ fn cleanup(
         family.shutdown(run.policy.grace)?;
     }
     if !success && let Some(reservation) = claim {
+        // execute drops the store before sending its result. A late result
+        // proves writer quiescence only; it cannot change the decision.
+        if let Some(worker) = outstanding
+            && matches!(
+                worker.recv_timeout(EVIDENCE),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            )
+        {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
         reservation.recover(reason)?;
     }
     Ok(success)
