@@ -89,3 +89,7 @@ fn verdict(status: ExitStatus, log: &Path) -> io::Result<bool> {
         "reference Judge did not return a conclusive verdict",
     ))
 }
+
+#[cfg(test)]
+#[path = "reference_judge_tests.rs"]
+mod tests;

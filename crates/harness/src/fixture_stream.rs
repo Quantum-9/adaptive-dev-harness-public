@@ -124,3 +124,7 @@ pub(super) fn monitor(
         std::thread::sleep(Duration::from_millis(10));
     }
 }
+
+#[cfg(test)]
+#[path = "fixture_stream_tests.rs"]
+mod tests;
