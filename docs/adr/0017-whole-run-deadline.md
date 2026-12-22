@@ -255,3 +255,43 @@ storage. Each must refuse exactly as above without another dispatch. First
 recovery adds only `(offline-m0, indeterminate)` to an unresolved claim.
 Preserve attested success unchanged. Second recovery changes nothing.
 No restart may infer a decision or accept success without durable timing.
+
+## Normal CI and local replay
+
+In the existing GitHub Actions `ci` matrix job add one required step after
+`just ci` with `if: github.event_name != 'schedule' && (runner.os == 'Linux' || runner.os == 'Windows')`
+and `run: just deadline`. Run on every PR and push to main. Keep macOS on
+ordinary refusal coverage only and schedules on `just deny`. Preserve the
+other 11 gates, job names, required checks, matrix and both CI recipes.
+
+From the checkout root after setup, run `just ci` then `just deadline` on
+Linux or native Windows. Under G12 the no-argument `deadline` recipe makes
+one call to `tests/proof/deadline/ci.py` with installed Python 3. This
+test-only launcher provisions inputs and invokes the existing driver once
+with the same interpreter and exactly these arguments in order.
+
+```text
+tests/proof/deadline/run.py --workspace ROOT --scratch PRIVATE --rustc RUSTC --rustfmt RUSTFMT --cargo CARGO --git GIT
+```
+
+Append `--pwsh PWSH` on Windows only. Pass absolute native paths as separate
+arguments. Use the checkout root, its pinned Rust toolchain binaries, real
+Git and native PowerShell 7. On Windows provision the installed matching
+MSVC linker and SDK for builds. Use the existing offline Cargo cache.
+Add no libraries, downloads, services or actions.
+
+Exclusively create fresh canonical scratch outside the checkout under
+runner temp or local temporary storage. Require owned mode 0700 on Linux
+and fixed NTFS without reparse ancestors and a protected owner-only ACL
+on Windows, as required by `windows-fixture.ps1`. Never change the parent.
+Fail on provisioning errors. Forward output and propagate the driver exit
+status, including 1, 2 and 3. No `--case`, `--crash-count`, retries, skips
+or relaxed assertions. Require `GATE COMPLETE` and at least 100 confirmed
+kills across all four barriers **per OS**.
+
+Before wiring, show a red orchestration test for the missing normal CI
+invocation. Check the actual workflow step, event and OS selection and run
+the real recipe and launcher in an isolated copy with a recording driver.
+Assert one exact invocation, private scratch, native tools, success and
+nonzero propagation, and no launch on setup failure. Require separate
+full hosted Linux and native Windows runs for acceptance.
