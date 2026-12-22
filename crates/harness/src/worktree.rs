@@ -689,3 +689,7 @@ fn commit_witness(
     git.clean(path)?;
     Ok(revision)
 }
+
+#[cfg(test)]
+#[path = "worktree_tests.rs"]
+pub(crate) mod tests;

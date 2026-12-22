@@ -202,3 +202,7 @@ impl Lifecycle {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "observation_tests.rs"]
+mod tests;
