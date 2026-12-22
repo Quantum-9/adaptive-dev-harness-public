@@ -131,6 +131,9 @@ The stub description above records the earlier snapshot. The public candidate
 covers one offline slice with an inert Engine. [ADR 0018](../adr/0018-self-contained-acceptance.md)
 supersedes pre-Nextest fixture preparation and handoff. Linux and Windows
 require supervised dispatch evidence. macOS requires pinned refusal.
+On 2026-12-22 the owner put macOS support back into M0.
+[ADR 0023](../adr/0023-macos-m0-controller.md) proposes the design that replaces the
+refusal and still needs the owner's approval.
 Publication confers no acceptance, merge approval or gate waiver.
 
 ### M0 adapter scope

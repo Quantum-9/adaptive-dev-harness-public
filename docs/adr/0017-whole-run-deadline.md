@@ -3,6 +3,8 @@
 Owner decision, 2026-12-21, for the offline M0 fixture on native Windows and Linux.
 Extends [ADR 0016](0016-managed-candidate-run-lifecycle.md) to blocking I/O.
 Keep all existing specs, Judge checks, hooks, isolation and Round 61 gates.
+[ADR 0023](0023-macos-m0-controller.md) proposes to extend this contract to macOS. It
+needs the owner's approval.
 
 ## Decision
 

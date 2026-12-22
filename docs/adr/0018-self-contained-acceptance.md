@@ -3,6 +3,8 @@
 Owner decision for the offline M0 candidate. Supersedes the preparation order and fixture
 handoff in [ADR 0008](0008-offline-m0-dual-acceptance.md). Keep the production
 CLI, controller, Judge policy, hooks and isolation intact.
+[ADR 0023](0023-macos-m0-controller.md) proposes to replace the macOS rules below. It
+needs the owner's approval.
 
 ## Entry points
 
