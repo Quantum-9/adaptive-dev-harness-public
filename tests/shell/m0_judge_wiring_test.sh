@@ -129,7 +129,7 @@ git_pin=${ADH_M0_BUILD_GIT-}
 inner_pin=${ADH_M0_BUILD_INNER_RUSTFMT-}
 epoch_pin=${ADH_M0_BUILD_NATIVE_EPOCH-}
 receipts=${ADH_M0_RECEIPTS-}
-case "$tool" in cargo | rustc) phase=$tool:${1-} ;; *) phase=$tool ;; esac
+case "$tool" in cargo | rustc | rustup) phase=$tool:${1-} ;; *) phase=$tool ;; esac
 printf '%s\n' "$phase" >>"$base/order"
 if [ -n "$pin$git_pin$inner_pin$epoch_pin" ] && [ "$phase" != cargo:build ]; then printf '%s\n' "$phase" >>"$base/leaked-pin"; fi
 if [ -n "$receipts" ] && [ "$phase" != cargo:nextest ]; then printf '%s\n' "$phase" >>"$base/leaked-root"; fi
@@ -273,7 +273,21 @@ publish() {
 	printf '%s\n' "$1" >>"$base/published"
 }
 
+if [ "$windows" = yes ]; then
+	case "$phase" in
+	rustc:* | cargo:-vV | cargo:build)
+		own=$(CDPATH='' cd "${0%/*}" && pwd -P)
+		[ "$own" = "$base/toolchain/bin" ] || refuse "ran the $tool on PATH, not the pinned toolchain's own"
+		;;
+	esac
+fi
+
 case "$phase" in
+rustup:which)
+	release=$(awk '$1 == "release:" { sub(/\r$/, "", $2); print $2 }' "$base/rustc-version")
+	[ "$*" = "which --toolchain $release-$host rustc" ] || refuse 'unexpected rustup query'
+	native_path "$base/toolchain/bin/rustc.exe"
+	;;
 rustc:-vV | cargo:-vV)
 	[ "$#" -eq 1 ] || refuse 'unexpected version query'
 	cat "$base/$tool-version"
@@ -433,6 +447,7 @@ RECORDER
 	for tool in cargo rustc; do
 		plant_recorder "$case_dir/toolchain/bin/$tool"
 	done
+	if [ "$windows" = yes ]; then plant_recorder "$case_dir/cargo/bin/rustup"; fi
 }
 
 plant_recorder() {

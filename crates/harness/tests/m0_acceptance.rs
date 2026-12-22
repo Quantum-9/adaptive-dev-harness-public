@@ -198,6 +198,36 @@ fn run_refuses_a_valid_task_without_an_engine_pin() -> io::Result<()> {
     fixture.complete()
 }
 
+#[cfg(windows)]
+#[test]
+fn preparation_uses_the_pinned_toolchain_when_path_names_other_programs() -> io::Result<()> {
+    let leaf = format!("adh-other-programs-{}", std::process::id());
+    let programs = env::temp_dir().join(&leaf);
+    let mut planted = Base {
+        path: env::temp_dir().canonicalize()?.join(leaf),
+        owned: false,
+    };
+    fs::create_dir(&planted.path)?;
+    planted.owned = true;
+    for name in ["cargo.exe", "rustc.exe"] {
+        let program = programs.join(name);
+        fs::copy(env!("CARGO_BIN_EXE_harness"), &program)?;
+        let version = Command::new(&program).arg("-vV").output()?;
+        assert!(
+            !version.status.success(),
+            "fixture: {name} on PATH must not be a Rust tool"
+        );
+    }
+
+    let mut base = Base::prepare(Mode::Positive, Some(&programs))?;
+    let root = base.path.join(Mode::Positive.directory());
+    require_seed(&base.path, &root, Mode::Positive)?;
+    pinned_executable(&root.join("bin/m0-fake-engine.exe"))?;
+    pinned_harness(&base.path, &root)?;
+    base.remove()?;
+    planted.remove()
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Positive,
@@ -229,7 +259,7 @@ struct Base {
 }
 
 impl Base {
-    fn prepare(mode: Mode) -> io::Result<Self> {
+    fn prepare(mode: Mode, first_on_path: Option<&Path>) -> io::Result<Self> {
         let package = env::var_os("CARGO_MANIFEST_DIR")
             .map(PathBuf::from)
             .ok_or_else(|| invalid_fixture("runtime CARGO_MANIFEST_DIR is not set"))?;
@@ -251,6 +281,12 @@ impl Base {
             "ADH_M0_BUILD_NATIVE_EPOCH",
         ] {
             command.env_remove(name);
+        }
+        if let Some(programs) = first_on_path {
+            let inherited = env::var_os("PATH").unwrap_or_default();
+            let entries =
+                std::iter::once(programs.to_path_buf()).chain(env::split_paths(&inherited));
+            command.env("PATH", env::join_paths(entries).map_err(io::Error::other)?);
         }
         let output = command.output().map_err(|error| {
             io::Error::new(
@@ -335,7 +371,7 @@ impl Fixture {
                 "normal acceptance suite was compiled with an Engine pin",
             ));
         }
-        let base = Base::prepare(mode)?;
+        let base = Base::prepare(mode, None)?;
         let root = base.path.join(mode.directory());
         require_seed(&base.path, &root, mode)?;
         let harness = match mode {
