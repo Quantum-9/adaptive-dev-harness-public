@@ -18,16 +18,30 @@ pub enum Mode {
 
 pub type Selections = BTreeMap<String, Mode>;
 
+fn valid_field(field: &str) -> bool {
+    !field.is_empty()
+        && field
+            .chars()
+            .all(|c| c.is_alphanumeric() || "_-.:#".contains(c))
+}
+
+fn valid_component(component: &str) -> bool {
+    !component.is_empty()
+        && !component.starts_with('-')
+        && component
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
 fn valid(pair: &str) -> bool {
     let Some((id, name)) = pair.split_once(' ') else {
         return false;
     };
-    !id.is_empty()
-        && !name.is_empty()
-        && [id, name].iter().all(|s| {
-            s.chars()
-                .all(|c| c.is_alphanumeric() || "_-.:#".contains(c))
-        })
+    valid_field(name)
+        && match id.split_once("::bin/") {
+            Some((package, target)) => valid_component(package) && valid_component(target),
+            None => valid_field(id),
+        }
 }
 
 fn explained(text: &str) -> Option<&str> {
