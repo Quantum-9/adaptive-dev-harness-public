@@ -83,7 +83,14 @@ fn obey(prompt: &str, marker: &Path) -> Result<u8> {
 }
 
 fn options() -> Result<Option<Options>> {
-    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    let arguments = std::env::args_os()
+        .skip(1)
+        .map(|argument| {
+            argument
+                .into_string()
+                .map_err(|_| "an argument is not UTF-8")
+        })
+        .collect::<std::result::Result<Vec<String>, _>>()?;
     if let [only] = arguments.as_slice() {
         if only == "--version" {
             print(concat!("fake-engine ", env!("CARGO_PKG_VERSION")))?;
@@ -126,9 +133,9 @@ fn run() -> Result<u8> {
 fn main() -> ExitCode {
     match run() {
         Ok(code) => ExitCode::from(code),
-        Err(error) => match writeln!(io::stderr().lock(), "fake-engine: {error}") {
-            Ok(()) => ExitCode::from(2),
-            Err(_) => ExitCode::FAILURE,
-        },
+        Err(error) => {
+            drop(writeln!(io::stderr().lock(), "fake-engine: {error}"));
+            ExitCode::from(2)
+        }
     }
 }
