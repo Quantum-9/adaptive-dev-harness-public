@@ -69,6 +69,25 @@ pub(super) enum Event {
     Activity,
 }
 
+pub(super) fn earliest<T: Copy + Ord>(
+    wall: T,
+    command: Option<T>,
+    inactivity: Option<T>,
+) -> (T, Deadline) {
+    let mut next = (wall, Deadline::Wall);
+    if let Some(limit) = command
+        && limit < next.0
+    {
+        next = (limit, Deadline::Command);
+    }
+    if let Some(limit) = inactivity
+        && limit < next.0
+    {
+        next = (limit, Deadline::Inactivity);
+    }
+    next
+}
+
 pub(super) struct Budget {
     policy: Policy,
     seen: Duration,
@@ -111,18 +130,12 @@ impl Budget {
     }
 
     pub(super) fn next_limit(&self) -> (Duration, Deadline) {
-        let mut next = (self.policy.wall, Deadline::Wall);
-        if let Some(start) = self.command {
-            let limit = start.saturating_add(self.policy.command);
-            if limit < next.0 {
-                next = (limit, Deadline::Command);
-            }
-        }
-        let idle = self.activity.saturating_add(self.policy.inactivity);
-        if idle < next.0 {
-            next = (idle, Deadline::Inactivity);
-        }
-        next
+        earliest(
+            self.policy.wall,
+            self.command
+                .map(|start| start.saturating_add(self.policy.command)),
+            Some(self.activity.saturating_add(self.policy.inactivity)),
+        )
     }
 
     pub(super) fn poll(&mut self, elapsed: Duration) -> io::Result<Option<Deadline>> {
