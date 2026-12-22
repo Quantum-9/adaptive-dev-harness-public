@@ -8,6 +8,9 @@ use serde_json::Value;
 use crate::history::{blob_bytes, changes, git, patch};
 use crate::{Result, json};
 
+#[cfg(kani)]
+mod proofs;
+
 const TRIAGE: &str = ".config/mutants-triage.txt";
 const LISTS: [(&str, &str); 4] = [
     ("CaughtMutant", "caught"),

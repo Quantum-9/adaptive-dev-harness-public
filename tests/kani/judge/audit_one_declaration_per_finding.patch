@@ -1,0 +1,14 @@
+Rule: `report` adds one finding and uses up at most one matching declaration.
+Source: tests/shell/audit.spec.md
+Limits: Two already-parsed declarations and two comment reports for the same path, with zero, one or two matches. Covers a wrong-path comment declaration and a same-path allow declaration. Excludes other kinds, other collection sizes, commit parsing and ADR qualification.
+
+diff --git a/crates/judge/src/audit.rs b/crates/judge/src/audit.rs
+--- a/crates/judge/src/audit.rs
++++ b/crates/judge/src/audit.rs
+@@ -87,5 +87,4 @@
+     pub fn report(&mut self, path: &str, line: usize, kind: &'static str) {
+         let declaration = take(&mut self.declarations, |d| {
+-            d.kind == kind
+-                && d.path == path
++            d.path == path
+                 && (kind != "protected-path"

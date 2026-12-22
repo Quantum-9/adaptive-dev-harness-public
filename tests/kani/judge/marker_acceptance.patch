@@ -1,0 +1,15 @@
+Rule: red marker or reviewed control declaration in C for every newly runnable test left after those classifications.
+Source: tests/shell/red-first.spec.md
+Limits: All 24 combinations of an already resolved selection (none, red or control), new runnability, prior compilation and a base witness. Counting marker lines and rejecting duplicates, conflicts and malformed lines are covered by tests outside this proof. Excludes availability decisions, history and test execution.
+
+diff --git a/crates/judge/src/identity.rs b/crates/judge/src/identity.rs
+--- a/crates/judge/src/identity.rs
++++ b/crates/judge/src/identity.rs
+@@ -143,6 +143,6 @@
+         Some(Mode::Availability) => added && existing && witness,
+         Some(Mode::Control) => added && !existing,
+         Some(Mode::Red) => true,
+-        None => !added,
++        None => !added || existing,
+     }
+ }

@@ -1,0 +1,20 @@
+Rule: Apply the [documented exit codes](https://mutants.rs/exit-codes.html) together with the [outcome files](https://mutants.rs/mutants-out.html) and [v27.1.0 precedence](https://github.com/sourcefrog/cargo-mutants/blob/v27.1.0/src/outcome.rs).
+Source: tests/shell/mutants.spec.md
+Limits: Every pair of usize timeout and missed counts on the target. Covers the decision for completed runs after reconciliation. Excludes file I/O, survey's comparison with the process status and the handling of baseline and tool failures.
+
+diff --git a/crates/judge/src/mutants.rs b/crates/judge/src/mutants.rs
+--- a/crates/judge/src/mutants.rs
++++ b/crates/judge/src/mutants.rs
+@@ -117,9 +117,9 @@
+ fn expected_status(timeouts: usize, misses: usize) -> u8 {
+-    if timeouts > 0 {
+-        3
+-    } else if misses > 0 {
++    if misses > 0 {
+         2
++    } else if timeouts > 0 {
++        3
+     } else {
+         0
+     }
+ }

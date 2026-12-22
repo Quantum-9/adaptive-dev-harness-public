@@ -5,6 +5,9 @@ use std::io::{self, Write};
 use crate::history::{self, Declaration, History, Listing, blob, git};
 use crate::{Result, owners::Owners, scan};
 
+#[cfg(kani)]
+mod proofs;
+
 fn adrs(base: &str) -> Result<BTreeSet<String>> {
     let mut ids = BTreeSet::new();
     for rev in [base, "HEAD"] {
