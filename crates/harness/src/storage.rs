@@ -82,15 +82,12 @@ struct Wall {
 }
 
 impl Wall {
-    fn now(self) -> Instant {
+    fn remaining(self) -> Option<Duration> {
         #[cfg(any(windows, target_os = "linux"))]
-        {
-            self.clock.now()
-        }
+        let now = self.clock.now();
         #[cfg(not(any(windows, target_os = "linux")))]
-        {
-            Instant::now()
-        }
+        let now = Instant::now();
+        self.end.checked_duration_since(now)
     }
 }
 
@@ -177,10 +174,7 @@ impl Store {
 
     fn operation(&mut self, deadline: Option<Wall>) -> Result<rusqlite::Transaction<'_>> {
         if let Some(wall) = deadline {
-            let left = wall
-                .end
-                .checked_duration_since(wall.now())
-                .ok_or(Error::InvalidQuery)?;
+            let left = wall.remaining().ok_or(Error::InvalidQuery)?;
             self.connection
                 .busy_timeout(left.saturating_add(Duration::from_millis(1)))?;
         }
@@ -468,7 +462,7 @@ fn probe_error(error: std::io::Error) -> Error {
 }
 
 fn check_wall(wall: Option<Wall>) -> Result<()> {
-    if wall.is_some_and(|limit| limit.now() >= limit.end) {
+    if wall.is_some_and(|limit| limit.remaining().is_none_or(|left| left.is_zero())) {
         return Err(Error::InvalidQuery);
     }
     Ok(())
