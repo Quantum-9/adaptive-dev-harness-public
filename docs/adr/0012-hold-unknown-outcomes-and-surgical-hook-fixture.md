@@ -1,7 +1,7 @@
 # ADR 0012: Keep uncertain outcomes held and isolate the negative hook stimulus
 
-Status: Owner-authorized disposable M0 work only. Existing docs,
-normal CI, pre-push, RustSec rules and the M0 gate stay unchanged.
+Status: The original authorization covered one disposable offline M0 slice.
+Existing docs, normal CI, pre-push, RustSec rules and the M0 gate stay unchanged.
 
 ## Durable observation
 

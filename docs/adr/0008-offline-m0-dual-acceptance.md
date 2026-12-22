@@ -1,8 +1,11 @@
 # 8. Require both M0 acceptance modes in the offline Judge
 
 Date: 2026-12-20
-Status: Owner-approved implementation scope; offline rehearsal only, not accepted.
-Authority: [shell gate](../shell.md), [G10 and G15](../good-code.md), [Grill rounds 40 and 61](../grill/grill-notes.md), and [ADR-0007](0007-m0-pinned-engine-fixture.md). This ADR supplements the invariant sources for this one disposable run. It does not change their authority or create precedent.
+Status: Historical offline rehearsal. Approval covered implementation for one run only. The original decision and verification plan follow.
+
+[ADR 0018](0018-self-contained-acceptance.md) supersedes the pre-Nextest build, fixture handoff and recorder order below. Each test prepares its own fixture. Only the positive test builds the pinned CLI. Both modes and the unfiltered gate remain required.
+
+Authority: [shell gate](../shell.md), [G10 and G15](../good-code.md), [Round 40](../grill/grill-notes.md#round-40), [Round 61](../grill/grill-notes.md#round-61--mathematical-verification-owner-decisions-2026-12-19) and [ADR-0007](0007-m0-pinned-engine-fixture.md).
 
 ## Decision
 
@@ -18,4 +21,4 @@ Bad preparation or build, missing artifact, failing original gate, missing requi
 
 An independent test drives the real Just entry point in a private scratch repository with inert local tool recorders. An old build reaches and records the original Nextest command but has no pinned-build phase; that named missing phase is the intended red. No missing tool, fixture or startup error counts. On the repaired entry point check the ordered old commands plus exactly one pinned build and one unfiltered Nextest, with correct mode separation. Check missing fixture/artifact, failed build, missing completion, and original gate failure; each rejects. The same test must go green without oracle edits. Reserve the acceptance-test wiring for the Tester; the Judge implementer sees only this specification and permitted baseline production Judge files.
 
-The recorder is orchestration evidence only. The genuine M0 dispatch remains red or unverified until the real flow reaches the pinned engine after durable authorization and supervision. No Unix-only rehearsal proves Windows Job Objects or all-platform CI. No changes to the RustSec policy, the three failed hook proof cases, Round 61, or the Round 40 deferral; no M0 promotion or M1.
+The recorder is orchestration evidence only. The genuine M0 dispatch remains red or unverified until the real flow reaches the pinned engine after durable authorization and supervision. No Unix-only rehearsal proves Windows Job Objects or all-platform CI. The rehearsal left RustSec policy, the three failed hook proof cases and Round 61 unchanged. It did not authorize M0 promotion or M1 work. See the updated [M0 adapter scope](../grill/grill-notes.md#m0-adapter-scope).

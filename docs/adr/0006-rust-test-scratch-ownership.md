@@ -1,7 +1,7 @@
 # 6. Require ownership before Rust test scratch cleanup
 
 Date: 2026-12-20 (Asia/Kolkata)
-Status: Proposed, disposable offline Round 65 clone only
+Status: Proposed. [Round 65](../grill/grill-notes.md#round-65) authorization was limited to a disposable offline clone.
 
 ## Context
 
