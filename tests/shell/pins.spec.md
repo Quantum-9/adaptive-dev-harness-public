@@ -32,9 +32,9 @@ Each line is read with `IFS=' ' read -r tool version triple sha256 rest`. Conseq
 The first rule a line breaks is the one reported.
 
 1. **Field count:** exactly 4 fields. Fewer than 4 (this includes a blank line or a line of only spaces) or more than 4 is rejected. There are no comment lines: `# note` is 2 fields, and `# a b c` passes the count and then fails rule 2.
-2. **Tool:** one of exactly `rustup`, `just`, `cargo-nextest`, `cargo-deny`, `shellcheck`, `shfmt`, `actionlint`, `cargo-mutants` (case-sensitive). Anything else is unknown, including `lefthook` (no longer used).
+2. **Tool:** one of exactly `rustup`, `just`, `cargo-nextest`, `cargo-deny`, `shellcheck`, `shfmt`, `actionlint`, `cargo-mutants`, `kani`, `tlc`, `temurin-jre` (case-sensitive). Anything else is unknown, including `lefthook` (no longer used).
 3. **Triple:** one of exactly `x86_64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`, `aarch64-apple-darwin` (case-sensitive).
-4. **Version:** three dot-separated runs of ASCII digits, `MAJOR.MINOR.PATCH`, each run at least one digit (`1.59.0`, `0.9.152`, `10.0.0`). No `v` prefix, no suffix (`1.59.0-rc1`, `1.59`, `1.59.0.1`, `1..0`, `1.59.x` are rejected). Leading zeros are allowed (`01.2.3` passes).
+4. **Version:** three dot-separated runs of ASCII digits, `MAJOR.MINOR.PATCH`, each run at least one digit (`1.59.0`, `0.9.152`, `10.0.0`). No `v` prefix, no suffix (`1.59.0-rc1`, `1.59`, `1.59.0.1`, `1..0`, `1.59.x` are rejected). Leading zeros are allowed (`01.2.3` passes). Only `temurin-jre` differs, because [Temurin](https://adoptium.net/support/) names a release by its build: three or four runs, then `+` and one more run (`21.0.13+9`, `21.0.13.1+2`). Every run holds only digits there too (`21.0.13.bad+2` is rejected).
 5. **sha256:** exactly 64 characters, each one of `0-9` or `a-f` (lowercase only; uppercase hex is rejected).
 6. **Unique pair:** no earlier line has the same `tool` and `triple`. The same tool on different triples, or different tools on the same triple, is fine. Duplicates are rejected even when the two lines are identical.
 
