@@ -39,7 +39,7 @@ fn main() -> io::Result<()> {
         hold("git.release")?;
         return Err(io::Error::other("blocked Git helper left its barrier"));
     }
-    if matches!(CASE, "final-write" | "control")
+    if matches!(CASE, "final-write" | "control" | "judge-write")
         && command == ["status", "--porcelain=v1", "-z", "--untracked-files=all"]
         && addresses(&target, "judge-replay")
         && Path::new(POSITIVE).join("tmp/judge-input.receipt").exists()
