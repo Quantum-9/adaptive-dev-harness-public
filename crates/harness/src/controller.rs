@@ -1,6 +1,8 @@
 use crate::lifecycle::Lifecycle;
 #[cfg(target_os = "linux")]
 use crate::linux_launch::run_policy;
+#[cfg(target_os = "macos")]
+use crate::mac_launch::run_policy;
 #[cfg(windows)]
 use crate::native_launch::run_policy;
 use crate::reservation::Reservation;
@@ -25,13 +27,15 @@ pub(super) fn execute(task: &OsStr, lifecycle: &Lifecycle) -> io::Result<bool> {
     };
     let engine = Path::new(engine_pin);
     let git = Path::new(git_pin);
+    #[cfg(target_os = "macos")]
+    crate::mac_launch::verify(lifecycle)?;
     let (reservation, fresh) = Reservation::acquire(engine, git)?;
     if !fresh {
         reservation.recover(crate::storage::HoldReason::Indeterminate)?;
         return Ok(false);
     }
     let reservation = Arc::new(reservation);
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let lifecycle = &lifecycle.pinned(&reservation);
     lifecycle.remaining()?;
     let root = reservation.db.parent().ok_or(io::ErrorKind::InvalidInput)?;
@@ -149,9 +153,10 @@ fn grade(
     git: &Path,
     home: &Path,
     temp: &Path,
-    #[cfg(any(windows, target_os = "linux"))] lifecycle: &crate::lifecycle::Lifecycle,
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    lifecycle: &crate::lifecycle::Lifecycle,
 ) -> io::Result<bool> {
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     lifecycle.remaining()?;
     #[cfg(target_os = "linux")]
     if option_env!("ADH_M0_BUILD_TRUSTED_JUST").is_some() {
@@ -166,7 +171,7 @@ fn grade(
         git,
         home,
         temp,
-        #[cfg(any(windows, target_os = "linux"))]
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         lifecycle,
     )
 }

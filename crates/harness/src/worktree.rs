@@ -14,6 +14,11 @@ pub(crate) struct Worktree {
     witness: Option<(PathBuf, Vec<u8>)>,
 }
 
+#[cfg(target_os = "macos")]
+const QUIET_GIT: &[&str] = &["-c", "maintenance.auto=false", "-c", "gc.auto=0"];
+#[cfg(not(target_os = "macos"))]
+const QUIET_GIT: &[&str] = &[];
+
 struct Git<'a> {
     lifecycle: &'a crate::lifecycle::Lifecycle,
     executable: &'a Path,
@@ -50,6 +55,7 @@ impl Git<'_> {
                 "-c",
                 "core.untrackedCache=false",
             ])
+            .args(QUIET_GIT)
             .args(arguments)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -59,6 +65,8 @@ impl Git<'_> {
         let output = crate::native_launch::git(&command, &stage)?;
         #[cfg(target_os = "linux")]
         let output = linux_git(command, &stage)?;
+        #[cfg(target_os = "macos")]
+        let output = crate::mac_launch::git(&command, &stage)?;
         stage.check()?;
         Ok(output)
     }

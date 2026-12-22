@@ -99,6 +99,8 @@ pub(super) fn monitor(
         let quiet = child.active()? == 0;
         #[cfg(target_os = "linux")]
         let quiet = child.exited()? && !crate::linux_launch::live_group(child.group_id()?)?;
+        #[cfg(target_os = "macos")]
+        let quiet = child.quiet()?;
         let before = stream.seen;
         for event in stream.sample()? {
             if let Some(reason) = stream.budget.event(event, stream.clock.elapsed())? {
@@ -120,6 +122,8 @@ pub(super) fn monitor(
             return process.wait(Duration::from_millis(1));
             #[cfg(target_os = "linux")]
             return crate::linux_launch::exit(process);
+            #[cfg(target_os = "macos")]
+            return crate::mac_launch::exit(process);
         }
         std::thread::sleep(Duration::from_millis(10));
     }

@@ -8,6 +8,8 @@ use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "macos")]
+pub(super) use crate::mac_launch::MacProcess as Process;
 #[cfg(target_os = "linux")]
 pub(super) use harness_os::LinuxProcess as Process;
 #[cfg(windows)]
@@ -149,6 +151,8 @@ impl Family {
     fn quiet(&self) -> io::Result<bool> {
         #[cfg(windows)]
         return Ok(self.child.active()? == 0);
+        #[cfg(target_os = "macos")]
+        return self.child.quiet();
         #[cfg(target_os = "linux")]
         {
             if !self.child.exited()? || crate::linux_launch::live_group(self.child.group_id()?)? {

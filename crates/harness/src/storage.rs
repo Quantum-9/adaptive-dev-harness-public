@@ -1,4 +1,4 @@
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 use crate::{lifecycle::Lifecycle, supervisor::Clock};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -77,17 +77,17 @@ impl HoldReason {
 #[derive(Clone, Copy)]
 struct Wall {
     end: Instant,
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     clock: Clock,
 }
 
 impl Wall {
     fn now(self) -> Instant {
-        #[cfg(any(windows, target_os = "linux"))]
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         {
             self.clock.now()
         }
-        #[cfg(not(any(windows, target_os = "linux")))]
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
         {
             Instant::now()
         }
@@ -103,11 +103,11 @@ enum Access {
 pub(crate) struct Store {
     connection: Connection,
     access: Access,
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     run: Option<Lifecycle>,
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     probe_enabled: bool,
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     pub(crate) clock: Clock,
 }
 
@@ -125,6 +125,7 @@ impl Store {
         connection.busy_timeout(Duration::from_secs(2))?;
         connection.pragma_update(None, "foreign_keys", "ON")?;
         connection.pragma_update(None, "synchronous", "FULL")?;
+        flush_drive(&connection)?;
         let mode: String = connection.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
         let durability: i64 =
             connection.pragma_query_value(None, "synchronous", |row| row.get(0))?;
@@ -134,24 +135,24 @@ impl Store {
         migrate(&mut connection, Some(epoch))?;
         Ok(Self {
             connection,
-            #[cfg(any(windows, target_os = "linux"))]
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             run: None,
-            #[cfg(any(windows, target_os = "linux"))]
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             probe_enabled: false,
-            #[cfg(any(windows, target_os = "linux"))]
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             clock: Clock::System,
             access: Access::Recovery,
         })
     }
 
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     pub(crate) fn observe(&mut self, run: &Lifecycle, root: &Path) -> std::io::Result<()> {
         self.probe_enabled = crate::supervisor::observation::enabled(root)?;
         self.run = Some(run.clone());
         Ok(())
     }
 
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     fn observer(&self) -> Option<&Lifecycle> {
         self.run.as_ref().filter(|_| self.probe_enabled)
     }
@@ -166,7 +167,7 @@ impl Store {
 
     fn failure_wall(&self) -> Result<Option<Wall>> {
         let wall = self.wall()?;
-        #[cfg(any(windows, target_os = "linux"))]
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         if let Some(run) = &self.run {
             let mut evidence = wall.ok_or(Error::InvalidQuery)?;
             evidence.end = run.failure_deadline().ok_or(Error::InvalidQuery)?;
@@ -197,7 +198,7 @@ impl Store {
         }
         self.access = Access::Bound(Wall {
             end: wall,
-            #[cfg(any(windows, target_os = "linux"))]
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             clock: self.clock,
         });
         let wall = self.wall()?;
@@ -222,9 +223,9 @@ impl Store {
         revision: &str,
     ) -> Result<Proposal> {
         let wall = self.wall()?;
-        #[cfg(any(windows, target_os = "linux"))]
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         let observer = self.observer().cloned();
-        #[cfg(any(windows, target_os = "linux"))]
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         if let Some(run) = &observer {
             self.connection.busy_timeout(Duration::ZERO)?;
             match self
@@ -242,9 +243,9 @@ impl Store {
                 Err(error) => return Err(error),
             }
         }
-        #[cfg(not(any(windows, target_os = "linux")))]
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
         let transaction = self.operation(wall)?;
-        #[cfg(any(windows, target_os = "linux"))]
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         let transaction = match self.operation(wall) {
             Ok(tx) => tx,
             Err(error) => {
@@ -258,7 +259,7 @@ impl Store {
         Self::commit_proposal(
             transaction,
             wall,
-            #[cfg(any(windows, target_os = "linux"))]
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             observer.as_ref(),
             attempt,
             epoch,
@@ -269,12 +270,12 @@ impl Store {
     fn commit_proposal(
         transaction: rusqlite::Transaction<'_>,
         wall: Option<Wall>,
-        #[cfg(any(windows, target_os = "linux"))] observer: Option<&Lifecycle>,
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))] observer: Option<&Lifecycle>,
         attempt: &str,
         epoch: &str,
         revision: &str,
     ) -> Result<Proposal> {
-        #[cfg(any(windows, target_os = "linux"))]
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         if let Some(run) = observer {
             run.proposal_wait(false).map_err(probe_error)?;
             check_wall(wall)?;
@@ -288,13 +289,13 @@ impl Store {
             params![attempt, epoch, revision],
             |row| row.get(0),
         )?;
-        #[cfg(any(windows, target_os = "linux"))]
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         if let Some(run) = observer {
             run.barrier("proposal-commit").map_err(probe_error)?;
         }
         check_wall(wall)?;
         transaction.commit()?;
-        #[cfg(any(windows, target_os = "linux"))]
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         if let Some(run) = observer {
             run.barrier("proposal-returned").map_err(probe_error)?;
         }
@@ -337,6 +338,7 @@ impl Store {
     fn configure(mut connection: Connection) -> Result<Self> {
         connection.pragma_update(None, "foreign_keys", "ON")?;
         connection.pragma_update(None, "synchronous", "FULL")?;
+        flush_drive(&connection)?;
         migrate(&mut connection, None)?;
         let mode: String =
             connection.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
@@ -347,11 +349,11 @@ impl Store {
         }
         Ok(Self {
             connection,
-            #[cfg(any(windows, target_os = "linux"))]
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             run: None,
-            #[cfg(any(windows, target_os = "linux"))]
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             probe_enabled: false,
-            #[cfg(any(windows, target_os = "linux"))]
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             clock: Clock::System,
             access: Access::Legacy,
         })
@@ -407,7 +409,7 @@ impl Store {
     }
 
     pub(crate) fn reject_judge(&mut self, attempt: &str) -> Result<()> {
-        #[cfg(any(windows, target_os = "linux"))]
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         if let Some(run) = self.observer() {
             run.barrier("judge-write").map_err(probe_error)?;
         }
@@ -432,7 +434,7 @@ impl Store {
     }
 
     pub(crate) fn finish(&mut self, attempt: &str, good: bool) -> Result<bool> {
-        #[cfg(any(windows, target_os = "linux"))]
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         if !good && let Some(run) = self.observer() {
             run.barrier("engine-write").map_err(probe_error)?;
         }
@@ -462,7 +464,7 @@ impl Store {
     }
 }
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 fn probe_error(error: std::io::Error) -> Error {
     Error::ToSqlConversionFailure(Box::new(error))
 }
@@ -470,6 +472,18 @@ fn probe_error(error: std::io::Error) -> Error {
 fn check_wall(wall: Option<Wall>) -> Result<()> {
     if wall.is_some_and(|limit| limit.now() >= limit.end) {
         return Err(Error::InvalidQuery);
+    }
+    Ok(())
+}
+
+fn flush_drive(connection: &Connection) -> Result<()> {
+    if cfg!(target_os = "macos") {
+        for name in ["fullfsync", "checkpoint_fullfsync"] {
+            connection.pragma_update(None, name, "ON")?;
+            if connection.pragma_query_value(None, name, |row| row.get::<_, i64>(0))? != 1 {
+                return Err(Error::InvalidQuery);
+            }
+        }
     }
     Ok(())
 }

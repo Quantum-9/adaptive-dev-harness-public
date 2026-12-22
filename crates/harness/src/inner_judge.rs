@@ -9,7 +9,8 @@ pub(super) fn accepts(
     git: &Path,
     home: &Path,
     temp: &Path,
-    #[cfg(any(windows, target_os = "linux"))] lifecycle: &crate::lifecycle::Lifecycle,
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    lifecycle: &crate::lifecycle::Lifecycle,
 ) -> io::Result<bool> {
     let formatter = Path::new(
         option_env!("ADH_M0_BUILD_INNER_RUSTFMT")
@@ -22,18 +23,18 @@ pub(super) fn accepts(
         ));
     }
     worktree::verify_frozen(target, git, home, temp)?;
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     let stage = lifecycle.stage(Duration::from_secs(15))?;
     let passed = run(
         formatter,
         &target.path,
         home,
         temp,
-        #[cfg(any(windows, target_os = "linux"))]
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         &stage,
     )?;
     worktree::verify_frozen(target, git, home, temp)?;
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     stage.check()?;
     Ok(passed)
 }
@@ -71,7 +72,18 @@ fn run(
     crate::native_launch::run_judge_leaf(formatter, cwd, home, temp, stage)
 }
 
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(target_os = "macos")]
+fn run(
+    formatter: &Path,
+    cwd: &Path,
+    home: &Path,
+    temp: &Path,
+    stage: &crate::lifecycle::Stage<'_>,
+) -> io::Result<bool> {
+    crate::mac_launch::run_judge_leaf(formatter, cwd, home, temp, stage)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn run(_formatter: &Path, _cwd: &Path, _home: &Path, _temp: &Path) -> io::Result<bool> {
     let _ceiling = Duration::from_secs(15);
     Err(io::ErrorKind::Unsupported.into())

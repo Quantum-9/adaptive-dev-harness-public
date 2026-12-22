@@ -1,10 +1,10 @@
 use crate::storage::{HoldReason, Store};
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 use std::fs::File;
 use std::fs::OpenOptions;
 use std::io;
 use std::path::{Path, PathBuf};
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 use std::{ffi::OsStr, fs};
 
 pub(super) struct Reservation {
@@ -14,7 +14,9 @@ pub(super) struct Reservation {
     pub(super) slot: crate::native_epoch::NativeEpoch,
     #[cfg(windows)]
     pub(super) boundary: crate::native_boundary::NativeBoundary,
-    #[cfg(target_os = "linux")]
+    #[cfg(target_os = "macos")]
+    pub(super) marker: File,
+    #[cfg(unix)]
     _locks: [File; 2],
 }
 
@@ -36,7 +38,7 @@ impl Reservation {
         ))
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     pub(super) fn acquire(engine: &Path, _git: &Path) -> io::Result<(Self, bool)> {
         use std::io::{Read, Write};
         use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -74,6 +76,7 @@ impl Reservation {
         {
             return Err(io::ErrorKind::InvalidData.into());
         }
+        #[cfg(target_os = "linux")]
         if fresh {
             harness_os::LinuxProcess::prepare_supervision(&marker)?;
         }
@@ -82,6 +85,8 @@ impl Reservation {
             Self {
                 epoch,
                 db: root.join("attempts.sqlite3"),
+                #[cfg(target_os = "macos")]
+                marker: marker.try_clone()?,
                 _locks: [directory, marker],
             },
             fresh,
@@ -135,12 +140,12 @@ fn verify_database_file(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn verify_database_file(path: &Path) -> io::Result<()> {
     verified_metadata(path).map(drop)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn verified_metadata(path: &Path) -> io::Result<fs::Metadata> {
     use std::os::unix::fs::MetadataExt;
     let before = fs::symlink_metadata(path)?;
@@ -155,7 +160,7 @@ fn verified_metadata(path: &Path) -> io::Result<fs::Metadata> {
     Ok(before)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn verified_file(path: &Path) -> io::Result<File> {
     use std::os::unix::fs::MetadataExt;
     let before = verified_metadata(path)?;
@@ -186,6 +191,7 @@ fn validate_boundary(engine: &Path) -> io::Result<&Path> {
         return Err(io::Error::other("not the pinned private fixture"));
     }
     let owner = fs::symlink_metadata(root)?.uid();
+    #[cfg(target_os = "linux")]
     if owner != fs::metadata("/proc/self")?.uid() {
         return Err(io::ErrorKind::PermissionDenied.into());
     }

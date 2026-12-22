@@ -12,7 +12,7 @@ pub(super) struct Lifecycle {
     pub(super) started: Instant,
     pub(super) policy: Policy,
     state: Arc<Mutex<State>>,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     slot: Option<Arc<Reservation>>,
 }
 
@@ -28,14 +28,14 @@ impl Lifecycle {
             .ok_or(io::ErrorKind::InvalidInput)?;
         Ok(Self {
             started,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             slot: None,
             policy,
             state: Arc::new(Mutex::new(State::new(wall))),
         })
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub(super) fn pinned(&self, reservation: &Arc<Reservation>) -> Self {
         Self {
             slot: Some(Arc::clone(reservation)),
@@ -47,6 +47,18 @@ impl Lifecycle {
     pub(super) fn epoch_file(&self) -> io::Result<&std::fs::File> {
         let reservation = self.slot.as_ref().ok_or(io::ErrorKind::PermissionDenied)?;
         Ok(&reservation.slot.file)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn marker(&self) -> io::Result<std::process::Stdio> {
+        self.slot
+            .as_ref()
+            .map_or(Ok(std::process::Stdio::null()), |reservation| {
+                reservation
+                    .marker
+                    .try_clone()
+                    .map(std::process::Stdio::from)
+            })
     }
 
     pub(super) fn state(&self) -> MutexGuard<'_, State> {

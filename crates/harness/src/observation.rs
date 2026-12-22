@@ -21,7 +21,7 @@ pub(crate) fn enabled(root: &Path) -> io::Result<bool> {
     {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         let info = path.metadata()?;

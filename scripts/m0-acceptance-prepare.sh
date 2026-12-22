@@ -114,6 +114,9 @@ case $git_path in
 /*) ;;
 *) fail 'Git must resolve to an absolute tool path' ;;
 esac
+if [ "$platform" = Darwin ]; then
+	git_path=$(readlink -f "$git_path") || fail 'cannot resolve the Git executable'
+fi
 [ -f "$git_path" ] && [ -x "$git_path" ] || fail 'Git executable is unavailable'
 
 random=$(od -An -N8 -tx1 /dev/urandom)
