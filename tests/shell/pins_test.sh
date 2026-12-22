@@ -379,6 +379,32 @@ t_load_ok load_accepts_a_last_line_without_final_newline "$t_nofinal"
 t_fixture actionlint '%s\n' "actionlint 1.7.7 $t_tl $t_h4"
 t_lookup version_for_actionlint "$t_f" pins_version actionlint "$t_tl" 1.7.7
 
+t_fixture kani '%s\n' "kani 0.68.0 $t_tl $t_h1"
+t_lookup version_for_kani "$t_f" pins_version kani "$t_tl" 0.68.0
+t_lookup sha256_for_kani "$t_f" pins_sha256 kani "$t_tl" "$t_h1"
+t_fixture tlc '%s\n' "tlc 1.7.4 $t_tw $t_h2"
+t_lookup version_for_tlc "$t_f" pins_version tlc "$t_tw" 1.7.4
+t_lookup sha256_for_tlc "$t_f" pins_sha256 tlc "$t_tw" "$t_h2"
+t_fixture temurin '%s\n' \
+	"temurin-jre 21.0.13+9 $t_tl $t_h3" \
+	"temurin-jre 21.0.13.1+2 $t_tm $t_h4"
+t_lookup temurin_accepts_three_parts_and_build "$t_f" pins_version temurin-jre "$t_tl" 21.0.13+9
+t_lookup temurin_accepts_four_parts_and_build "$t_f" pins_version temurin-jre "$t_tm" 21.0.13.1+2
+t_lookup sha256_for_temurin "$t_f" pins_sha256 temurin-jre "$t_tm" "$t_h4"
+
+for t_tool in kani tlc temurin-jre; do
+	t_bad "load_rejects_${t_tool}_with_a_suffix" "1: unknown tool '${t_tool}x'" '%s\n' "${t_tool}x 1.2.3 $t_tl $t_h1"
+done
+for t_bad_version in 21.0.13 21.0.13.1 21.0+9 21.0.13.1.2+3 21.0.13+ 21.0.13+9+2 21.0.13+9.1 21..13+9 21.0.13+a v21.0.13+9 21.0.13+9-rc1 \
+	21.0.13.bad+2 21x.0.13.1+2 21.0x.13.1+2 21.0.13x.1+2 21.0.13.1x+2 21.0.13.1+2x; do
+	t_bad "temurin_rejects_$t_bad_version" "1: bad version '$t_bad_version'" '%s\n' "temurin-jre $t_bad_version $t_tl $t_h1"
+done
+for t_tool in rustup just cargo-nextest cargo-deny shellcheck shfmt actionlint cargo-mutants kani tlc; do
+	for t_bad_version in 21.0.13+9 21.0.13.1+2; do
+		t_bad "load_rejects_${t_tool}_version_$t_bad_version" "1: bad version '$t_bad_version'" '%s\n' "$t_tool $t_bad_version $t_tl $t_h1"
+	done
+done
+
 t_fixture mutants '%s\n' \
 	"cargo-mutants 27.1.0 $t_tl $t_h4" \
 	"cargo-mutants 27.1.0 $t_tw $t_h5" \
