@@ -19,8 +19,9 @@ EXPIRY = ("blocked-git", "final-write")
 CRASH = "engine-entry-crash"
 RECOVERY = "recovery-bare-success"
 FAILURES = {"engine-write": "EngineExit(7)", "judge-write": "JudgeRejected"}
+INCONCLUSIVE = {"judge-abort": 0xC0000409 if WINDOWS else -signal.SIGABRT, "judge-exit-101": 101}
 CRASH_SERIES = "crash-restart"
-SELECTABLE = (*EXPIRY, "control", CRASH, RECOVERY, *FAILURES, CRASH_SERIES)
+SELECTABLE = (*EXPIRY, "control", CRASH, RECOVERY, *FAILURES, *INCONCLUSIVE, CRASH_SERIES)
 STAGES = ("proposal-commit", "proposal-returned", "decided", "attested")
 LOCK_EVENTS = ("proposal-busy", "proposal-acquired")
 LATE_EVENTS = ("wall-expired", "write-delayed")
@@ -54,6 +55,7 @@ DESCENDANT = b"--adh-proof-descendant"
 TASK = "deadline check"
 ATTEMPT = "offline-m0"
 WITNESS = b"1\0deadline check\0"
+JUDGE_LAUNCH = b"check\n"
 SEED = b"#![forbid(unsafe_code)]\n"
 GREEN = b"\nconst _ADH_WORKTREE_WITNESS: bool = true;\n"
 UNFORMATTED = b"\nconst _ADH_WORKTREE_WITNESS:bool=true;\n"
@@ -149,6 +151,7 @@ class Case:
         self.engine = self.positive / "bin" / f"m0-fake-engine{SUFFIX}"
         self.forwarder = self.tools / f"git{SUFFIX}"
         self.harness = self.tools / f"harness{SUFFIX}"
+        self.judge = self.tools / f"rustfmt{SUFFIX}" if name in INCONCLUSIVE else None
         self.revision = None
         self.events = []
         self.checks = []
@@ -328,7 +331,10 @@ class Case:
             ADH_PROOF_POSITIVE=str(self.positive),
             ADH_PROOF_BARRIER=str(self.barrier),
         )
-        for source, destination in (("engine", self.engine), ("forwarder", self.forwarder)):
+        programs = [("engine", self.engine), ("forwarder", self.forwarder)]
+        if self.judge:
+            programs.append(("judge", self.judge))
+        for source, destination in programs:
             output = target / f"proof-{source}{SUFFIX}"
             self.build(
                 f"build-{source}",
@@ -342,11 +348,13 @@ class Case:
             ADH_BUILD_ENGINE_PIN=str(self.engine),
             ADH_M0_BUILD_GIT=str(self.forwarder),
             ADH_M0_BUILD_CANDIDATE_FILE="src/lib.rs",
-            ADH_M0_BUILD_INNER_RUSTFMT=str(self.inputs.rustfmt),
+            ADH_M0_BUILD_INNER_RUSTFMT=str(self.judge or self.inputs.rustfmt),
             ADH_M0_BUILD_TEST_TIMEOUT_POLICY=POLICY,
             ADH_M0_BUILD_TEST_PROBE=str(self.probe),
         )
         unique = [str(self.engine), str(self.forwarder), str(self.probe)]
+        if self.judge:
+            unique.append(str(self.judge))
         if WINDOWS:
             pins["ADH_M0_BUILD_NATIVE_EPOCH"] = self.helper("epoch")
             unique.append(pins["ADH_M0_BUILD_NATIVE_EPOCH"])
@@ -395,6 +403,17 @@ class Case:
             )
             if (formatted.returncode, formatted.stdout) != (0, SEED + GREEN):
                 raise Invalid("real Rustfmt does not reformat the rejected edit into the green edit")
+        if self.judge:
+            ended = subprocess.run(
+                [str(self.judge), "--check"], cwd=self.tools, env=self.runtime_env(),
+                stdin=subprocess.DEVNULL, capture_output=True,
+            )
+            if (ended.returncode, ended.stdout, ended.stderr) != (INCONCLUSIVE[self.name], b"", b""):
+                raise Invalid("Judge stand-in does not end as this case needs")
+            launches = self.barrier / "judge.launches"
+            if launches.read_bytes() != JUDGE_LAUNCH:
+                raise Invalid("Judge stand-in does not record its launch")
+            launches.unlink()
 
     def prepare(self):
         self.directories()
@@ -754,6 +773,17 @@ def delayed_failure(case, session, first):
     case.event("harness-exit", start, session.exited)
 
 
+def inconclusive_judge(case, session):
+    start = session.start
+    marker = case.barrier / "judge.launches"
+    launched = until(session, start + WALL - SLACK, "Judge launch", marker.exists)
+    case.event("judge-launched", start, launched)
+    wait_exit(session)
+    case.event("harness-exit", start, session.exited)
+    if not marker.read_bytes().startswith(JUDGE_LAUNCH):
+        raise Invalid("the first Judge launch was not a format check")
+
+
 def held_write(case, session, first):
     start = session.start
     marker = case.barrier / "status.paused"
@@ -834,6 +864,7 @@ def snapshot(case):
         **stored,
         "witness": optional(case.positive / "task.witness"),
         "launches": optional(case.positive / "engine.launches"),
+        "judge_launches": optional(case.barrier / "judge.launches"),
         "receipt": optional(case.positive / "tmp" / "judge-input.receipt"),
         "epoch": optional(case.positive / "native-epoch.slot"),
         "candidate": optional(worktree / "src" / "lib.rs"),
@@ -979,16 +1010,20 @@ def verify_events(case, state):
 def verify_first(case, session, state):
     out, err = case.streams("first")
     expiry = case.flow in EXPIRY
-    refused = expiry or case.flow in FAILURES
+    delayed = expiry or case.flow in FAILURES
+    refused = delayed or case.flow in INCONCLUSIVE
     entry_crashed = case.flow == CRASH
     code = CRASH_EXIT if session.injected else 1 if refused else 0
     case.check("exit code", session.process.returncode == code)
     case.check("stdout empty", out == b"")
     case.check("stderr exact", err == (REFUSAL if refused else b""))
-    if refused:
+    if delayed:
         case.check("no refusal before T + 10 s", session.exited >= session.start + WALL)
     case.verify_attempt("first", state["attempts"], final_state(case))
     reason = "wall-timeout" if expiry else "judge-rejection" if case.flow == "judge-write" else None
+    if case.flow in INCONCLUSIVE:
+        reason = "indeterminate"
+        case.check("one Judge launch", state["judge_launches"] == JUDGE_LAUNCH.hex())
     expected = [(ATTEMPT, reason)] if reason else []
     case.check("observations exact", state["observations"] == expected)
     verify_decision(case, state)
@@ -1097,6 +1132,8 @@ def execute(case):
                 delayed_failure(case, session, first)
             elif case.stage:
                 stage_crash(case, session)
+            elif case.name in INCONCLUSIVE:
+                inconclusive_judge(case, session)
             else:
                 held_write(case, session, first)
         case.check("run quiescent", quiescent(case))
