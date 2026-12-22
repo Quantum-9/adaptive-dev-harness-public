@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 #[derive(Clone)]
 pub(super) struct Lifecycle {
-    started: Instant,
+    pub(super) started: Instant,
     pub(super) policy: Policy,
     state: Arc<Mutex<State>>,
     #[cfg(windows)]
@@ -19,7 +19,10 @@ pub(super) struct Lifecycle {
 impl Lifecycle {
     pub(super) fn begin() -> io::Result<Self> {
         let started = Instant::now();
-        let policy = Policy::sealed()?;
+        Self::with_policy(started, Policy::sealed()?)
+    }
+
+    pub(super) fn with_policy(started: Instant, policy: Policy) -> io::Result<Self> {
         let wall = started
             .checked_add(policy.wall)
             .ok_or(io::ErrorKind::InvalidInput)?;
@@ -53,7 +56,9 @@ impl Lifecycle {
     }
 
     pub(super) fn remaining(&self) -> io::Result<Duration> {
-        self.state().remaining(Instant::now())
+        let mut state = self.state();
+        let now = state.now();
+        state.remaining(now)
     }
 
     pub(super) fn claim(&self, reservation: Arc<Reservation>) -> io::Result<()> {
@@ -74,7 +79,7 @@ impl Lifecycle {
     #[inline(never)]
     pub(super) fn confirm(&self) -> io::Result<i64> {
         let mut state = self.state();
-        let now = Instant::now();
+        let now = state.now();
         state.remaining(now)?;
         if state.family.is_some() || state.launching {
             return Err(io::ErrorKind::InvalidData.into());

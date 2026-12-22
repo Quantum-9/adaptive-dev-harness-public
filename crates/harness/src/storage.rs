@@ -1,3 +1,5 @@
+#[cfg(any(windows, target_os = "linux"))]
+use crate::{lifecycle::Lifecycle, supervisor::Clock};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -72,15 +74,39 @@ impl HoldReason {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Wall {
+    end: Instant,
+    #[cfg(any(windows, target_os = "linux"))]
+    clock: Clock,
+}
+
+impl Wall {
+    fn now(self) -> Instant {
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            self.clock.now()
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        {
+            Instant::now()
+        }
+    }
+}
+
 enum Access {
     Legacy,
-    Bound(Instant),
+    Bound(Wall),
     Recovery,
 }
 
 pub(crate) struct Store {
     connection: Connection,
     access: Access,
+    #[cfg(any(windows, target_os = "linux"))]
+    observer: Option<Lifecycle>,
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(crate) clock: Clock,
 }
 
 impl Store {
@@ -106,11 +132,23 @@ impl Store {
         migrate(&mut connection, Some(epoch))?;
         Ok(Self {
             connection,
+            #[cfg(any(windows, target_os = "linux"))]
+            observer: None,
+            #[cfg(any(windows, target_os = "linux"))]
+            clock: Clock::System,
             access: Access::Recovery,
         })
     }
 
-    fn wall(&self) -> Result<Option<Instant>> {
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(crate) fn observe(&mut self, run: &Lifecycle, root: &Path) -> std::io::Result<()> {
+        if crate::supervisor::observation::enabled(root)? {
+            self.observer = Some(run.clone());
+        }
+        Ok(())
+    }
+
+    fn wall(&self) -> Result<Option<Wall>> {
         match self.access {
             Access::Legacy => Ok(None),
             Access::Bound(wall) => Ok(Some(wall)),
@@ -122,7 +160,8 @@ impl Store {
         let deadline = self.wall()?;
         if let Some(wall) = deadline {
             let left = wall
-                .checked_duration_since(Instant::now())
+                .end
+                .checked_duration_since(wall.now())
                 .ok_or(Error::InvalidQuery)?;
             self.connection
                 .busy_timeout(left.saturating_add(Duration::from_millis(1)))?;
@@ -138,7 +177,11 @@ impl Store {
         if !matches!(self.access, Access::Legacy) {
             return Err(Error::InvalidQuery);
         }
-        self.access = Access::Bound(wall);
+        self.access = Access::Bound(Wall {
+            end: wall,
+            #[cfg(any(windows, target_os = "linux"))]
+            clock: self.clock,
+        });
         let wall = self.wall()?;
         let transaction = self.operation()?;
         for schema in [EPOCH, PROPOSALS, ATTESTATIONS] {
@@ -161,7 +204,63 @@ impl Store {
         revision: &str,
     ) -> Result<Proposal> {
         let wall = self.wall()?;
+        #[cfg(any(windows, target_os = "linux"))]
+        let observer = self.observer.clone();
+        #[cfg(any(windows, target_os = "linux"))]
+        if let Some(run) = &observer {
+            self.connection.busy_timeout(Duration::ZERO)?;
+            match self
+                .connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+            {
+                Ok(tx) => {
+                    return Self::commit_proposal(tx, wall, Some(run), attempt, epoch, revision);
+                }
+                Err(error)
+                    if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) =>
+                {
+                    run.proposal_wait(true).map_err(probe_error)?;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
         let transaction = self.operation()?;
+        #[cfg(any(windows, target_os = "linux"))]
+        let transaction = match self.operation() {
+            Ok(tx) => tx,
+            Err(error) => {
+                if let Some(run) = &observer {
+                    let busy = error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy);
+                    run.proposal_error(busy).map_err(probe_error)?;
+                }
+                return Err(error);
+            }
+        };
+        Self::commit_proposal(
+            transaction,
+            wall,
+            #[cfg(any(windows, target_os = "linux"))]
+            observer.as_ref(),
+            attempt,
+            epoch,
+            revision,
+        )
+    }
+
+    fn commit_proposal(
+        transaction: rusqlite::Transaction<'_>,
+        wall: Option<Wall>,
+        #[cfg(any(windows, target_os = "linux"))] observer: Option<&Lifecycle>,
+        attempt: &str,
+        epoch: &str,
+        revision: &str,
+    ) -> Result<Proposal> {
+        #[cfg(any(windows, target_os = "linux"))]
+        if let Some(run) = observer {
+            run.proposal_wait(false).map_err(probe_error)?;
+            check_wall(wall)?;
+        }
         let commit_id = transaction.query_row(
             "INSERT INTO attempt_proposals (id, epoch, commit_id, revision, result)
              SELECT id, ?2, lower(hex(randomblob(16))), ?3, 'accepted'
@@ -171,8 +270,16 @@ impl Store {
             params![attempt, epoch, revision],
             |row| row.get(0),
         )?;
+        #[cfg(any(windows, target_os = "linux"))]
+        if let Some(run) = observer {
+            run.barrier("proposal-commit").map_err(probe_error)?;
+        }
         check_wall(wall)?;
         transaction.commit()?;
+        #[cfg(any(windows, target_os = "linux"))]
+        if let Some(run) = observer {
+            run.barrier("proposal-returned").map_err(probe_error)?;
+        }
         Ok(Proposal { commit_id })
     }
 
@@ -222,6 +329,10 @@ impl Store {
         }
         Ok(Self {
             connection,
+            #[cfg(any(windows, target_os = "linux"))]
+            observer: None,
+            #[cfg(any(windows, target_os = "linux"))]
+            clock: Clock::System,
             access: Access::Legacy,
         })
     }
@@ -276,6 +387,10 @@ impl Store {
     }
 
     pub(crate) fn reject_judge(&mut self, attempt: &str) -> Result<()> {
+        #[cfg(any(windows, target_os = "linux"))]
+        if let Some(run) = &self.observer {
+            run.barrier("judge-write").map_err(probe_error)?;
+        }
         let wall = self.wall()?;
         let transaction = self.operation()?;
         let recorded = transaction.execute(
@@ -297,6 +412,10 @@ impl Store {
     }
 
     pub(crate) fn finish(&mut self, attempt: &str, good: bool) -> Result<bool> {
+        #[cfg(any(windows, target_os = "linux"))]
+        if !good && let Some(run) = &self.observer {
+            run.barrier("engine-write").map_err(probe_error)?;
+        }
         let wall = self.wall()?;
         let transaction = self.operation()?;
         let state = if good {
@@ -319,8 +438,13 @@ impl Store {
     }
 }
 
-fn check_wall(wall: Option<Instant>) -> Result<()> {
-    if wall.is_some_and(|end| Instant::now() >= end) {
+#[cfg(any(windows, target_os = "linux"))]
+fn probe_error(error: std::io::Error) -> Error {
+    Error::ToSqlConversionFailure(Box::new(error))
+}
+
+fn check_wall(wall: Option<Wall>) -> Result<()> {
+    if wall.is_some_and(|limit| limit.now() >= limit.end) {
         return Err(Error::InvalidQuery);
     }
     Ok(())
