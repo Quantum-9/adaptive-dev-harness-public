@@ -83,7 +83,7 @@ gate_nextest() (
 	owner=$(id -u)
 	case $platform in
 	MINGW* | MSYS* | CYGWIN*)
-		native=$(pwsh.exe -NoProfile -NonInteractive -File tests/proof/native/m0-acceptance-native.ps1 -Mode receipts)
+		native=$(pwsh.exe -NoProfile -NonInteractive -File "${0%/*}/../tests/proof/native/m0-acceptance-native.ps1" -Mode receipts)
 		receipts=$(cygpath -au "$native")
 		native_parent=$(cygpath -alw "${TMP:-$TEMP}")
 		parent=$(cygpath -au "$native_parent")
