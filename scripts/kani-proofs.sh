@@ -126,6 +126,11 @@ kani_log=$kani_run/fetch.log
 CARGO_NET_OFFLINE=true
 export CARGO_NET_OFFLINE
 
+kani_log=$kani_run/metadata.log
+(cd "$kani_dir" && exec cargo metadata --locked --no-deps --format-version 1) >"$kani_run/packages" 2>"$kani_log" || kani_fail 'could not read the packages'
+kani_log=
+! grep -Eq '"kind":\["(custom-build|proc-macro)"\]' "$kani_run/packages" || kani_fail 'a package of ours runs code during the build'
+
 kani_log=$kani_run/build.log
 (
 	cd "$kani_dir" || exit 125

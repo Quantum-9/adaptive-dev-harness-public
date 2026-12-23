@@ -39,6 +39,8 @@ done
 git -c core.quotePath=false ls-tree -r "$kani_head" >"$kani_run/tree"
 kani_odd=$(awk '$1 !~ /^100(644|755)$/ { sub(/^[^\t]*\t/, ""); print; exit }' "$kani_run/tree")
 [ -z "$kani_odd" ] || kani_fail "$kani_odd is not an ordinary file"
+kani_steers=$(awk '{ sub(/^[^\t]*\t/, "") } tolower($0) ~ /(^|\/)\.cargo\/|^target\// { print; exit }' "$kani_run/tree")
+[ -z "$kani_steers" ] || kani_fail "$kani_steers would change the build"
 git -c tar.umask=0022 archive --format=tar --output="$kani_run/head.tar" "$kani_head"
 mkdir "$kani_run/all"
 tar -xf "$kani_run/head.tar" -C "$kani_run/all"
