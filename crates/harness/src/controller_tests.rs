@@ -5,6 +5,9 @@ use std::fs;
 use std::io;
 use std::path::PathBuf;
 
+#[path = "controller_publish_tests.rs"]
+mod publish;
+
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 struct Scratch {
