@@ -124,6 +124,48 @@ fn three_skips_for_one_selection_do_not_name_another() {
 }
 
 #[test]
+fn one_pass_beside_existing_controls_gives_no_message_wherever_the_pass_is() {
+    for (linux, windows, macos) in [
+        ("pass", "existing", "existing"),
+        ("existing", "pass", "existing"),
+        ("existing", "existing", "pass"),
+        ("pass", "existing", "not compiled"),
+        ("not compiled", "pass", "existing"),
+        ("existing", "not compiled", "pass"),
+    ] {
+        assert_eq!(
+            outcomes(&["a"], linux, windows, macos),
+            Vec::<String>::new(),
+            "{linux}, {windows}, {macos}"
+        );
+    }
+}
+
+#[test]
+fn existing_controls_without_a_pass_name_the_selection() {
+    for (linux, windows, macos) in [
+        ("existing", "existing", "existing"),
+        ("not compiled", "existing", "existing"),
+        ("existing", "not compiled", "not compiled"),
+        ("not compiled", "existing", "not compiled"),
+        ("not compiled", "not compiled", "existing"),
+    ] {
+        let got = outcomes(&["a"], linux, windows, macos);
+        assert!(names(&got, &key("a")), "{linux}, {windows}, {macos}");
+    }
+}
+
+#[test]
+fn existing_control_without_a_pass_does_not_name_another_that_has_one() {
+    let linux = report("Linux", &[("a", "existing"), ("b", "existing")]);
+    let windows = report("Windows", &[("a", "existing"), ("b", "existing")]);
+    let macos = report("macOS", &[("a", "existing"), ("b", "pass")]);
+    let got = run(&wanted(&["a", "b"]), [&linux, &windows, &macos]);
+    assert!(names(&got, &key("a")), "{got:?}");
+    assert!(!names(&got, &key("b")), "{got:?}");
+}
+
+#[test]
 fn any_other_outcome_names_the_selection_and_not_another() {
     for outcome in [
         "fail",

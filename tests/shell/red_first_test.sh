@@ -1851,6 +1851,148 @@ rf_expect_pass 'ordinary assertion failure after a successful setup script'
 rf_expect_report 'ordinary assertion failure after setup' "{\"head\":\"$rf_head\",\"os\":\"Linux\",\"results\":{\"$rf_red pkg::suite setup_case\":\"pass\"}}"
 rf_finish
 
+rf_start control_for_a_test_that_is_new_on_one_system_passes_the_matrix
+rf_dir=$rf_tmp/cross_os_control
+mkdir -p "$rf_dir/src" "$rf_dir/tests"
+git -C "$rf_dir" init -q --template=
+git -C "$rf_dir" config --local core.autocrlf false
+printf '/target\n' >"$rf_dir/.gitignore"
+printf '[package]\nname = "pkg"\nversion = "0.1.0"\nedition = "2021"\n\n[workspace]\n' >"$rf_dir/Cargo.toml"
+printf 'version = 4\n\n[[package]]\nname = "pkg"\nversion = "0.1.0"\n' >"$rf_dir/Cargo.lock"
+printf 'pub fn answer() -> u32 { 42 }\n' >"$rf_dir/src/lib.rs"
+cat >"$rf_dir/build.rs" <<'EOF'
+fn main() {
+    println!("cargo:rerun-if-env-changed=RUNNER_OS");
+    println!("cargo:rustc-check-cfg=cfg(matrix_macos)");
+    if std::env::var("RUNNER_OS").as_deref() == Ok("macOS") {
+        println!("cargo:rustc-cfg=matrix_macos");
+    }
+}
+EOF
+cat >"$rf_dir/tests/suite.rs" <<'EOF'
+#[cfg(not(matrix_macos))]
+#[test]
+fn cross_os_control() {
+    assert_eq!(pkg::answer(), 42);
+}
+EOF
+git -C "$rf_dir" add -A
+git -C "$rf_dir" -c commit.gpgsign=false commit -q -m 'Start with the control on Linux and Windows' -m 'Why: the base has platform-limited coverage.'
+rf_base=$(git -C "$rf_dir" rev-parse HEAD)
+sed '1d' "$rf_dir/tests/suite.rs" >"$rf_tmp/expanded-suite.rs"
+mv -- "$rf_tmp/expanded-suite.rs" "$rf_dir/tests/suite.rs"
+git -C "$rf_dir" add -- tests/suite.rs
+git -C "$rf_dir" -c commit.gpgsign=false commit -q -m 'Enable the same test on macOS' -m 'Why: control pkg::suite cross_os_control — the existing answer is also correct on macOS' -m 'Why: expand coverage to all runners.'
+rf_head=$(git -C "$rf_dir" rev-parse HEAD)
+rf_key="$rf_head pkg::suite cross_os_control"
+for rf_os in Linux Windows macOS; do
+	rm -f -- "$rf_dir/target/red-first/report.json"
+	RUNNER_OS=$rf_os rf_real_run
+	rf_expect_pass "$rf_os cross-system control"
+	rf_outcome=existing
+	if [ "$rf_os" = macOS ]; then
+		rf_outcome=pass
+	fi
+	rf_expect_report "$rf_os cross-system control" "{\"head\":\"$rf_head\",\"os\":\"$rf_os\",\"results\":{\"$rf_key\":\"$rf_outcome\"}}"
+	if [ "$rf_status" -ne 0 ]; then
+		rf_report=
+	fi
+	case $rf_os in
+	Linux) rf_linux=$rf_report ;;
+	Windows) rf_windows=$rf_report ;;
+	macOS) rf_macos=$rf_report ;;
+	esac
+done
+rf_combine "$rf_linux" "$rf_windows" "$rf_macos"
+rf_expect_pass 'combined cross-system control'
+rf_finish
+
+rf_start control_for_a_test_that_is_new_nowhere_fails_the_matrix
+rf_listing='T Linux pkg::suite old_control run
+T macOS pkg::suite old_control run'
+rf_repo nowhere_new "$rf_listing"
+rf_commit "$rf_listing" 'Declare an unchanged control
+
+Why: control pkg::suite old_control — the original answer still passes
+Why: check whether the declaration adds coverage.'
+rf_key="$rf_last pkg::suite old_control"
+rf_linux="{\"head\":\"$rf_last\",\"os\":\"Linux\",\"results\":{\"$rf_key\":\"existing\"}}"
+rf_windows="{\"head\":\"$rf_last\",\"os\":\"Windows\",\"results\":{\"$rf_key\":\"not compiled\"}}"
+rf_macos="{\"head\":\"$rf_last\",\"os\":\"macOS\",\"results\":{\"$rf_key\":\"existing\"}}"
+rf_combine "$rf_linux" "$rf_windows" "$rf_macos"
+rf_expect_violation 'no runner reports a new control'
+rf_expect_stderr 'no runner reports a new control' "$rf_key"
+rf_macos="{\"head\":\"$rf_last\",\"os\":\"macOS\",\"results\":{\"$rf_key\":\"pass\"}}"
+rf_combine "$rf_linux" "$rf_windows" "$rf_macos"
+rf_expect_pass 'the same matrix with a new control on macOS'
+rf_finish
+
+rf_start existing_control_must_still_pass_at_introduction_and_head
+for rf_revision in introduction head; do
+	rf_repo "existing_control_$rf_revision" 'T Linux pkg::suite old_control run'
+	rf_intro_listing='T all pkg::suite old_control run'
+	rf_head_listing=$rf_intro_listing
+	rf_failure='F Linux pkg::suite old_control'
+	if [ "$rf_revision" = introduction ]; then
+		rf_intro_listing="$rf_intro_listing
+$rf_failure"
+	else
+		rf_head_listing="$rf_head_listing
+$rf_failure"
+	fi
+	rf_commit "$rf_intro_listing" 'Enable the existing control on more systems
+
+Why: control pkg::suite old_control — the same behaviour should hold everywhere
+Why: expand test coverage.'
+	rf_intro=$rf_last
+	rf_commit "$rf_head_listing" 'Advance to a distinct head
+
+Why: verify the result at both revisions.'
+	rf_run "$rf_base"
+	rf_expect_violation "existing control failing at $rf_revision"
+	if [ "$rf_revision" = introduction ]; then
+		rf_expect_stderr 'existing control failing at introduction' "$rf_intro invalid introduction pkg::suite old_control"
+	else
+		rf_expect_stderr 'existing control failing at HEAD' "$rf_last invalid head $rf_intro pkg::suite old_control"
+	fi
+	rf_expect_stderr "existing control failing at $rf_revision" 'FAIL red-first: 1 problems'
+done
+rf_finish
+
+rf_start control_for_a_test_that_was_ignored_before_is_rejected
+rf_repo ignored_control 'T Linux pkg::suite ignored_control ignored'
+rf_commit 'T all pkg::suite ignored_control run' 'Enable the ignored test
+
+Why: control pkg::suite ignored_control — it now passes on all runners
+Why: exercise the previously ignored test.'
+rf_run "$rf_base"
+rf_expect_violation 'a compiled but ignored test declared as a control'
+rf_expect_stderr 'a compiled but ignored test declared as a control' "$rf_last missing Red: or invalid classification pkg::suite ignored_control"
+rf_finish
+
+rf_start red_marker_is_never_reported_as_existing
+rf_repo existing_red 'T all pkg::suite regression run'
+rf_commit 'T all pkg::suite regression run
+F all pkg::suite regression' 'Extend a test to cover a regression
+
+Red: pkg::suite regression
+Why: the new assertion exposes the bug.'
+rf_intro=$rf_last
+rf_commit 'T all pkg::suite regression run' 'Fix the regression
+
+Why: the extended test now passes.'
+rf_key="$rf_intro pkg::suite regression"
+rf_run "$rf_base"
+rf_expect_pass 'red evidence from an existing test'
+rf_expect_report 'a red marker on an existing test' "{\"head\":\"$rf_last\",\"os\":\"Linux\",\"results\":{\"$rf_key\":\"pass\"}}"
+rf_linux="{\"head\":\"$rf_last\",\"os\":\"Linux\",\"results\":{\"$rf_key\":\"existing\"}}"
+rf_windows="{\"head\":\"$rf_last\",\"os\":\"Windows\",\"results\":{\"$rf_key\":\"pass\"}}"
+rf_macos="{\"head\":\"$rf_last\",\"os\":\"macOS\",\"results\":{\"$rf_key\":\"pass\"}}"
+rf_combine "$rf_linux" "$rf_windows" "$rf_macos"
+rf_expect_violation 'an existing outcome for a red marker'
+rf_expect_stderr 'an existing outcome for a red marker' "$rf_key"
+rf_finish
+
 printf 'red-first: %s failed, %s skipped\n' "$rf_failed" "$rf_skipped"
 if [ "$rf_failed" -ne 0 ]; then
 	exit 1
