@@ -29,7 +29,8 @@ fn changed_lines(
     c: &str,
     path: &str,
 ) -> Result<(BTreeSet<usize>, BTreeMap<usize, usize>)> {
-    let diff = String::from_utf8(patch(&["-U0"], p, c, &[&format!(":(literal){path}")])?)?;
+    let bytes = patch(&["-U0"], p, c, &[&format!(":(literal){path}")])?;
+    let diff = String::from_utf8_lossy(&bytes);
     let mut added = BTreeSet::new();
     let mut unchanged_from = BTreeMap::from([(1, 1)]);
     for hunk in diff.lines().filter(|s| s.starts_with("@@ ")) {
@@ -431,6 +432,10 @@ pub fn hits(path: &str, text: &str, added: &BTreeSet<usize>) -> Result<Hits> {
         .collect())
 }
 
+fn text_of(sha: &str, path: &str) -> Result<String> {
+    Ok(String::from_utf8_lossy(&blob(sha, path)?).into_owned())
+}
+
 pub(crate) fn content(parent: &str, sha: &str, path: &str, status: &str) -> Result<SourceHits> {
     let mut sourced = SourceHits::new();
     if syntax(path).is_none() {
@@ -440,13 +445,13 @@ pub(crate) fn content(parent: &str, sha: &str, path: &str, status: &str) -> Resu
     let text = if status == "D" {
         String::new()
     } else {
-        blob(sha, path)?
+        text_of(sha, path)?
     };
     let (mut counted, unchanged): (Spans, Spans) = spans(path, &text)?
         .into_iter()
         .partition(|(line, end, ..)| added.range(line..=end).next().is_some());
     if !unchanged.is_empty() {
-        let parent_text = blob(parent, path)?;
+        let parent_text = text_of(parent, path)?;
         let before: BTreeSet<_> = spans(path, &parent_text)?
             .into_iter()
             .map(|(line, _, kind, place)| (line, kind, place))
@@ -468,7 +473,7 @@ pub(crate) fn content(parent: &str, sha: &str, path: &str, status: &str) -> Resu
         let old = if status == "A" {
             String::new()
         } else {
-            blob(parent, path)?
+            text_of(parent, path)?
         };
         lint_changes(&old, &text, &mut sourced)?;
     }
