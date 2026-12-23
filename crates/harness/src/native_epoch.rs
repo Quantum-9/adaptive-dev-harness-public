@@ -27,7 +27,12 @@ impl NativeEpoch {
         Ok(Self { file })
     }
 
+    #[cfg(test)]
     pub(super) fn spend(&mut self) -> io::Result<bool> {
+        self.spend_if(|| Ok(()))
+    }
+
+    pub(super) fn spend_if(&mut self, live: impl FnOnce() -> io::Result<()>) -> io::Result<bool> {
         if self.file.metadata()?.len() != 1 {
             return Err(io::ErrorKind::InvalidData.into());
         }
@@ -36,6 +41,7 @@ impl NativeEpoch {
         match slot {
             [b'F'] => {
                 self.file.seek(SeekFrom::Start(0))?;
+                live()?;
                 self.file.write_all(b"S")?;
                 self.file.sync_all()?;
                 Ok(true)

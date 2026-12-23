@@ -186,6 +186,9 @@ impl Store {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         check_wall(deadline)?;
+        if deadline.is_none() && shape(&tx)?.0 != 3 {
+            return Err(Error::InvalidQuery);
+        }
         Ok(tx)
     }
 

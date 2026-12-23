@@ -21,11 +21,11 @@ pub(super) struct Reservation {
 
 impl Reservation {
     #[cfg(windows)]
-    pub(super) fn acquire(engine: &Path, git: &Path, _run: &Lifecycle) -> io::Result<(Self, bool)> {
+    pub(super) fn acquire(engine: &Path, git: &Path, run: &Lifecycle) -> io::Result<(Self, bool)> {
         let boundary = crate::native_boundary::NativeBoundary::verify(engine, git)?;
         let id = option_env!("ADH_M0_BUILD_NATIVE_EPOCH").ok_or(io::ErrorKind::InvalidInput)?;
         let mut slot = crate::native_epoch::NativeEpoch::open(&boundary.root, id)?;
-        let fresh = slot.spend()?;
+        let fresh = slot.spend_if(|| run.remaining().map(drop))?;
         Ok((
             Self {
                 epoch: id.to_owned(),
@@ -38,11 +38,7 @@ impl Reservation {
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn acquire(
-        engine: &Path,
-        _git: &Path,
-        _run: &Lifecycle,
-    ) -> io::Result<(Self, bool)> {
+    pub(super) fn acquire(engine: &Path, _git: &Path, run: &Lifecycle) -> io::Result<(Self, bool)> {
         use std::io::{Read, Write};
         use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
         let root = validate_boundary(engine)?;
@@ -50,6 +46,9 @@ impl Reservation {
         directory.try_lock().map_err(io::Error::other)?;
         let info = directory.metadata()?;
         let path = root.join("attempt.reserved");
+        if !path.try_exists()? {
+            run.remaining()?;
+        }
         let fresh = match OpenOptions::new()
             .write(true)
             .create_new(true)
