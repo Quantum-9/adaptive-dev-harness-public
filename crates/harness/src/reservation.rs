@@ -1,3 +1,4 @@
+use crate::lifecycle::Lifecycle;
 use crate::storage::{HoldReason, Store};
 #[cfg(target_os = "linux")]
 use std::fs::File;
@@ -20,7 +21,7 @@ pub(super) struct Reservation {
 
 impl Reservation {
     #[cfg(windows)]
-    pub(super) fn acquire(engine: &Path, git: &Path) -> io::Result<(Self, bool)> {
+    pub(super) fn acquire(engine: &Path, git: &Path, _run: &Lifecycle) -> io::Result<(Self, bool)> {
         let boundary = crate::native_boundary::NativeBoundary::verify(engine, git)?;
         let id = option_env!("ADH_M0_BUILD_NATIVE_EPOCH").ok_or(io::ErrorKind::InvalidInput)?;
         let mut slot = crate::native_epoch::NativeEpoch::open(&boundary.root, id)?;
@@ -37,7 +38,11 @@ impl Reservation {
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn acquire(engine: &Path, _git: &Path) -> io::Result<(Self, bool)> {
+    pub(super) fn acquire(
+        engine: &Path,
+        _git: &Path,
+        _run: &Lifecycle,
+    ) -> io::Result<(Self, bool)> {
         use std::io::{Read, Write};
         use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
         let root = validate_boundary(engine)?;
