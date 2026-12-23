@@ -37,7 +37,7 @@ These are defects, not allowed behaviour. The rule is [G15](../good-code.md#g15-
 
 Only these thirteen named defects were deferred ([round 60](grill-notes.md#round-60-second-judge-session-plan-decisions)). An entry leaves only in the commit that fixes it, after its regression test was independently red for the intended reason. A new entry needs explicit owner approval by name.
 
-| A suite that only skips | A shell suite skips every one of its cases. | Its Rust test in `shell_suites.rs` passes. | Lets a bad change through | `suite_that_only_skips_fails` |
+All thirteen are closed ([ADR-0021](../adr/0021-close-the-open-judge-bugs.md)).
 
 ## Working lessons
 
