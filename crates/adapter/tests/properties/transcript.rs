@@ -121,8 +121,7 @@ proptest! {
         let mut transcript = Transcript::new(&fake, None);
         let accepted = transcript.push(&bytes).is_ok();
         let ending = transcript.finish(Some(0), true).ending;
-        if blocked || !accepted {
-            prop_assert_ne!(ending, Ending::Finished);
-        }
+        prop_assume!(blocked || !accepted);
+        prop_assert_ne!(ending, Ending::Finished);
     }
 }
