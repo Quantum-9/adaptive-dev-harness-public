@@ -1,6 +1,7 @@
 pub mod audit;
 mod cover;
 pub mod events;
+mod hash;
 pub mod history;
 pub mod identity;
 mod json;
@@ -8,6 +9,7 @@ pub mod mutants;
 pub mod owners;
 pub mod red;
 pub mod scan;
+mod shell;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 

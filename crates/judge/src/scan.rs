@@ -1,6 +1,7 @@
 use crate::{
     Result,
     cover::{self, group},
+    hash,
     history::{blob, patch},
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -117,7 +118,7 @@ fn lint_changes(old: &str, new: &str, hits: &mut SourceHits) -> Result<()> {
     Ok(())
 }
 
-fn comment(text: &str, rust: bool, shell: bool) -> Option<&'static str> {
+pub(crate) fn comment(text: &str, rust: bool, shell: bool) -> Option<&'static str> {
     let body = text.trim_start();
     if body.starts_with("EXTERNAL: https://")
         || rust
@@ -131,48 +132,6 @@ fn comment(text: &str, rust: bool, shell: bool) -> Option<&'static str> {
         Some("shellcheck-directive")
     } else {
         Some("comment")
-    }
-}
-
-enum LineEnd<'a> {
-    Code,
-    Quoted,
-    Comment(&'a str),
-}
-
-fn line_end(line: &str, syntax: Syntax) -> LineEnd<'_> {
-    let shell = matches!(syntax, Syntax::Shell | Syntax::Justfile);
-    let mut quote = None;
-    let mut escaped = false;
-    let mut boundary = true;
-    for (i, c) in line.char_indices() {
-        let (before, rest) = line.split_at_checked(i).unwrap_or_default();
-        if escaped {
-            escaped = false;
-        } else if c == '\\' && (quote == Some('"') || shell && quote.is_none())
-            || syntax == Syntax::Yaml && quote == Some('\'') && rest.starts_with("''")
-        {
-            escaped = true;
-        } else if quote == Some(c) {
-            quote = None;
-        } else if quote.is_none() {
-            let before = before.trim_end();
-            let opens = shell
-                || syntax == Syntax::Toml
-                || before.is_empty()
-                || before.ends_with([':', '-', '[', '{', ',']);
-            if opens && matches!(c, '\'' | '"') {
-                quote = Some(c);
-            } else if c == '#' && (syntax == Syntax::Toml || boundary) {
-                return LineEnd::Comment(rest.strip_prefix('#').unwrap_or(rest));
-            }
-        }
-        boundary = c.is_whitespace() || ";|&()<>".contains(c);
-    }
-    if escaped || quote.is_some() {
-        LineEnd::Quoted
-    } else {
-        LineEnd::Code
     }
 }
 
@@ -400,55 +359,18 @@ fn rust_hits(text: &str) -> Result<Spans<'_>> {
     Ok(hits)
 }
 
-fn hash_hits(text: &str, hook: bool, syntax: Syntax) -> Spans<'_> {
-    let mut hits = Spans::new();
-    let shell = syntax == Syntax::Shell;
-    let mut delimiter = None;
-    for (i, line) in text.lines().enumerate() {
-        if let Some(end) = delimiter {
-            if line.trim_start_matches('\t') == end {
-                delimiter = None;
-            }
-            continue;
-        }
-        if shell
-            && let Some((prefix, marker)) = line.rsplit_once("<<")
-            && !prefix.ends_with('<')
-            && matches!(line_end(prefix, syntax), LineEnd::Code)
-        {
-            let word = marker.strip_prefix('-').unwrap_or(marker).trim();
-            let end = ['\'', '"']
-                .into_iter()
-                .find_map(|q| word.strip_prefix(q)?.strip_suffix(q))
-                .unwrap_or(word);
-            if !end.is_empty()
-                && end.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
-                && text
-                    .lines()
-                    .skip(i + 1)
-                    .any(|s| s.trim_start_matches('\t') == end)
-            {
-                delimiter = Some(end);
-            }
-        }
-        if !(hook && i == 0 && line == "#!/bin/sh")
-            && let LineEnd::Comment(body) = line_end(line, syntax)
-            && let Some(kind) = comment(body, false, shell)
-        {
-            hits.push((i + 1, i + 1, kind, Place::default(), Extent::default()));
-        }
-    }
-    hits
+fn hash_hits(text: &str, hook: bool, syntax: hash::Syntax) -> Spans<'_> {
+    let exempt = hook && text.lines().next() == Some("#!/bin/sh");
+    hash::hits(text, syntax)
+        .into_iter()
+        .filter(|(line, _)| !(exempt && *line == 1))
+        .map(|(line, kind)| (line, line, kind, Place::default(), Extent::default()))
+        .collect()
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
 enum Syntax {
     Rust,
-    Shell,
-    Justfile,
-    Toml,
-    Yaml,
-    Other,
+    Hash(hash::Syntax),
 }
 
 fn syntax(path: &str) -> Option<Syntax> {
@@ -459,14 +381,14 @@ fn syntax(path: &str) -> Option<Syntax> {
         .to_ascii_lowercase();
     Some(match extension.as_str() {
         "rs" => Syntax::Rust,
-        _ if path.starts_with(".githooks/") => Syntax::Shell,
-        "sh" => Syntax::Shell,
-        "toml" => Syntax::Toml,
-        "yml" | "yaml" => Syntax::Yaml,
-        "txt" if path.starts_with(".config/") => Syntax::Other,
+        _ if path.starts_with(".githooks/") => Syntax::Hash(hash::Syntax::Shell),
+        "sh" => Syntax::Hash(hash::Syntax::Shell),
+        "toml" => Syntax::Hash(hash::Syntax::Toml),
+        "yml" | "yaml" => Syntax::Hash(hash::Syntax::Yaml),
+        "txt" if path.starts_with(".config/") => Syntax::Hash(hash::Syntax::Other),
         _ => match path {
-            "justfile" => Syntax::Justfile,
-            ".gitattributes" | ".gitignore" => Syntax::Other,
+            "justfile" => Syntax::Hash(hash::Syntax::Justfile),
+            ".gitattributes" | ".gitignore" => Syntax::Hash(hash::Syntax::Other),
             _ => return None,
         },
     })
@@ -476,7 +398,7 @@ fn spans<'a>(path: &str, text: &'a str) -> Result<Spans<'a>> {
     match syntax(path) {
         None => Ok(Spans::new()),
         Some(Syntax::Rust) => rust_hits(text),
-        Some(syntax) => Ok(hash_hits(text, path.starts_with(".githooks/"), syntax)),
+        Some(Syntax::Hash(syntax)) => Ok(hash_hits(text, path.starts_with(".githooks/"), syntax)),
     }
 }
 
