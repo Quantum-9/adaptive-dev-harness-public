@@ -219,3 +219,7 @@ fn validate_boundary(engine: &Path) -> io::Result<&Path> {
     }
     Ok(root)
 }
+
+#[cfg(test)]
+#[path = "reservation_tests.rs"]
+pub(crate) mod tests;
