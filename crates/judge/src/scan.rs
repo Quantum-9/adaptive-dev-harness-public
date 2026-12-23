@@ -151,6 +151,13 @@ fn line_end(line: &str, syntax: Syntax) -> LineEnd<'_> {
     }
 }
 
+fn blank(c: char) -> bool {
+    matches!(
+        c,
+        '\t'..='\r' | ' ' | '\u{85}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}'
+    )
+}
+
 #[derive(Clone, Copy)]
 struct Token<'a> {
     text: &'a str,
@@ -279,7 +286,7 @@ fn rust_hits(text: &str) -> Result<Spans<'_>> {
             if let Some(kind) = comment(first, true, false) {
                 hits.push((line, line, kind, Place::default()));
             }
-        } else if !word.trim().is_empty() {
+        } else if !word.chars().all(blank) {
             tokens.push(Token {
                 text: word,
                 line,
