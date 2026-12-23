@@ -6,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::{Result, json};
 
-fn git_bytes(args: &[&str]) -> Result<Vec<u8>> {
+fn run_git(args: &[&str]) -> Result<Output> {
     let mut command = Command::new("git");
     for (name, _) in std::env::vars_os() {
         if name
@@ -17,7 +17,7 @@ fn git_bytes(args: &[&str]) -> Result<Vec<u8>> {
             command.env_remove(name);
         }
     }
-    let result = command
+    Ok(command
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_ATTR_NOSYSTEM", "1")
@@ -27,7 +27,11 @@ fn git_bytes(args: &[&str]) -> Result<Vec<u8>> {
         .args(["-c", "core.quotePath=false"])
         .args(["-c", "diff.suppressBlankEmpty=false"])
         .args(args)
-        .output()?;
+        .output()?)
+}
+
+fn git_bytes(args: &[&str]) -> Result<Vec<u8>> {
+    let result = run_git(args)?;
     if !result.status.success() {
         return Err(format!("git failed: {}", args.first().ok_or("missing command")?).into());
     }
@@ -38,18 +42,23 @@ pub(crate) fn git(args: &[&str]) -> Result<String> {
     Ok(String::from_utf8(git_bytes(args)?)?)
 }
 
-pub(crate) fn revision(name: &str) -> Result<String> {
+pub(crate) fn revision(name: &str) -> Result<Option<String>> {
     if name.is_empty() || name.starts_with('-') {
-        return Err("invalid revision".into());
+        return Ok(None);
     }
-    Ok(git(&[
+    let commit = format!("{name}^{{commit}}");
+    let found = run_git(&[
         "rev-parse",
         "--verify",
+        "--quiet",
         "--end-of-options",
-        &format!("{name}^{{commit}}"),
-    ])?
-    .trim()
-    .to_owned())
+        &commit,
+    ])?;
+    match found.status.code() {
+        Some(0) => Ok(Some(String::from_utf8(found.stdout)?.trim().to_owned())),
+        Some(1) => Ok(None),
+        _ => Err(format!("git failed: rev-parse {name}").into()),
+    }
 }
 
 pub(crate) struct History {
@@ -64,7 +73,9 @@ impl History {
         let [name] = args else {
             return Err(bad().into());
         };
-        let base = revision(name).map_err(|_| bad())?;
+        let base = revision(name)
+            .map_err(|e| format!("{check}: {e}"))?
+            .ok_or_else(bad)?;
         let start = git(&["merge-base", &base, "HEAD"])?.trim().to_owned();
         let mut commits = Vec::new();
         let lines = git(&[
