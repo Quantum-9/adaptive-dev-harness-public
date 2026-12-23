@@ -60,7 +60,11 @@ impl Fixture {
     #[cfg(target_os = "linux")]
     fn acquire(&self) -> io::Result<(Reservation, bool)> {
         within(&self.root.join("repo"), || {
-            Reservation::acquire(&self.engine, &self.engine)
+            Reservation::acquire(
+                &self.engine,
+                &self.engine,
+                &crate::lifecycle::Lifecycle::begin()?,
+            )
         })
     }
 
@@ -351,7 +355,10 @@ mod linux {
     use std::path::{Path, PathBuf};
 
     fn refused(engine: &Path, directory: &Path) -> bool {
-        within(directory, || Reservation::acquire(engine, engine)).is_err()
+        within(directory, || {
+            Reservation::acquire(engine, engine, &crate::lifecycle::Lifecycle::begin()?)
+        })
+        .is_err()
     }
 
     fn with_mode(path: &Path, mode: u32) -> io::Result<()> {

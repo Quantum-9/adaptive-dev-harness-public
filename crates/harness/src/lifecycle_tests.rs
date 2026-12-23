@@ -274,11 +274,11 @@ fn the_store_refuses_work_at_the_deadline() -> TestResult {
     Ok(())
 }
 
-fn write_failure(store: &mut Store, cause: Decision) -> rusqlite::Result<()> {
+fn write_failure(store: &mut Store, cause: Decision) -> rusqlite::Result<bool> {
     if cause == Decision::JudgeRejected {
-        store.reject_judge(ATTEMPT)
+        store.reject_judge(ATTEMPT).map(|()| true)
     } else {
-        store.finish(ATTEMPT, false).map(drop)
+        store.finish(ATTEMPT, false)
     }
 }
 

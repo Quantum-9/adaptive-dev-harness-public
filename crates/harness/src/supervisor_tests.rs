@@ -729,7 +729,14 @@ fn cleanup_waits_for_an_outstanding_launch() {
         std::thread::sleep(std::time::Duration::from_millis(100));
         launcher.state().launching = false;
     });
-    let outcome = super::cleanup(&run, None, super::HoldReason::Indeterminate, false, None);
+    let outcome = super::cleanup(
+        &run,
+        None,
+        super::HoldReason::Indeterminate,
+        false,
+        None,
+        super::start_helper,
+    );
     assert!(
         matches!(outcome, Ok(false)),
         "rule: cleanup waits for an outstanding launch: {outcome:?}"

@@ -84,7 +84,7 @@ impl Lifecycle {
     pub(crate) fn record_failure(
         &self,
         cause: Decision,
-        write: impl FnOnce() -> rusqlite::Result<()>,
+        write: impl FnOnce() -> rusqlite::Result<bool>,
     ) -> io::Result<bool> {
         self.before_write(cause)?;
         if cause == Decision::EngineExit(0) {
