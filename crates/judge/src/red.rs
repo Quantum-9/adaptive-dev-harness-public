@@ -214,7 +214,7 @@ pub(crate) fn run(args: &[String]) -> Result<u8> {
             args
         },
     )?;
-    let head = history::revision("HEAD")?;
+    let head = history::revision("HEAD")?.ok_or("missing HEAD")?;
     let mut errors = Vec::new();
     if combine_args {
         let expected = keys(&range, &mut errors)?;
