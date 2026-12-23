@@ -25,15 +25,29 @@ fn report(os: &str, head: &str, results: &Map) -> Result<()> {
     Ok(())
 }
 
-fn keys(range: &History, errors: &mut Vec<String>) -> Result<BTreeSet<String>> {
-    let mut expected = BTreeSet::new();
+fn keys(range: &History, errors: &mut Vec<String>) -> Result<BTreeMap<String, Mode>> {
+    let mut expected = BTreeMap::new();
     for sha in &range.commits {
         let message = history::message(sha)?;
-        for pair in identity::selections(sha, &message, errors).keys() {
-            expected.insert(format!("{sha} {pair}"));
+        for (pair, mode) in identity::selections(sha, &message, errors) {
+            expected.insert(format!("{sha} {pair}"), mode);
         }
     }
     Ok(expected)
+}
+
+fn misplaced(modes: &BTreeMap<String, Mode>, reports: [(&str, &str); 3]) -> Vec<String> {
+    let mut errors = Vec::new();
+    for (os, data) in reports {
+        let value = json::parse(data.as_bytes()).unwrap_or(Value::Null);
+        let outcome = |key: &str| value.get("results")?.get(key)?.as_str();
+        for (key, mode) in modes {
+            if *mode != Mode::Control && outcome(key) == Some("existing") {
+                errors.push(format!("{os} missing or failed {key}"));
+            }
+        }
+    }
+    errors
 }
 
 pub fn combine(expected: &BTreeSet<String>, head: &str, reports: [(&str, &str); 3]) -> Vec<String> {
@@ -57,7 +71,7 @@ pub fn combine(expected: &BTreeSet<String>, head: &str, reports: [(&str, &str); 
                 Some("pass") => {
                     passed.insert(key);
                 }
-                Some("not compiled") => {}
+                Some("not compiled" | "existing") => {}
                 _ => errors.push(format!("{os} missing or failed {key}")),
             }
         }
@@ -75,15 +89,16 @@ struct Selection {
     original: String,
     current: String,
     compiled: bool,
+    existing: bool,
 }
 
 fn introduction(
-    sha: &str,
-    new: &Listing,
+    change: &Transition<'_>,
     choices: &Selections,
     pending: &mut Vec<Selection>,
     errors: &mut Vec<String>,
 ) -> Result<()> {
+    let Transition { sha, new, .. } = *change;
     if choices.is_empty() {
         return Ok(());
     }
@@ -98,6 +113,7 @@ fn introduction(
                 original: pair.clone(),
                 current: pair.clone(),
                 compiled,
+                existing: *mode == Mode::Control && change.existing(pair),
             });
         }
         Ok(())
@@ -125,7 +141,8 @@ fn finish(
             } else if let Err(e) = events::check(dir, head, list, pair, false) {
                 errors.push(format!("{head} invalid head {key} now {pair}: {e}"));
             } else {
-                results.insert(key, "pass".to_owned());
+                let outcome = if item.existing { "existing" } else { "pass" };
+                results.insert(key, outcome.to_owned());
             }
         }
         Ok(())
@@ -187,12 +204,13 @@ fn verify(range: &History, head: &str, errors: &mut Vec<String>) -> Result<()> {
             names: &names,
             origins: &origins,
         };
-        origins = change.classify(
+        let next = change.classify(
             &choices,
             |key| identity::witnessed(&range.start, key),
             errors,
         )?;
-        introduction(sha, &new, &choices, &mut pending, errors)?;
+        introduction(&change, &choices, &mut pending, errors)?;
+        origins = next;
         parent = sha;
         old = new;
     }
@@ -212,10 +230,12 @@ pub(crate) fn run(args: &[String]) -> Result<u8> {
     let head = history::revision("HEAD")?.ok_or("missing HEAD")?;
     let mut errors = Vec::new();
     if combine_args {
-        let expected = keys(&range, &mut errors)?;
+        let modes = keys(&range, &mut errors)?;
+        let expected = modes.keys().cloned().collect();
         let [linux, windows, macos] = ["RED_LINUX", "RED_WINDOWS", "RED_MACOS"]
             .map(|name| env::var(name).unwrap_or_default());
         let reports = [("Linux", &*linux), ("Windows", &windows), ("macOS", &macos)];
+        errors.extend(misplaced(&modes, reports));
         errors.extend(combine(&expected, &head, reports));
     } else if let Err(e) = verify(&range, &head, &mut errors) {
         let msg = e.to_string();
