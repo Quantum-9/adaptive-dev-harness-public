@@ -29,10 +29,8 @@ fn keys(range: &History, errors: &mut Vec<String>) -> Result<BTreeSet<String>> {
     let mut expected = BTreeSet::new();
     for sha in &range.commits {
         let message = history::message(sha)?;
-        for (pair, mode) in identity::selections(sha, &message, errors) {
-            if mode != Mode::Availability {
-                expected.insert(format!("{sha} {pair}"));
-            }
+        for pair in identity::selections(sha, &message, errors).keys() {
+            expected.insert(format!("{sha} {pair}"));
         }
     }
     Ok(expected)
@@ -86,14 +84,11 @@ fn introduction(
     pending: &mut Vec<Selection>,
     errors: &mut Vec<String>,
 ) -> Result<()> {
-    if !choices.values().any(|m| *m != Mode::Availability) {
+    if choices.is_empty() {
         return Ok(());
     }
     history::with_clone(sha, |dir| {
         for (pair, mode) in choices {
-            if *mode == Mode::Availability {
-                continue;
-            }
             let compiled = new.compiled.contains_key(pair);
             if compiled && let Err(e) = events::check(dir, sha, new, pair, *mode == Mode::Red) {
                 errors.push(format!("{sha} invalid introduction {pair}: {e}"));
