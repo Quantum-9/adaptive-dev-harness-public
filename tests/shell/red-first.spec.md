@@ -29,7 +29,7 @@ Run at the repository root on Linux, Windows and macOS. Automate Rust only (roun
 Use the audit's [commit pairs](audit.spec.md#the-diff-it-reads) and [shared listing helper and target directory](audit.spec.md#shared-rust-test-listing). Build and list the merge base and **every** commit, including unmarked commits. On each runner compare both the compiled inventory and the runnable set at parent P and commit C. Identity is the exact pair of binary ID and test name.
 
 - **Rename only.** Read `Audit: test-removed PATH — OLD-B OLD-T — rename to NEW-B NEW-T — REASON` from C. Build the one-to-one mapping from **compiled** inventories at the base and head of each change (P and C). Require OLD only at P and NEW only at C. Check the changed path and non-blank reason even when the audit emits no removal. Compose those mappings from the PR base to HEAD, including for earlier red markers. A runnable OLD also needs the [audit finding](audit.spec.md#removed-or-skipped-tests), which this same line declares. Never infer a rename from counts.
-- **Availability only.** For an unchanged test filtered or ignored at P and runnable at C, declare `Why: availability BINARY-ID TEST-NAME — REASON` in C using the C identity. Verify both states, following any rename first. Require a runnable listing of the same logical test on this runner at the merge base or an earlier commit on the base branch. Follow validated renames backwards and record the witness SHA. A PR-only appearance, mere compilation or a declaration alone proves nothing. Without a witness the first runnable commit requires `Red:` even across a rename. A passing control cannot substitute for that evidence: it is valid only for a test that is newly runnable and not compiled at P. A failed history lookup fails the check.
+- **Availability only.** For an unchanged test filtered or ignored at P and runnable at C, declare `Why: availability BINARY-ID TEST-NAME — REASON` in C using the C identity. Verify both states, following any rename first. Require a runnable listing of the same logical test on this runner at the merge base or an earlier commit on the base branch. Follow validated renames backwards and record the witness SHA. A PR-only appearance, mere compilation or a declaration alone proves nothing. Without a witness the first runnable commit requires `Red:` even across a rename. A passing control cannot substitute for that evidence: it is valid only for a test that is newly runnable and not compiled at P, on at least one runner ([Platform applicability](#platform-applicability)). A failed history lookup fails the check.
 - A pure rename with unchanged availability needs no new `Red:`. A filtered test renamed and made runnable together needs both declarations and the base witness to qualify for the same exemption. Reviewers verify that the test behaviour is unchanged and the stated reason explains the change. Reject ambiguous mappings, empty reasons and conflicting classifications. A changed test covering a new regression still needs its own marker.
 
 ### Platform applicability
@@ -38,9 +38,10 @@ For each marker, control or availability declaration, compare the compiled inven
 
 - Present at both revisions means applicable. Require the results below on that runner. An ignored or filtered selection fails because it is compiled but cannot supply the required evidence.
 - Absent at both means skip execution there and explicitly report `not compiled` with the OS, introducing SHA and original pair. Neither a build or listing failure nor a skipped test result qualifies.
+- A control whose test was already compiled **and** runnable at P is `existing` on that runner ([ADR-0024](../../docs/adr/0024-controls-new-on-one-system.md)). It is no error there. The test must still pass at C and at HEAD. A test that was compiled at P but ignored or filtered there is not `existing`: the control is invalid.
 - Present at only one revision fails there. A test must demonstrate both outcomes on the same runner.
 
-CI combines all three reports for the same PR head, keyed by introducing SHA and original pair. Require one report per runner for each selection, at least one applicable runner per selection and success on **every** applicable runner. Missing evidence or three skips for even one marker fails the combined check. A local result alone establishes only that runner's outcome. So a declaration for a test that no runner compiles, for example a misspelt one, fails the combined check like any other selection.
+CI combines all three reports for the same PR head, keyed by introducing SHA and original pair. Require one report per runner for each selection, at least one applicable runner per selection and success on **every** applicable runner. Missing evidence or three skips for even one marker fails the combined check. A control also needs at least one runner with `pass`, where its test is new. With only `existing` and `not compiled`, name the control and fail. A local result alone establishes only that runner's outcome. So a declaration for a test that no runner compiles, for example a misspelt one, fails the combined check like any other selection.
 
 Each successful run writes one line of JSON to `target/red-first/report.json` and, when `GITHUB_OUTPUT` is set, appends `OS=JSON` there. Use `RUNNER_OS` (Linux, Windows or macOS, defaulting to the host) for OS. The report has exactly these fields, with full commit SHAs:
 
@@ -48,7 +49,7 @@ Each successful run writes one line of JSON to `target/red-first/report.json` an
 {"head":"HEAD_SHA","os":"Windows","results":{"INTRO_SHA BINARY-ID TEST-NAME":"pass"}}
 ```
 
-Each value is `pass` or `not compiled`. Run `sh scripts/red-first.sh --combine BASE` with the three JSON strings in `RED_LINUX`, `RED_WINDOWS` and `RED_MACOS`. Check each report against its expected OS, HEAD and the exact selections from Git messages in this range. Reject missing or extra entries, any other outcome and any selection with three skips. A failed job fails the combined check even if it left a report. Use the same success and violation exits as the local check.
+Each value is `pass`, `not compiled`, or for a control only `existing`. Run `sh scripts/red-first.sh --combine BASE` with the three JSON strings in `RED_LINUX`, `RED_WINDOWS` and `RED_MACOS`. Check each report against its expected OS, HEAD and the exact selections from Git messages in this range. Reject missing or extra entries, any other outcome and any selection with three skips. A failed job fails the combined check even if it left a report. Use the same success and violation exits as the local check.
 
 ### Results
 
@@ -88,9 +89,9 @@ pub fn combine(expected: &BTreeSet<String>, head: &str, reports: [(&str, &str); 
 
 - `selections` adds one error per malformed, duplicate or conflicting line, starting with `sha`. A pair with a duplicate line keeps one of its modes.
 - `renames` maps each declared OLD pair to its NEW pair. `paths` holds the paths this commit changed. It skips a rename whose two names are absent on both sides, because another platform compiles them, and fails on any other unmatched or ambiguous one. `previous` gives the old name of a pair, or the pair itself when it was not renamed.
-- `classify` checks one commit against its parent. `names` is that commit's rename map. `origins` maps each pair compiled at the parent, when its history reaches the PR base, to its name there. It returns the same map for this commit. `witnessed` answers whether that base name was runnable on the base branch, and is called only when an availability declaration needs it. Each pair that breaks [Results](#results) 1 or a rule in [Identity and availability](#identity-and-availability) adds one error that contains the pair.
+- `classify` checks one commit against its parent. `names` is that commit's rename map. `origins` maps each pair compiled at the parent, when its history reaches the PR base, to its name there. It returns the same map for this commit. `witnessed` answers whether that base name was runnable on the base branch, and is called only when an availability declaration needs it. Each pair that breaks [Results](#results) 1 or a rule in [Identity and availability](#identity-and-availability) adds one error that contains the pair. A control that is `existing` on this runner adds none.
 - `validate` checks one selection's run against Results 3 and 4, except for the exit code of the test program. `suite` is the listed suite object. `failed_as_a_test` checks that exit code in the JUnit report of a red run.
-- `combine` gives no message exactly when the three `(OS, JSON)` reports pass the matrix. Otherwise a message names each selection that has another outcome, is missing from a report or has no pass at all, and a message names the OS of each report that is missing, unreadable or for another head, OS, set of fields or number of entries. One mistake may give more than one message. Each `expected` key is `INTRO_SHA BINARY-ID TEST-NAME`.
+- `combine` gives no message exactly when the three `(OS, JSON)` reports pass the matrix. Otherwise a message names each selection that has another outcome, is missing from a report or has no pass at all, and a message names the OS of each report that is missing, unreadable or for another head, OS, set of fields or number of entries. One mistake may give more than one message. Each `expected` key is `INTRO_SHA BINARY-ID TEST-NAME`. It gets no modes, so it accepts `existing` for every key. The check itself refuses `existing` for anything but a control.
 
 ## `scripts/bisect.sh`, skipping red commits
 
@@ -135,11 +136,16 @@ It copies itself and `scripts/git-env.sh` into a fresh temporary folder, runs `g
   - `later_marker_does_not_cover_the_introducing_commit`
   - `declared_passing_control_passes_at_introduction_and_head`
   - `blank_or_conflicting_control_fails`
+  - `control_for_a_test_that_is_new_on_one_system_passes_the_matrix` (the real check on both listings, then the combined check: `pass` on macOS, `existing` on Linux and Windows)
+  - `control_for_a_test_that_is_new_nowhere_fails_the_matrix`
+  - `existing_control_must_still_pass_at_introduction_and_head`
+  - `control_for_a_test_that_was_ignored_before_is_rejected`
+  - `red_marker_is_never_reported_as_existing`
   - `every_selection_must_report_once_even_after_a_failure`
   - `exit_100_without_the_named_failure_is_not_red`
   - `timeout_or_no_tests_is_not_red`
   - `assertion_text_is_not_a_status` (failing tests whose message or output starts with words such as `timeout`, `abort` or `cancel` are valid red evidence)
-  - `setup_script_does_not_reject_a_red_test` (a passing setup script under the pinned nextest)
+  - `setup_script_status_does_not_reject_a_red_test` (a passing setup script under the pinned nextest)
   - `test_that_cannot_start_or_exits_with_3_is_not_red` (exit codes 3 and 70 and a missing report; also real tests under the pinned nextest: one that calls `process::exit(3)` after printing a false report, and one whose program lost its execute permission)
   - `aborted_test_is_not_red` (`ABORT`, `SIGABRT`, `SIGSEGV` and `XFAIL` status lines, and no status line at all; also a real aborting test under the pinned nextest)
   - `audit_and_red_first_share_listing_and_target_directory`
