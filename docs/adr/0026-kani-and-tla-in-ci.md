@@ -20,7 +20,7 @@ The owner's main concern is faulty and weak tests. Example tests show that some 
 8. **The rules come word for word from the record.** The Tester does not choose them. Each proof and property quotes its rule and names the document, and the job fails when the quote is not there. For dispatch these are the two rules of round 61, and the ban on false success in the owner decision on the offline deadline and recovery (2026-12-21).
 9. **Proofs run the shipped code.** Planted bugs change only that code, stubs are refused, and the code may not mention Kani except to declare its proofs. The only change to the copy is the one version line below.
 10. **Limits are stated and reviewed.** Each proof and model says which sizes it covers. The job prints them. A model names the function behind each of its steps. A step that no function of ours does, such as a power cut, is listed as outside the code with its reason, and the job prints that list.
-11. **A Reviewer of the other family looks specifically for proofs that check nothing.**
+11. **A Reviewer looks specifically for proofs that check nothing.** It is a fresh agent that did not write them, preferably from a family that did not write them either, and never from the family that built the code. When Claude wrote the proofs or the model, as for the M0 controller that GPT built, that is Gemini if available, otherwise GPT. The model of the M3 scheduler and merge queue is reviewed before its code starts.
 
 ## Considered options
 
