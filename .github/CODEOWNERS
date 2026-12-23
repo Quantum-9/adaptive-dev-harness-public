@@ -8,6 +8,7 @@
 /tests/fitness/ @Quantum-9
 /tests/kani/ @Quantum-9
 /tests/tla/ @Quantum-9
+/target/ @Quantum-9
 /crates/fitness/ @Quantum-9
 /crates/judge/ @Quantum-9
 /justfile @Quantum-9
@@ -23,6 +24,7 @@
 /docs/adr/ @Quantum-9
 **/Cargo.toml @Quantum-9
 **/build.rs @Quantum-9
+**/proofs.rs @Quantum-9
 **/clippy.toml @Quantum-9
 **/.clippy.toml @Quantum-9
 **/rustfmt.toml @Quantum-9
