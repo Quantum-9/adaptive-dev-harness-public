@@ -174,6 +174,24 @@ fn blank(c: char) -> bool {
     )
 }
 
+fn part_of_name(c: char) -> bool {
+    c == '_' || c.is_ascii_alphanumeric() || !c.is_ascii() && !blank(c)
+}
+
+fn name_len(s: &str) -> usize {
+    if s.starts_with(|c: char| c.is_ascii_digit()) {
+        return 0;
+    }
+    s.find(|c| !part_of_name(c)).unwrap_or(s.len())
+}
+
+fn raw_or_plain_name_len(s: &str) -> usize {
+    match s.strip_prefix("r#").map_or(0, name_len) {
+        0 => name_len(s),
+        len => len + 2,
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Token<'a> {
     text: &'a str,
@@ -227,15 +245,43 @@ fn token_len(s: &str) -> usize {
         return s.len() - rest.len();
     }
     if let Some(len) = literal_len(s) {
-        return len;
+        return len + s.get(len..).map_or(0, name_len);
     }
     if s.starts_with("::") {
         return 2;
     }
-    match s.find(|c: char| !c.is_alphanumeric() && c != '_') {
-        Some(0) => s.chars().next().map_or(0, char::len_utf8),
-        end => end.unwrap_or(s.len()),
+    if let Some(name) = s.strip_prefix('\'') {
+        return 1 + raw_or_plain_name_len(name);
     }
+    match raw_or_plain_name_len(s) {
+        0 => match s.find(|c| !part_of_name(c)) {
+            Some(0) => s.chars().next().map_or(0, char::len_utf8),
+            end => end.unwrap_or(s.len()),
+        },
+        len => len,
+    }
+}
+
+fn opens_attribute(after_bang: &str) -> Result<bool> {
+    let mut tail = after_bang;
+    while !tail.is_empty() {
+        let (word, rest) = split_token(tail)?;
+        let doc = word.starts_with("//!")
+            || word.starts_with("/*!")
+            || word.starts_with("///") && !word.starts_with("////")
+            || word.starts_with("/**") && !word.starts_with("/***") && !word.starts_with("/**/");
+        let comment = word.starts_with("//") || word.starts_with("/*");
+        if !word.chars().all(blank) && (doc || !comment) {
+            return Ok(word == "[");
+        }
+        tail = rest;
+    }
+    Ok(false)
+}
+
+fn split_token(s: &str) -> Result<(&str, &str)> {
+    Ok(s.split_at_checked(token_len(s))
+        .ok_or("invalid token boundary")?)
 }
 
 fn group<'t, 'a>(tokens: &'t [Token<'a>], open: &str, close: &str) -> &'t [Token<'a>] {
@@ -292,19 +338,24 @@ fn rust_hits(text: &str) -> Result<Spans<'_>> {
     let mut tokens = Vec::new();
     let mut line = 1;
     let mut column = 0;
-    let mut tail = text;
+    let mut tail = text.strip_prefix('\u{FEFF}').unwrap_or(text);
+    if let Some(rest) = tail.strip_prefix("#!")
+        && !opens_attribute(rest)?
+    {
+        hits.push((1, 1, "comment", Place::default()));
+        tail = tail.trim_start_matches(|c| c != '\n');
+    }
     while !tail.is_empty() {
-        let (word, rest) = tail
-            .split_at_checked(token_len(tail))
-            .ok_or("invalid token boundary")?;
+        let (word, rest) = split_token(tail)?;
         if let Some(body) = word.strip_prefix("//").or_else(|| word.strip_prefix("/*")) {
             let first = body.lines().next().unwrap_or_default();
             if let Some(kind) = comment(first, true, false) {
                 hits.push((line, line, kind, Place::default()));
             }
         } else if !word.chars().all(blank) {
+            let raw = word.strip_prefix("r#").filter(|s| name_len(s) > 0);
             tokens.push(Token {
-                text: word,
+                text: raw.unwrap_or(word),
                 line,
                 column,
             });
