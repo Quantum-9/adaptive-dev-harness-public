@@ -4,6 +4,7 @@ use crate::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
+use toml::de::DeTable;
 
 pub type Hits = Vec<(usize, &'static str)>;
 pub(crate) type SourceHits = Vec<(usize, &'static str, String)>;
@@ -41,51 +42,65 @@ fn changed_lines(
     Ok((added, unchanged_from))
 }
 
-pub fn lint_levels(manifest: &str) -> Result<BTreeMap<String, String>> {
-    let manifest = manifest.parse::<toml::Table>()?;
+fn lint_lines(manifest: &str) -> Result<BTreeMap<String, (String, usize)>> {
+    let root = DeTable::parse(manifest)?;
+    let root = root.get_ref();
     let mut values = BTreeMap::new();
     for (prefix, table) in [
-        ("member", manifest.get("lints")),
+        ("member", root.get("lints")),
         (
             "workspace",
-            manifest.get("workspace").and_then(|v| v.get("lints")),
+            root.get("workspace").and_then(|v| v.get_ref().get("lints")),
         ),
     ] {
         let Some(table) = table else { continue };
-        for (group, lints) in table.as_table().ok_or("invalid lint group")? {
+        for (group, lints) in table.get_ref().as_table().ok_or("invalid lint group")? {
+            let (group, lints) = (group.get_ref(), lints.get_ref());
             if group == "workspace" && lints.is_bool() {
                 continue;
             }
             for (name, v) in lints.as_table().ok_or("invalid lint table")? {
                 let level = v
+                    .get_ref()
                     .get("level")
                     .unwrap_or(v)
+                    .get_ref()
                     .as_str()
                     .ok_or("unsupported lint syntax")?;
                 if !matches!(level, "allow" | "warn" | "deny" | "forbid" | "expect") {
                     return Err("unsupported lint level".into());
                 }
-                values.insert(format!("{prefix}.{group}.{name}"), level.to_owned());
+                let before = manifest
+                    .get(..name.span().start)
+                    .ok_or("missing lint location")?;
+                values.insert(
+                    format!("{prefix}.{group}.{}", name.get_ref()),
+                    (level.to_owned(), before.matches('\n').count()),
+                );
             }
         }
     }
     Ok(values)
 }
 
+pub fn lint_levels(manifest: &str) -> Result<BTreeMap<String, String>> {
+    Ok(lint_lines(manifest)?
+        .into_iter()
+        .map(|(key, (level, _))| (key, level))
+        .collect())
+}
+
 fn lint_changes(old: &str, new: &str, hits: &mut SourceHits) -> Result<()> {
-    let before = lint_levels(old)?;
-    let after = lint_levels(new)?;
+    let before = lint_lines(old)?;
+    let after = lint_lines(new)?;
     for key in before.keys().chain(after.keys()).collect::<BTreeSet<_>>() {
-        let left = before.get(key).map(String::as_str);
-        let right = after.get(key).map(String::as_str);
-        if left != right && (right == Some("allow") || matches!(left, Some("deny" | "forbid"))) {
-            let text = if right.is_none() { old } else { new };
-            let name = key.rsplit('.').next().ok_or("invalid lint name")?;
-            let (index, source) = text
-                .lines()
-                .enumerate()
-                .find(|(_, s)| s.contains(name))
-                .ok_or("missing lint location")?;
+        let left = before.get(key);
+        let right = after.get(key);
+        let [was, is] = [left, right].map(|v| v.map(|(level, _)| level.as_str()));
+        if was != is && (is == Some("allow") || matches!(was, Some("deny" | "forbid"))) {
+            let (text, place) = right.map_or((old, left), |v| (new, Some(v)));
+            let index = place.ok_or("missing lint location")?.1;
+            let source = text.lines().nth(index).ok_or("missing lint location")?;
             hits.push((index + 1, "lint-level", source.to_owned()));
         }
     }
