@@ -92,7 +92,9 @@ impl Lifecycle {
         }
         let result = write();
         self.write_returned();
-        result.map_err(io::Error::other)?;
+        if !result.map_err(io::Error::other)? {
+            return Err(io::Error::other("failure write changed no row"));
+        }
         Ok(false)
     }
 

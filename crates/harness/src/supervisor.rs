@@ -164,24 +164,30 @@ impl Family {
         }
     }
 
-    fn shutdown(mut self, grace: Duration, start: StartHelper) -> io::Result<()> {
-        if let Some(marker) = self.stop.take() {
+    fn ask(&mut self, start: StartHelper) -> io::Result<()> {
+        self.stop.take().map_or(Ok(()), |marker| {
             start(Box::new(move || {
                 drop(crate::fixture_stream::request_stop(&marker));
-            }))?;
-        }
-        let child = Arc::clone(&self.child);
-        let (tx, rx) = mpsc::channel();
-        start(Box::new(move || {
-            while !self.quiet().unwrap_or(false) {
-                thread::sleep(POLL);
+            }))
+        })
+    }
+
+    fn settles(&self, within: Duration) -> bool {
+        let began = Instant::now();
+        while !self.quiet().unwrap_or(false) {
+            if began.elapsed() >= within {
+                return false;
             }
-            drop(self);
-            let _sent = tx.send(());
-        }))?;
-        if rx.recv_timeout(grace).is_err() {
-            let termination = child.terminate();
-            if rx.recv_timeout(CLEANUP).is_err() {
+            thread::sleep(POLL);
+        }
+        true
+    }
+
+    fn shutdown(mut self, grace: Duration, start: StartHelper) -> io::Result<()> {
+        let asked = self.ask(start);
+        if !self.settles(grace) {
+            let termination = self.child.terminate();
+            if !self.settles(CLEANUP) {
                 termination?;
                 return Err(io::ErrorKind::TimedOut.into());
             }
@@ -189,14 +195,15 @@ impl Family {
         #[cfg(target_os = "linux")]
         {
             let began = Instant::now();
-            while Arc::strong_count(&child) > 1 && began.elapsed() < Duration::from_millis(100) {
+            while Arc::strong_count(&self.child) > 1 && began.elapsed() < Duration::from_millis(100)
+            {
                 thread::sleep(POLL);
             }
-            if let Some(process) = Arc::into_inner(child) {
+            if let Some(process) = Arc::into_inner(self.child) {
                 process.reap()?;
             }
         }
-        Ok(())
+        asked
     }
 }
 
@@ -221,12 +228,12 @@ pub(super) fn run(task: std::ffi::OsString) -> io::Result<bool> {
     run_with(Lifecycle::begin()?, task, start_helper)
 }
 
-fn run_with(run: Lifecycle, task: std::ffi::OsString, start: StartHelper) -> io::Result<bool> {
-    let worker = run.clone();
+fn run_with(worker: Lifecycle, task: std::ffi::OsString, start: StartHelper) -> io::Result<bool> {
+    let run = worker.clone();
     let (send, receive) = mpsc::channel();
     let (release, released) = mpsc::channel::<()>();
     let shutdown = run.policy.grace + CLEANUP + EVIDENCE;
-    start(Box::new(move || {
+    let started = start(Box::new(move || {
         let result = crate::controller::execute(&task, &worker);
         if !matches!(result, Ok(true)) {
             worker.state().failed(result.as_ref().err());
@@ -234,7 +241,7 @@ fn run_with(run: Lifecycle, task: std::ffi::OsString, start: StartHelper) -> io:
         let delivery = send.send(result);
         let _release = released.recv_timeout(shutdown);
         drop(delivery);
-    }))?;
+    }));
     let result = supervise(&run, &receive);
     let pending_writer_completion = result.is_none().then_some(receive);
     let (claim, reason, success) = {
@@ -249,25 +256,16 @@ fn run_with(run: Lifecycle, task: std::ffi::OsString, start: StartHelper) -> io:
         let success = allowed && state.decision.is_some() && matches!(result, Some(Ok(true)));
         (state.claim.take(), reason, success)
     };
-    let wait = if run.state().decision.is_some() {
-        EVIDENCE
-    } else {
-        shutdown
-    };
-    let (tx, rx) = mpsc::channel();
-    start(Box::new(move || {
-        let outcome = cleanup(
-            &run,
-            claim,
-            reason,
-            success,
-            pending_writer_completion,
-            start,
-        );
-        drop(tx.send(outcome));
-    }))?;
-    let outcome = rx.recv_timeout(wait).map_err(io::Error::other)?;
+    let outcome = cleanup(
+        &run,
+        claim,
+        reason,
+        success,
+        pending_writer_completion,
+        start,
+    );
     drop(release);
+    started?;
     outcome
 }
 
@@ -287,7 +285,9 @@ fn cleanup(
         thread::sleep(POLL);
     }
     let family = run.state().family.take();
-    if let Some(family) = family {
+    let mut asked = Ok(());
+    if let Some(mut family) = family {
+        asked = family.ask(start);
         family.shutdown(run.policy.grace, start)?;
     }
     if !success && let Some(reservation) = claim {
@@ -301,7 +301,7 @@ fn cleanup(
         }
         reservation.recover(reason)?;
     }
-    Ok(success)
+    asked.map(|()| success)
 }
 
 #[cfg(test)]
