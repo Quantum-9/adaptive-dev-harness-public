@@ -140,8 +140,8 @@ pub(crate) fn message(sha: &str) -> Result<String> {
     Ok(message.to_owned())
 }
 
-pub(crate) fn blob(sha: &str, path: &str) -> Result<String> {
-    git(&["cat-file", "blob", &format!("{sha}:{path}")])
+pub(crate) fn blob(sha: &str, path: &str) -> Result<Vec<u8>> {
+    git_bytes(&["cat-file", "blob", &format!("{sha}:{path}")])
 }
 
 pub struct Declaration<'a> {
