@@ -36,5 +36,6 @@ The owner's main concern is faulty and weak tests. Example tests show that some 
 - A model describes the design, not the code. The map only shows that each named function exists. A reviewer checks that both say the same.
 - The job cannot tell whether an assertion says the same as the quoted rule. That is the first question of the proof review.
 - A new Rust pin that Kani's compiler does not support fails `kani` until Kani is updated too.
-- `/tests/kani/` and `/tests/tla/` are protected paths, because removing a proof with its planted bug would otherwise go unseen.
+- `/tests/kani/`, `/tests/tla/` and every `proofs.rs` are protected paths, because removing a proof with its planted bug, or weakening one, would otherwise go unseen. The check itself cannot see that: it takes its list from the commit that it checks.
+- `/target/` is a protected path too. The tools are installed there, and a tool that is already there is not hashed again. `kani` also refuses a commit that has a file there.
 - Branch protection must require `kani` and `tla`. Only the owner can add them.
