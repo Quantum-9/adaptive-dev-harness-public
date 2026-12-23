@@ -1,9 +1,11 @@
 use judge::history::Listing;
 use judge::identity::{Map, Mode, Selections, Transition, previous, renames, selections};
+use judge::red::combine;
 use proptest::prelude::*;
 use proptest::test_runner::{Config, RngSeed};
+use serde_json::json;
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 const SHA: &str = "abc1234";
 
@@ -1131,14 +1133,72 @@ fn control_for_a_new_test_that_is_not_runnable_is_an_error() {
 
 #[test]
 fn control_for_a_compiled_test_that_is_not_newly_runnable_is_an_error() {
-    for (before, after) in [
-        (State::Run, State::Run),
-        (State::Filtered, State::Filtered),
-        (State::Ignored, State::Ignored),
-    ] {
-        let mut same = case(&[(PAIR, before)], &[(PAIR, after)]);
+    for state in [State::Filtered, State::Ignored] {
+        let mut same = case(&[(PAIR, state)], &[(PAIR, state)]);
         same.origins = map(&[(PAIR, BASE)]);
         let found = control(&same);
         assert!(flagged(&found, PAIR), "{:?}", found.errors);
     }
+}
+
+#[test]
+fn control_for_a_hidden_test_that_a_rename_makes_runnable_is_an_error() {
+    let old = "pkg::s old";
+    for state in [State::Filtered, State::Ignored] {
+        let mut moved = case(&[(old, state)], &[(PAIR, State::Run)]);
+        moved.names = map(&[(old, PAIR)]);
+        moved.origins = map(&[(old, BASE)]);
+        let found = control(&moved);
+        assert!(flagged(&found, PAIR), "{:?}", found.errors);
+    }
+}
+
+#[test]
+fn control_for_an_already_runnable_test_adds_no_error() {
+    let mut same = case(&[(PAIR, State::Run)], &[(PAIR, State::Run)]);
+    same.origins = map(&[(PAIR, BASE)]);
+    let found = control(&same);
+    assert_eq!(found.errors, Vec::<String>::new());
+    assert_eq!(found.result, Ok(map(&[(PAIR, BASE)])));
+}
+
+#[test]
+fn control_for_an_already_runnable_test_adds_no_error_after_a_declared_rename() {
+    let old = "pkg::s old";
+    let mut moved = case(&[(old, State::Run)], &[(PAIR, State::Run)]);
+    moved.names = map(&[(old, PAIR)]);
+    moved.origins = map(&[(old, BASE)]);
+    let found = control(&moved);
+    assert_eq!(found.errors, Vec::<String>::new());
+    assert_eq!(found.result, Ok(map(&[(PAIR, BASE)])));
+}
+
+fn combine_control_reports(key: &str, outcomes: [&str; 3]) -> Vec<String> {
+    let head = "1111111111111111111111111111111111111111";
+    let report =
+        |os, outcome| json!({"head": head, "os": os, "results": {key: outcome}}).to_string();
+    let [linux, windows, macos] = outcomes;
+    combine(
+        &BTreeSet::from([key.to_string()]),
+        head,
+        [
+            ("Linux", &report("Linux", linux)),
+            ("Windows", &report("Windows", windows)),
+            ("macOS", &report("macOS", macos)),
+        ],
+    )
+}
+
+#[test]
+fn existing_control_with_one_pass_satisfies_the_matrix() {
+    let key = "2222222222222222222222222222222222222222 pkg::s case";
+    let errors = combine_control_reports(key, ["existing", "existing", "pass"]);
+    assert_eq!(errors, Vec::<String>::new());
+}
+
+#[test]
+fn existing_control_without_a_pass_is_named_by_the_matrix() {
+    let key = "2222222222222222222222222222222222222222 pkg::s case";
+    let errors = combine_control_reports(key, ["existing", "existing", "not compiled"]);
+    assert!(errors.iter().any(|error| error.contains(key)), "{errors:?}");
 }
