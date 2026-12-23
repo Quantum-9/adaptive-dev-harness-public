@@ -8,11 +8,16 @@ Give each Tester and implementer a fresh, physically separate, disposable worksp
 
 | Role | Inputs | Returns |
 | --- | --- | --- |
+| Controller | Everything that the roles return, and the results of the checks. | Approved inputs for each role and recorded results. No product code, spec or test of its own. |
+| Designer | The request, the record of decisions and the present interfaces. No tests. | A spec with named interfaces, marked as a draft until its review. |
+| Design reviewer | The draft spec and the record. No tests or code for it exist yet. | Findings on gaps, contradictions and ambiguity, before anyone builds on the spec. |
 | Tester | Approved behavior and only the named interface material. No implementation or Git history. | Test changes, their lint result and a record of access for the coordinator. |
 | Implementer | Approved behavior and the minimum reviewed production files after the independent red result. No test source, hidden data, test logs or Git history. | Production changes and behavior-level evidence. |
 | Reviewer | Independently scoped diff, spec, relevant results and sanitized access or exchange records. No author reasoning, sealed material or peer verdict. | Findings and a decision for the owner. |
 
-Only the trusted coordinator moves approved inputs and validates returned data against trusted copies. Keep the Vault, credentials and live checkout outside all role workspaces. Do not run Git with owner permissions in a role-writable directory. Inspect the resulting diff and access record, not a role's assertion of what happened. On a boundary violation, discard the affected evidence and start fresh.
+Every brief for a review follows one template: the spec, the diff, links to the record and the questions. It holds no reasoning of the author and no list of things not to report. A known limit may be named only with a link to the owner's decision on it. The answer is kept word for word. The [M0 decisions](grill/grill-notes.md#m0-checks-and-platforms-owner-decisions-2026-12-22), item 14, say which model family takes each role.
+
+Only the Controller, the trusted coordinator, moves approved inputs and validates returned data against trusted copies. Keep the Vault, credentials and live checkout outside all role workspaces. Do not run Git with owner permissions in a role-writable directory. Inspect the resulting diff and access record, not a role's assertion of what happened. On a boundary violation, discard the affected evidence and start fresh.
 
 The Tester owns test code, proofs and their diagnostics. The implementer receives only observed behavior, never a patch containing hidden tests. The independent red result must identify the intended failure on unchanged production before the fix. No role grants itself permission to change protection rules, lower coverage, approve a merge or publish. An owner-approved change to review staffing does not weaken any workspace boundary.
 

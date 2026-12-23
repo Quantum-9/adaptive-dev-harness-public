@@ -91,7 +91,7 @@ A designer-assigned label on a component (parser, concurrent, algorithmic, ML/LL
 A hidden test written by the tester at an interface agreed in the LLD and run from the **Vault**.
 
 **Separation ladder**:
-The fallback order for keeping implementer and tester independent: cross-family → cross-tier → fresh context.
+The fallback order for keeping implementer and tester independent: cross-family → cross-tier → fresh context. It is for users of the **Harness**. Building the **Harness** itself allows no fallback: another model family always checks.
 
 **Stage0**:
 The last-known-good **Harness** binary used to build the next version of the **Harness** itself.
