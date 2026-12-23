@@ -39,7 +39,7 @@ pub struct Finding {
 }
 
 fn is_test(path: &str) -> bool {
-    path.split('/').any(|s| s == "tests") && !path.ends_with(".spec.md")
+    path.rsplit('/').skip(1).any(|s| s == "tests") && !path.ends_with(".spec.md")
 }
 
 fn shadow(path: &str) -> bool {
