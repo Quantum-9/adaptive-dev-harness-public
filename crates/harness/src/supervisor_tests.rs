@@ -9,8 +9,17 @@ use crate::supervisor::Decision::{Expired, Pending, Timely};
 use crate::supervisor::{Decision, Event, Probe};
 use crate::timeout_policy::Deadline::{self, Command, Inactivity, Wall};
 
+#[cfg(target_os = "linux")]
+#[path = "supervisor_admission_tests.rs"]
+mod admission;
 #[path = "supervisor_cause_tests.rs"]
 mod cause;
+#[path = "supervisor_family_tests.rs"]
+mod family;
+#[path = "supervisor_shutdown_tests.rs"]
+mod shutdown;
+#[path = "supervisor_writer_tests.rs"]
+mod writer;
 
 const PROPERTY_CASES: u32 = 1024;
 const PROPERTY_SEED: [u8; 32] = [17; 32];
