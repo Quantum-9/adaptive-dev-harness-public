@@ -195,3 +195,7 @@ fn rejected() -> io::Error {
         "native fixture boundary refused",
     )
 }
+
+#[cfg(test)]
+#[path = "native_boundary_tests.rs"]
+pub(crate) mod tests;
