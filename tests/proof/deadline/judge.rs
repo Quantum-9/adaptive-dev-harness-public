@@ -21,6 +21,13 @@ fn main() -> io::Result<()> {
     match CASE {
         "judge-abort" => process::abort(),
         "judge-exit-101" => process::exit(101),
+        "judge-exit-1" => process::exit(1),
+        "judge-exit-1-text" => {
+            let mut output = io::stdout().lock();
+            output.write_all(b"the check did not finish\n")?;
+            output.flush()?;
+            process::exit(1)
+        }
         _ => Err(io::Error::other("this case has no Judge stand-in")),
     }
 }

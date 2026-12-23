@@ -19,9 +19,16 @@ EXPIRY = ("blocked-git", "final-write")
 CRASH = "engine-entry-crash"
 RECOVERY = "recovery-bare-success"
 FAILURES = {"engine-write": "EngineExit(7)", "judge-write": "JudgeRejected"}
-INCONCLUSIVE = {"judge-abort": 0xC0000409 if WINDOWS else -signal.SIGABRT, "judge-exit-101": 101}
+INCONCLUSIVE = {
+    "judge-abort": (0xC0000409 if WINDOWS else -signal.SIGABRT, b""),
+    "judge-exit-101": (101, b""),
+    "judge-exit-1": (1, b""),
+    "judge-exit-1-text": (1, b"the check did not finish\n"),
+}
+UNREADABLE = {"rustfmt-unparsable": b"\nfn unparsable( {\n", "rustfmt-not-utf8": b"\n// \xff\n"}
+HELD = (*INCONCLUSIVE, *UNREADABLE)
 CRASH_SERIES = "crash-restart"
-SELECTABLE = (*EXPIRY, "control", CRASH, RECOVERY, *FAILURES, *INCONCLUSIVE, CRASH_SERIES)
+SELECTABLE = (*EXPIRY, "control", CRASH, RECOVERY, *FAILURES, *HELD, CRASH_SERIES)
 STAGES = ("proposal-commit", "proposal-returned", "decided", "attested")
 LOCK_EVENTS = ("proposal-busy", "proposal-acquired")
 LATE_EVENTS = ("wall-expired", "write-delayed")
@@ -152,6 +159,7 @@ class Case:
         self.forwarder = self.tools / f"git{SUFFIX}"
         self.harness = self.tools / f"harness{SUFFIX}"
         self.judge = self.tools / f"rustfmt{SUFFIX}" if name in INCONCLUSIVE else None
+        self.baseline = SEED + UNREADABLE.get(name, b"")
         self.revision = None
         self.events = []
         self.checks = []
@@ -294,7 +302,7 @@ class Case:
         self.seed_git("init", "--quiet", "--initial-branch=main", "--template=")
         manifest = b'[package]\nname = "deadline-seed"\nversion = "0.0.0"\nedition = "2024"\n'
         (self.repo / "Cargo.toml").write_bytes(manifest)
-        (self.repo / "src" / "lib.rs").write_bytes(SEED)
+        (self.repo / "src" / "lib.rs").write_bytes(self.baseline)
         self.seed_git("add", "--", "Cargo.toml", "src/lib.rs")
         self.seed_git(
             "-c", "user.name=Deadline Fixture", "-c", "user.email=fixture@example.invalid",
@@ -403,12 +411,21 @@ class Case:
             )
             if (formatted.returncode, formatted.stdout) != (0, SEED + GREEN):
                 raise Invalid("real Rustfmt does not reformat the rejected edit into the green edit")
+        if self.name in UNREADABLE:
+            candidate = self.evidence / "candidate.rs"
+            candidate.write_bytes(self.baseline + GREEN)
+            unread = subprocess.run(
+                [str(self.inputs.rustfmt), "--check", "--edition", "2024", str(candidate)],
+                cwd=self.tools, env=self.runtime_env(), stdin=subprocess.DEVNULL, capture_output=True,
+            )
+            if unread.returncode == 0 or unread.stdout or not unread.stderr:
+                raise Invalid("real Rustfmt does not fail to read the candidate")
         if self.judge:
             ended = subprocess.run(
                 [str(self.judge), "--check"], cwd=self.tools, env=self.runtime_env(),
                 stdin=subprocess.DEVNULL, capture_output=True,
             )
-            if (ended.returncode, ended.stdout, ended.stderr) != (INCONCLUSIVE[self.name], b"", b""):
+            if (ended.returncode, ended.stdout, ended.stderr) != (*INCONCLUSIVE[self.name], b""):
                 raise Invalid("Judge stand-in does not end as this case needs")
             launches = self.barrier / "judge.launches"
             if launches.read_bytes() != JUDGE_LAUNCH:
@@ -647,7 +664,7 @@ def engine_entry(case, session):
     case.require("entry: one engine launch", (case.positive / "engine.launches").read_bytes() == b"launch\n")
     case.require("entry: no task witness", not (case.positive / "task.witness").exists())
     candidate = case.positive / "worktree" / "src" / "lib.rs"
-    case.require("entry: candidate unedited", candidate.read_bytes() == SEED)
+    case.require("entry: candidate unedited", candidate.read_bytes() == case.baseline)
     verified = clock()
     case.event("entry-claim-verified", start, verified)
     if verified >= start + WALL - SLACK:
@@ -782,6 +799,17 @@ def inconclusive_judge(case, session):
     case.event("harness-exit", start, session.exited)
     if not marker.read_bytes().startswith(JUDGE_LAUNCH):
         raise Invalid("the first Judge launch was not a format check")
+
+
+def unreadable_candidate(case, session):
+    start = session.start
+    paused = until(
+        session, start + WALL - SLACK, "second replay status", (case.barrier / "status.paused").exists
+    )
+    case.event("status-paused", start, paused)
+    (case.barrier / "status.release").touch(exist_ok=False)
+    wait_exit(session)
+    case.event("harness-exit", start, session.exited)
 
 
 def held_write(case, session, first):
@@ -1011,7 +1039,7 @@ def verify_first(case, session, state):
     out, err = case.streams("first")
     expiry = case.flow in EXPIRY
     delayed = expiry or case.flow in FAILURES
-    refused = delayed or case.flow in INCONCLUSIVE
+    refused = delayed or case.flow in HELD
     entry_crashed = case.flow == CRASH
     code = CRASH_EXIT if session.injected else 1 if refused else 0
     case.check("exit code", session.process.returncode == code)
@@ -1021,8 +1049,9 @@ def verify_first(case, session, state):
         case.check("no refusal before T + 10 s", session.exited >= session.start + WALL)
     case.verify_attempt("first", state["attempts"], final_state(case))
     reason = "wall-timeout" if expiry else "judge-rejection" if case.flow == "judge-write" else None
-    if case.flow in INCONCLUSIVE:
+    if case.flow in HELD:
         reason = "indeterminate"
+    if case.flow in INCONCLUSIVE:
         case.check("one Judge launch", state["judge_launches"] == JUDGE_LAUNCH.hex())
     expected = [(ATTEMPT, reason)] if reason else []
     case.check("observations exact", state["observations"] == expected)
@@ -1035,7 +1064,7 @@ def verify_first(case, session, state):
     case.check("one engine launch", state["launches"] == b"launch\n".hex())
     if not refused or state["worktree_head"] is not None:
         edit = b"" if entry_crashed or case.flow == "engine-write" else GREEN
-        candidate = SEED + (UNFORMATTED if case.flow == "judge-write" else edit)
+        candidate = case.baseline + (UNFORMATTED if case.flow == "judge-write" else edit)
         case.check("worktree at seed revision", state["worktree_head"] == case.revision)
         case.check("candidate exact", state["candidate"] == candidate.hex())
     if WINDOWS:
@@ -1134,6 +1163,8 @@ def execute(case):
                 stage_crash(case, session)
             elif case.name in INCONCLUSIVE:
                 inconclusive_judge(case, session)
+            elif case.name in UNREADABLE:
+                unreadable_candidate(case, session)
             else:
                 held_write(case, session, first)
         case.check("run quiescent", quiescent(case))
