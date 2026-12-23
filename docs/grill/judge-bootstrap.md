@@ -39,7 +39,6 @@ Only these thirteen named defects were deferred ([round 60](grill-notes.md#round
 
 | Bug | Input | Wrong result | Effect | Pending regression test |
 |---|---|---|---|---|
-| A plain file named `tests` | A plain file whose own name is `tests`, such as `docs/tests`, is changed or deleted. | The audit takes it for a test file. It shows only a count, keeps the details for Testers, and reports a deletion as `test-file-removed`. | Blocks a good change | `file_named_tests_is_not_a_test_file` |
 | A test that cannot start or exits with 3 | On Linux, a `Red:` test whose program cannot start, or that calls `process::exit(3)`. | Red-first accepts it as a failing test. | Lets a bad change through | `test_that_cannot_start_or_exits_with_3_is_not_red` |
 | The wrong line for a lint finding | `unwrap_used = "allow"` is added to a `Cargo.toml` whose description already contains the word `unwrap_used`. | The `lint-level` finding names the line of the description. | Misleading message | `lint_finding_names_the_line_of_the_changed_lint` |
 | The ignored availability declaration | `Why: availability BINARY-ID TEST-NAME — REASON` for a test that this commit does not compile. | Red-first ignores the line silently. | Lets a bad change through | `availability_for_a_test_that_is_not_compiled_is_rejected` |
