@@ -9,6 +9,9 @@ use crate::supervisor::Decision::{Expired, Pending, Timely};
 use crate::supervisor::{Decision, Event, Probe};
 use crate::timeout_policy::Deadline::{self, Command, Inactivity, Wall};
 
+#[path = "supervisor_cause_tests.rs"]
+mod cause;
+
 const PROPERTY_CASES: u32 = 1024;
 const PROPERTY_SEED: [u8; 32] = [17; 32];
 const SIMULATION_SEEDS: u64 = 256;
@@ -704,7 +707,7 @@ fn an_unresolved_error_latches_its_cause_before_the_deadline_only() {
     for (at, error, decision) in [
         (last, None, Decision::Indeterminate),
         (last, Some(&ambiguous), Decision::Indeterminate),
-        (last, Some(&idle), Expired(Inactivity)),
+        (last, Some(&idle), Decision::Indeterminate),
         (TEN_SECONDS, None, Expired(Wall)),
         (TEN_SECONDS, Some(&ambiguous), Expired(Wall)),
         (TEN_SECONDS, Some(&idle), Expired(Wall)),
