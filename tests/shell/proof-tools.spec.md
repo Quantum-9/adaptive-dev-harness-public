@@ -57,17 +57,23 @@ On success print nothing and exit 0. Every failure exits 1 with its message on s
 
 ### What it runs
 
-Everything runs on HEAD, not on the working tree, and outside the checkout, so that no file that is only there can help or harm.
+Everything runs on HEAD, not on the working tree, and outside the checkout, so that no file that is only there can help or harm. The one exception is the folder of the installed tools, FOLDER below.
 
 - RUN is a fresh folder, made by `mktemp -d "${TMPDIR:-/tmp}/kani.XXXXXXXXXX"`. It goes away after a success. After a failure its logs stay, without the build folders.
 - Remove from the environment every variable whose name starts with `GIT_`, `CARGO`, `RUST` or `KANI` in any letter case, except `RUSTUP_HOME`. Git then runs without the settings of the user and the computer and without replaced objects. `CARGO_HOME` is `RUN/cargo`. Cargo also reads `.cargo/config.toml` and `.cargo/config` in every folder above the one it runs in. When one of these is above RUN, fail.
 - HEAD may hold only ordinary files (mode 100644 or 100755), because a link could lead a proof out of sight.
+- HEAD may hold nothing in a folder named `.cargo`, in any letter case. Cargo reads its configuration from such a folder, and the copy would bring it along.
+- HEAD may hold nothing in a folder named `target` at its root either, in any letter case. FOLDER is there. An installed tool counts as good by its `.sha256` file alone, so a tool that is committed there would run in place of the pinned one.
 - A **copy** is the output of `git archive HEAD`, unpacked in a new folder under RUN. An attribute such as `export-ignore` or `export-subst` can leave files out of an archive or change them. So the first copy must hold every file of HEAD with exactly the bytes of its blob. No setting of Git's `tar.umask` takes the execute bit from a file.
 - `scripts/kani.sh` does only this. It must itself have the bytes that HEAD has for it. All the rest is done by `scripts/kani-proofs.sh RUN FOLDER` **of the first copy**, with the pins and the other scripts of that copy. FOLDER is `target/proof-tools` of the checkout.
 
 In its root `Cargo.toml` the single line `rust-version = "A.B.C"` becomes `rust-version = "A.B"`. When there is not exactly one such line, fail with `cannot find rust-version`. Fetch the locked dependencies first (`cargo fetch --locked` in the first copy). Everything after that runs with `CARGO_NET_OFFLINE=true`.
 
 For the shipped files, run `cargo check --locked --workspace` in the first copy, with `CARGO_TARGET_DIR` and `CARGO_BUILD_BUILD_DIR` both `RUN/build`. rustc writes a dependency file (`*.d`) for each crate, in any folder below that. In these files each source file has a line of its own that ends in `:`, with nothing after it. A space in a path is written as `\ `. The path is relative to the copy or absolute. The shipped files are the ones in `crates/` that end in `.rs`.
+
+Code that runs during this build could write a dependency file of its own, and so name a file that is not shipped. So before the build, `cargo metadata --locked --no-deps --format-version 1` in the first copy may show no target of the kind `custom-build` or `proc-macro`. This covers the packages of the workspace. Dependencies may have both: `Cargo.lock` pins them.
+
+What this check trusts: it is started from the checkout, so whatever `justfile` and `scripts/kani.sh` do before the comparison with HEAD counts. It takes the list of proofs from HEAD, so it cannot see that a proof was deleted together with its planted bug, or that a proof no longer says its rule. All these files are [protected paths](audit.spec.md#codeowners-patterns), as are every `proofs.rs` and the root folder `target`: a reviewer sees each change. For `tla.sh` that is the only guard of its tools. That the Judge knows proof files by the right first line is tested in the `mutants` suite.
 
 Each Kani call may take 600 seconds. `scripts/proof-limit.sh COMMAND ARG...` sees to that with `timeout -s KILL 600`, or, where there is no `timeout` command, as on macOS, with a `perl` program that holds `alarm 600`. At that moment the call and its process group are killed with `KILL`, because a process can ignore `TERM`. After that, no process of that group may still run. A process that leaves the group is not reached. The pinned tools start none, and the check fails after a limit in any case.
 
@@ -78,11 +84,11 @@ Each Kani call may take 600 seconds. `scripts/proof-limit.sh COMMAND ARG...` see
 ### Output
 
 - Success: one line `NAME: RULE [SOURCE] Limits: LIMITS` per proof, then `pass kani: N proofs, N planted bugs caught`, exit 0.
-- Failure: `FAIL kani: REASON` on stderr and exit 1. The reasons are below. When the reason comes from a call of Kani, `cargo fetch` or `cargo check`, the last 40 lines of its log follow, after `last 40 lines of LOG:`.
+- Failure: `FAIL kani: REASON` on stderr and exit 1. The reasons are below. When the reason comes from a call of Kani, `cargo fetch`, `cargo metadata` or `cargo check`, the last 40 lines of its log follow, after `last 40 lines of LOG:`.
 
 | Reason | When |
 |---|---|
-| `PATH would change the build` | a Cargo configuration above RUN |
+| `PATH would change the build` | a Cargo configuration above RUN, or the first file of HEAD in a `.cargo` folder or in the root folder `target` |
 | `scripts/kani.sh differs from HEAD` | its bytes are not those of HEAD |
 | `PATH is not an ordinary file` | HEAD holds a link or a submodule. PATH is the first one |
 | `the copy differs from HEAD` | a file is missing from the first copy, or has other bytes than its blob |
@@ -92,6 +98,8 @@ Each Kani call may take 600 seconds. `scripts/proof-limit.sh COMMAND ARG...` see
 | `PATH does not start with #![cfg(kani)]` | a `proofs.rs`, in the same copies |
 | `PATH:LINE is not a readable proof` | a `proofs.rs` with the letters `proof` anywhere else, or without a line `fn NAME() {` after the attributes, in the same copies. LINE is the first line that breaks the form |
 | `could not fetch dependencies` | `cargo fetch` failed |
+| `could not read the packages` | `cargo metadata` failed |
+| `a package of ours runs code during the build` | a target of the kind `custom-build` or `proc-macro` |
 | `could not build the shipped code` | `cargo check` failed |
 | `cannot read what the build compiled` | no shipped file was found |
 | `the proofs did not pass (exit S)` | step 1's exit status S is not 0 |
