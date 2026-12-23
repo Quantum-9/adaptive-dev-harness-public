@@ -136,7 +136,39 @@ fetch)
 		exit 19
 	fi
 	;;
+metadata)
+	printf '%s\n' "$@" >"$FX/metadata-args"
+	[ "$#" -eq 5 ]
+	[ "$2" = --locked ] && [ "$3" = --no-deps ] && [ "$4" = --format-version ] && [ "$5" = 1 ] || exit 99
+	case $PWD in
+	"$TMPDIR"/kani.*/*) run_dir=${PWD%/*} ;;
+	*) exit 96 ;;
+	esac
+	[ "${CARGO_HOME-}" = "$run_dir/cargo" ]
+	if [ -f "$FX/metadata-fails" ]; then
+		cat "$FX/metadata.log" >&2
+		exit 21
+	fi
+	target_kind=lib
+	if [ -f "$FX/target-kind" ]; then
+		IFS= read -r target_kind <"$FX/target-kind"
+	fi
+	package_id=path+file:///workspace/crates/identity#0.1.0
+	printf '{"packages":[{"name":"identity","version":"0.1.0","id":"%s",' "$package_id"
+	printf '"license":null,"license_file":null,"description":null,"source":null,"dependencies":[],"targets":['
+	printf '{"kind":["bin"],"crate_types":["bin"],"name":"identity","src_path":"/workspace/crates/identity/src/main.rs","edition":"2021","doc":true,"doctest":false,"test":true},'
+	if [ "$target_kind" = custom-build ]; then
+		printf '{"kind":["custom-build"],"crate_types":["bin"],"name":"build-script-build","src_path":"/workspace/crates/identity/build.rs","edition":"2021","doc":false,"doctest":false,"test":false},'
+		target_kind=lib
+	fi
+	printf '{"kind":["%s"],"crate_types":["%s"],"name":"identity","src_path":"/workspace/crates/identity/src/lib.rs","edition":"2021","doc":true,"doctest":true,"test":true}' "$target_kind" "$target_kind"
+	printf '],"features":{},"manifest_path":"/workspace/crates/identity/Cargo.toml","metadata":null,"publish":null,'
+	printf '"authors":[],"categories":[],"keywords":[],"readme":null,"repository":null,"homepage":null,"documentation":null,'
+	printf '"edition":"2021","links":null,"default_run":null,"rust_version":null}],"workspace_members":["%s"],' "$package_id"
+	printf '"workspace_default_members":["%s"],"resolve":null,"target_directory":"/workspace/target","build_directory":"/workspace/target","version":1,"workspace_root":"/workspace","metadata":null}\n' "$package_id"
+	;;
 check)
+	: >"$FX/check-started"
 	[ "$*" = 'check --locked --workspace' ]
 	[ "${CARGO_NET_OFFLINE-}" = true ]
 	case $PWD in
@@ -704,6 +736,24 @@ kani_case() {
 		parent_real=$(CDPATH='' cd "$parent_dir" && pwd -P)
 		diagnostic="$parent_real/$config_name would change the build"
 		;;
+	head-cargo-dir | similar-cargo-dir | head-target-dir | similar-target-dir)
+		mkdir -p "$(dirname "$2")"
+		: >"$2"
+		if [ "$#" -eq 3 ]; then
+			mkdir -p "$(dirname "$3")"
+			: >"$3"
+		fi
+		if [ "$1" = head-cargo-dir ] || [ "$1" = head-target-dir ]; then
+			diagnostic="$2 would change the build"
+			{
+				cat <<'FIXTURE'
+printf 'ran\n' >"$FX/archived-kani-proofs-ran"
+FIXTURE
+				cat scripts/kani-proofs.sh
+			} >"$FX/changed"
+			cp "$FX/changed" scripts/kani-proofs.sh
+		fi
+		;;
 	kani-outside)
 		printf '%s\n' 'pub fn kani() {}' >crates/identity/src/extra.rs
 		diagnostic='crates/identity/src/extra.rs:1 uses kani outside a proofs module'
@@ -849,6 +899,21 @@ kani_case() {
 		log=$FX/fetch.log
 		printf '%s\n' 'fake Cargo could not fetch the locked dependencies' >"$log"
 		;;
+	metadata-kind)
+		printf '%s\n' "$2" >"$FX/target-kind"
+		diagnostic='a package of ours runs code during the build'
+		;;
+	metadata-fails)
+		: >"$FX/metadata-fails"
+		diagnostic='could not read the packages'
+		log=$FX/metadata.log
+		n=1
+		while [ "$n" -le 43 ]; do
+			printf 'metadata error line %s\n' "$n"
+			n=$((n + 1))
+		done >"$log"
+		;;
+	metadata-ordinary) ;;
 	check-fails)
 		: >"$FX/check-fails"
 		diagnostic='could not build the shipped code'
@@ -1029,11 +1094,27 @@ kani_case() {
 		;;
 	esac
 	run kani
+	case $1 in
+	head-cargo-dir)
+		[ ! -e "$FX/archived-kani-proofs-ran" ] || complain "archived script ran with $2 in HEAD"
+		;;
+	metadata-kind | metadata-fails)
+		[ ! -e "$FX/check-started" ] ||
+			complain "cargo check ran despite expected refusal: $diagnostic${2:+ ($2)}"
+		;;
+	esac
 	if [ "$1" = timeout ]; then
 		timeout_failure 'FAIL kani: the proofs did not pass'
 	elif [ -n "$diagnostic" ]; then
 		failure "FAIL kani: $diagnostic" "$log"
 		case $1 in
+		head-target-dir)
+			[ ! -e "$FX/archived-kani-proofs-ran" ] || complain "archived script ran with $2 in HEAD"
+			equal_file "$FX/kani-calls" /dev/null
+			;;
+		metadata-kind | metadata-fails)
+			lines "$FX/metadata-args" metadata --locked --no-deps --format-version 1
+			;;
 		dirty-kani-script)
 			equal_file "$FX/downloads" /dev/null
 			equal_file "$FX/hashes" /dev/null
@@ -1411,6 +1492,14 @@ MINGW* | MSYS*) ;;
 	run_case kani_rejects_working_tree_kani_script_changes kani_case dirty-kani-script
 	run_case kani_refuses_cargo_config_toml_above_run kani_case cargo-config-toml
 	run_case kani_refuses_cargo_config_above_run kani_case cargo-config
+	run_case kani_refuses_root_cargo_directory_in_head kani_case head-cargo-dir .cargo/config.toml
+	run_case kani_refuses_nested_cargo_directory_in_head kani_case head-cargo-dir crates/identity/sub/.cargo/a
+	run_case kani_refuses_mixed_case_cargo_directory_in_head kani_case head-cargo-dir crates/identity/.CaRgO/config
+	run_case kani_allows_similarly_named_cargo_directory_in_head kani_case similar-cargo-dir x.cargo/a
+	run_case kani_refuses_first_root_target_file_in_head kani_case head-target-dir target/a target/z
+	run_case kani_refuses_mixed_case_root_target_directory_in_head kani_case head-target-dir TaRgEt/a
+	run_case kani_allows_nested_target_directory_in_head kani_case similar-target-dir docs/target/a
+	run_case kani_allows_similarly_named_root_target_directory_in_head kani_case similar-target-dir targets/a
 	run_case kani_allows_the_judge_mutants_proofs_line kani_case judge-mutants-allowed
 	run_case kani_refuses_extra_text_on_the_judge_mutants_proofs_line kani_case judge-mutants-extra
 	run_case kani_refuses_the_judge_mutants_proofs_line_in_another_file kani_case judge-mutants-wrong-file
@@ -1450,6 +1539,10 @@ MINGW* | MSYS*) ;;
 	run_case kani_refuses_a_planted_proofs_path_attribute kani_case planted-reference '#[path = "proofs.rs"] mod hidden;'
 	run_case kani_refuses_a_planted_proofs_include kani_case planted-reference 'include!("proofs.rs");'
 	run_case kani_refuses_failed_dependency_fetch kani_case fetch
+	run_case kani_refuses_workspace_custom_build_targets kani_case metadata-kind custom-build
+	run_case kani_refuses_workspace_proc_macro_targets kani_case metadata-kind proc-macro
+	run_case kani_allows_ordinary_workspace_targets kani_case metadata-ordinary
+	run_case kani_refuses_failed_metadata_and_reports_exact_log_tail kani_case metadata-fails
 	run_case kani_refuses_failed_shipped_code_check kani_case check-fails
 	run_case kani_refuses_empty_dependency_report kani_case empty-deps
 	run_case kani_reports_whole_run_failure_and_exact_log_tail kani_case whole-fail
