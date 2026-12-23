@@ -1,6 +1,6 @@
-use std::fs::OpenOptions;
+use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
@@ -87,12 +87,52 @@ pub fn validate(run: &Run, suite: &Value, name: &str, red: bool) -> Result<()> {
     Ok(())
 }
 
+pub fn failed_as_a_test(junit: &str, binary: &str, name: &str) -> Result<()> {
+    let ours = |case: &&str| {
+        let head = case.split_once('>').map_or("", |(head, _)| head);
+        [("name", name), ("classname", binary)]
+            .iter()
+            .all(|(key, value)| format!(" {head}").contains(&format!(" {key}=\"{value}\"")))
+    };
+    let mut cases = junit.split("<testcase ").skip(1).filter(ours);
+    let (Some(junit), None) = (cases.next(), cases.next()) else {
+        return Err("no single result of the test in the JUnit report".into());
+    };
+    let mut failures = junit.split("<failure ").skip(1);
+    let (Some(failure), None) = (failures.next(), failures.next()) else {
+        return Err("no single failure in the JUnit report".into());
+    };
+    let kind = failure
+        .split_once("type=\"")
+        .and_then(|(_, tail)| tail.split_once('"'))
+        .map_or("", |(kind, _)| kind);
+    if !matches!(
+        kind,
+        "test failure with exit code 101" | "test failure with exit code 101 (leaked handles)"
+    ) {
+        return Err(format!("not a failed test: {kind}").into());
+    }
+    Ok(())
+}
+
+fn junit_config() -> Result<(String, PathBuf)> {
+    let folder = std::env::current_dir()?.join("target/red-first");
+    let (config, junit) = (folder.join("nextest.toml"), folder.join("junit.xml"));
+    let path = Value::from(junit.to_str().ok_or("invalid report path")?);
+    fs::write(&config, format!("[profile.default.junit]\npath = {path}\n"))?;
+    if fs::exists(&junit)? {
+        fs::remove_file(&junit)?;
+    }
+    Ok((format!("judge:{}", config.display()), junit))
+}
+
 pub(crate) fn check(dir: &Path, sha: &str, list: &Listing, pair: &str, red: bool) -> Result<()> {
     if !list.runnable.contains(pair) {
         return Err("not runnable".into());
     }
     let (id, name) = pair.split_once(' ').ok_or("invalid pair")?;
     let filter = format!("binary_id(={id}) & test(={name})");
+    let (tool, junit) = junit_config()?;
     let out = history::cargo(
         dir,
         &[
@@ -105,6 +145,8 @@ pub(crate) fn check(dir: &Path, sha: &str, list: &Listing, pair: &str, red: bool
             "0",
             "-E",
             &filter,
+            "--tool-config-file",
+            &tool,
             "--message-format",
             "libtest-json-plus",
             "--message-format-version",
@@ -136,5 +178,9 @@ pub(crate) fn check(dir: &Path, sha: &str, list: &Listing, pair: &str, red: bool
         } else {
             e
         }
-    })
+    })?;
+    if red {
+        failed_as_a_test(&fs::read_to_string(&junit).unwrap_or_default(), id, name)?;
+    }
+    Ok(())
 }
