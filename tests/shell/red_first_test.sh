@@ -100,10 +100,13 @@ if [ "${2:-}" != run ]; then
 	exit 0
 fi
 fake_expr=
+fake_config=
 fake_prev=
 for fake_arg in "$@"; do
 	if [ "$fake_prev" = -E ]; then
 		fake_expr=$fake_arg
+	elif [ "$fake_prev" = --tool-config-file ]; then
+		fake_config=$fake_arg
 	fi
 	fake_prev=$fake_arg
 done
@@ -117,7 +120,7 @@ fake_mode=$(awk -v os="$fake_os" -v b="$fake_bin" -v t="$fake_test" '
 !($2 == "all" || $2 == os) { next }
 $1 == "R" { rb = 1 }
 $1 == "T" && $3 == b && $4 == t && $5 == "run" { runnable = 1 }
-$1 ~ /^[FWMEXNDQGHYVZKLS]$/ && $3 == b && $4 == t && mode == "" { mode = $1 }
+$1 ~ /^[FWMEXNDQGHYVZKLS37JIAC28]$/ && $3 == b && $4 == t && mode == "" { mode = $1 }
 END {
 	if (rb) print "R"
 	else if (!runnable) print "N"
@@ -148,7 +151,35 @@ fake_started() {
 fake_suite() {
 	printf '{"type":"suite","event":"%s","passed":%s,"failed":%s,"ignored":0,"measured":0,"filtered_out":3,"exec_time":0.001,"nextest":%s}\n' "$1" "$2" "$3" "$fake_nx"
 }
-fake_want="nextest run --locked --workspace --no-fail-fast --retries 0 -E $fake_expr --message-format libtest-json-plus --message-format-version 0.1 --color never --status-level pass --success-output never --failure-output never"
+fake_config_args=
+fake_junit=
+if [ -n "$fake_config" ]; then
+	case $fake_config in
+	judge:/* | judge:[A-Za-z]:[/\\]*) ;;
+	*) printf 'error: expected judge with an absolute tool config path\n' >&2; exit 97 ;;
+	esac
+	fake_config_args=" --tool-config-file $fake_config"
+	fake_junit=$(awk '
+		/^\[profile\.default\.junit\][[:space:]]*$/ { junit = 1; next }
+		/^\[/ { junit = 0 }
+		junit && /^[[:space:]]*path[[:space:]]*=/ {
+			sub(/^[^=]*=[[:space:]]*/, "")
+			quote = substr($0, 1, 1)
+			if (quote != "\"" && quote != sprintf("%c", 39)) next
+			value = substr($0, 2)
+			end = index(value, quote)
+			if (end < 2) next
+			value = substr(value, 1, end - 1)
+			if (quote == "\"") gsub(/\\\\/, "\\", value)
+			print value
+		}' "${fake_config#judge:}")
+	case $fake_junit in
+	/* | [A-Za-z]:[/\\]*) ;;
+	?*) fake_junit=${CARGO_TARGET_DIR:?}/nextest/default/$fake_junit ;;
+	*) printf 'error: tool config lacks a JUnit path\n' >&2; exit 97 ;;
+	esac
+fi
+fake_want="nextest run --locked --workspace --no-fail-fast --retries 0 -E $fake_expr$fake_config_args --message-format libtest-json-plus --message-format-version 0.1 --color never --status-level pass --success-output never --failure-output never"
 if [ "$*" != "$fake_want" ] || [ "${NEXTEST_EXPERIMENTAL_LIBTEST_JSON:-}" != 1 ]; then
 	printf 'error: unexpected command line or environment\n' >&2
 	exit 97
@@ -165,6 +196,7 @@ fake_stdout=$(printf ',"stdout":"%s"' "$fake_text")
 fake_status=FAIL
 case $fake_mode in
 X) fake_status=TIMEOUT ;;
+I) fake_status='FAIL + LEAK' ;;
 Q) fake_status=SIGABRT ;;
 G) fake_status=SIGSEGV ;;
 H) fake_status=ABORT ;;
@@ -203,6 +235,59 @@ if [ "$fake_mode" = W ]; then
 	fake_suite ok 1 0
 else
 	fake_suite failed 0 1
+fi
+fake_testcase() {
+	printf '<testcase name="%s" classname="%s" time="0.005">' "$1" "$2"
+	if [ -n "$3" ]; then
+		printf '<failure type="%s"/>' "$3"
+	fi
+	printf '</testcase>\n'
+}
+if [ -n "$fake_junit" ] && [ "$fake_mode" != J ]; then
+	fake_reason='test failure with exit code 101'
+	fake_count=1
+	fake_selected_suite_count=1
+	fake_selected_suite_failures=1
+	fake_other=
+	fake_other_suite=
+	case $fake_mode in
+	3) fake_reason='test failure with exit code 3' ;;
+	7) fake_reason='test failure with exit code 70' ;;
+	I) fake_reason='test failure with exit code 101 (leaked handles)' ;;
+	A | 8 | 2)
+		fake_count=2
+		fake_selected_suite_count=2
+		fake_other_name=$fake_test
+		fake_other_bin=$fake_bin
+		fake_other_reason=$fake_reason
+		case $fake_mode in
+		A) fake_other_name=unselected; fake_reason= ;;
+		8) fake_other_bin=pkg::other; fake_reason= ;;
+		2) fake_other_reason= ;;
+		esac
+		fake_other=$(fake_testcase "$fake_other_name" "$fake_other_bin" "$fake_other_reason") || exit 97
+		if [ "$fake_mode" = 8 ]; then
+			fake_selected_suite_count=1
+			fake_selected_suite_failures=0
+			fake_other_suite="<testsuite name=\"$fake_other_bin\" tests=\"1\" skipped=\"0\" errors=\"0\" failures=\"1\">$fake_other</testsuite>"
+			fake_other=
+		fi
+		;;
+	C) fake_count=2 ;;
+	esac
+	fake_report_dir=$(dirname "$fake_junit") || exit 97
+	mkdir -p "$fake_report_dir" || exit 97
+	{
+		printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' \
+			"<testsuites name=\"nextest-run\" tests=\"$fake_count\" skipped=\"0\" failures=\"1\" errors=\"0\" time=\"0.005\">"
+		if [ "$fake_mode" = C ]; then
+			printf '%s\n' '<testsuite name="@setup-script:prepare" tests="1" skipped="0" errors="0" failures="0">' \
+				'<testcase name="prepare" classname="@setup-script:prepare" time="0.005"/></testsuite>'
+		fi
+		printf '%s\n' "<testsuite name=\"$fake_bin\" tests=\"$fake_selected_suite_count\" skipped=\"0\" errors=\"0\" failures=\"$fake_selected_suite_failures\">"
+		fake_testcase "$fake_test" "$fake_bin" "$fake_reason"
+		printf '%s\n' "$fake_other" '</testsuite>' "$fake_other_suite" '</testsuites>'
+	} >"$fake_junit" || exit 97
 fi
 if [ -n "$fake_status" ]; then
 	fake_line "$fake_status"
@@ -739,6 +824,93 @@ rf_run "$rf_base"
 rf_expect_violation 'availability for a new test'
 rf_finish
 
+rf_availability_matrix() {
+	for rf_os in Linux Windows macOS; do
+		: >"$rf_fake/calls.log"
+		rf_run_os "$rf_os" "$rf_base"
+		rf_expect_pass "$rf_os availability run"
+		rf_value='not compiled'
+		if [ "$rf_os" = Windows ] && [ "$1" = pass ]; then
+			rf_value=pass
+		elif grep -Fxq -e 'arg run' "$rf_fake/calls.log"; then
+			rf_note "$rf_os ran a test absent from its compiled inventory"
+		fi
+		rf_expect_report "$rf_os availability report" "{\"head\":\"$rf_last\",\"os\":\"$rf_os\",\"results\":{\"$rf_availability_intro pkg::suite returning\":\"$rf_value\"}}"
+		case $rf_os in
+		Linux) rf_linux=$rf_report ;;
+		Windows) rf_windows=$rf_report ;;
+		macOS) rf_macos=$rf_report ;;
+		esac
+	done
+	rf_combine "$rf_linux" "$rf_windows" "$rf_macos"
+}
+
+rf_start availability_for_a_test_that_is_not_compiled_is_rejected
+rf_repo availability_absent ''
+rf_commit '' 'Declare availability for a test that nobody compiles
+
+Why: availability pkg::suite returning — the test is claimed to return
+Why: all three inventories are empty.'
+rf_availability_intro=$rf_last
+rf_commit '' 'Advance HEAD with the same empty inventories
+
+Why: the report must use the introduction revision as its key.'
+rf_availability_matrix 'not compiled'
+rf_expect_violation 'availability absent on all runners'
+rf_expect_stderr 'availability absent on all runners' 'pkg::suite returning'
+rf_finish
+
+rf_windows_availability() {
+	rf_repo "$1" 'T Windows pkg::suite returning run'
+	rf_commit 'T Windows pkg::suite returning filtered' 'Filter a test on the base branch
+
+Why: the Windows test used to run.'
+	rf_base=$rf_last
+	rf_commit 'T Windows pkg::suite returning run' 'Restore the test on Windows
+
+Why: availability pkg::suite returning — the default filter no longer excludes it
+Why: this test compiles on Windows only.'
+}
+
+rf_start availability_for_a_windows_only_test_passes_the_combined_check
+rf_windows_availability availability_windows
+rf_availability_intro=$rf_last
+rf_commit 'T Windows pkg::suite returning run' 'Advance HEAD with the same Windows inventory
+
+Why: the report must preserve the original introduction revision.'
+rf_availability_matrix pass
+rf_expect_pass 'availability applicable on Windows alone'
+rf_finish
+
+rf_start availability_still_requires_a_runnable_test_at_head
+for rf_head_state in missing filtered; do
+	rf_windows_availability "availability_head_$rf_head_state"
+	rf_head_listing=
+	if [ "$rf_head_state" = filtered ]; then
+		rf_head_listing='T Windows pkg::suite returning filtered'
+	fi
+	rf_commit "$rf_head_listing" 'Make the test unavailable again
+
+Why: the availability evidence must hold through HEAD.'
+	rf_run_os Windows "$rf_base"
+	rf_expect_violation "availability test $rf_head_state at HEAD"
+	rf_expect_stderr "availability test $rf_head_state at HEAD" 'pkg::suite returning'
+done
+rf_finish
+
+rf_start availability_for_an_already_runnable_test_fails_on_every_runner
+rf_repo availability_already_runnable 'T all pkg::suite returning run'
+rf_commit 'T all pkg::suite returning run' 'Declare availability without a transition
+
+Why: availability pkg::suite returning — claim it became runnable
+Why: the test was already runnable on all runners.'
+for rf_os in Linux Windows macOS; do
+	rf_run_os "$rf_os" "$rf_base"
+	rf_expect_violation "$rf_os availability without a transition"
+	rf_expect_stderr "$rf_os availability without a transition" 'pkg::suite returning'
+done
+rf_finish
+
 rf_start filtered_rename_becomes_runnable_with_base_witness_and_no_removal_finding
 rf_repo filtered_rename 'T all pkg::suite old_name run'
 rf_commit 'T all pkg::suite old_name filtered' 'Filter a test on the base branch
@@ -952,8 +1124,14 @@ END { flush() }' "$rf_fake/calls.log" >"$rf_tmp/calls"
 rf_red_cwd=
 rf_head_cwd=
 for rf_name in first_marked second_marked third_marked; do
-	rf_line="|nextest|run|--locked|--workspace|--no-fail-fast|--retries|0|-E|binary_id(=pkg::suite) & test(=$rf_name)|--message-format|libtest-json-plus|--message-format-version|0.1|--color|never|--status-level|pass|--success-output|never|--failure-output|never"
-	if ! rf_count=$(awk -F '|' -v h="$rf_red" -v want="$rf_line" '$1 == h && $2 == "1" { rest = substr($0, length($1) + length($2) + length($3) + 3); if (rest == want) n++ } END { print n + 0 }' "$rf_tmp/calls"); then
+	rf_line="|nextest|run|--locked|--workspace|--no-fail-fast|--retries|0|-E|binary_id(=pkg::suite) & test(=$rf_name)|--tool-config-file|CONFIG|--message-format|libtest-json-plus|--message-format-version|0.1|--color|never|--status-level|pass|--success-output|never|--failure-output|never"
+	if ! rf_count=$(awk -F '|' -v OFS='|' -v h="$rf_red" -v want="$rf_line" '
+		$1 == h && $2 == "1" && $14 ~ /^judge:(\/|[A-Za-z]:[/\\])/ && $14 ~ /[/\\]target[/\\]red-first[/\\]nextest\.toml$/ {
+			$14 = "CONFIG"
+			rest = substr($0, length($1) + length($2) + length($3) + 3)
+			if (rest == want) n++
+		}
+		END { print n + 0 }' "$rf_tmp/calls"); then
 		rf_note "cannot count the runs of $rf_name"
 	elif [ "$rf_count" -ne 1 ]; then
 		rf_note "$rf_name ran $rf_count times at its red commit with the exact command, expected 1"
@@ -1194,6 +1372,26 @@ elif ! grep -Eq '(^|[^0-9a-f])105([^0-9a-f]|$)' "$rf_tmp/named"; then
 fi
 rf_finish
 
+rf_start git_failure_is_not_named_as_a_wrong_base
+rf_repo broken_config ''
+rf_commit '' 'Touch the fixture
+
+Why: this is a valid revision range.'
+rf_run no-such-revision
+if [ "$rf_status" -ne 2 ]; then
+	rf_note "unknown base: exit $rf_status, expected 2"
+fi
+if grep -Fq -e 'git failed:' "$rf_tmp/err"; then
+	rf_note 'an unknown name was classified as a Git failure'
+fi
+printf '\n[broken\n' >>"$rf_dir/.git/config"
+rf_run "$rf_base"
+if [ "$rf_status" -ne 2 ]; then
+	rf_note "failing rev-parse: exit $rf_status, expected 2"
+fi
+rf_expect_stderr 'failing rev-parse' "git failed: rev-parse $rf_base"
+rf_finish
+
 rf_start git_failure_while_listing_exits_2
 rf_repo git_failure ''
 rf_commit 'T all pkg::suite listed_case run
@@ -1354,15 +1552,31 @@ rf_real_single() {
 	printf '[package]\nname = "pkg"\nversion = "0.1.0"\nedition = "2021"\n\n[workspace]\n' >"$rf_dir/Cargo.toml"
 	printf 'version = 4\n\n[[package]]\nname = "pkg"\nversion = "0.1.0"\n' >"$rf_dir/Cargo.lock"
 	printf 'pub fn answer() -> u32 {\n    0\n}\n' >"$rf_dir/src/lib.rs"
+	if [ "$#" -eq 6 ]; then
+		printf '%s\n' '#!/bin/sh' 'exec "$@"' >"$rf_dir/$6"
+	fi
 	git -C "$rf_dir" add -A
+	if [ "$#" -eq 6 ]; then
+		git -C "$rf_dir" update-index --chmod=+x -- "$6"
+	fi
 	git -C "$rf_dir" -c commit.gpgsign=false commit -q -m 'Start the crate' -m 'Why: the fixture needs a stub.'
 	rf_base=$(git -C "$rf_dir" rev-parse HEAD)
 	printf '%s\n' "$2" >"$rf_dir/tests/suite.rs"
+	if [ "$#" -ge 5 ]; then
+		mkdir -p "$rf_dir/.config"
+		printf '%s\n' "$5" >"$rf_dir/.config/nextest.toml"
+	fi
 	git -C "$rf_dir" add -A
+	if [ "$#" -eq 6 ]; then
+		git -C "$rf_dir" update-index --chmod=-x -- "$6"
+	fi
 	printf 'Add red tests\n\n%s\nWhy: the stub must fail them.\n' "$3" >"$rf_tmp/message"
 	git -C "$rf_dir" -c commit.gpgsign=false commit -q --cleanup=verbatim -F "$rf_tmp/message"
 	rf_red=$(git -C "$rf_dir" rev-parse HEAD)
 	printf '%s\n' "$4" >"$rf_dir/tests/suite.rs"
+	if [ "$#" -ge 5 ]; then
+		git -C "$rf_dir" rm -q -- .config/nextest.toml
+	fi
 	git -C "$rf_dir" add -A
 	git -C "$rf_dir" -c commit.gpgsign=false commit -q -m 'Fix the tests' -m 'Why: the tests now pass.'
 	rf_head=$(git -C "$rf_dir" rev-parse HEAD)
@@ -1456,6 +1670,185 @@ fn aborting_case() {}'
 	rf_expect_violation 'real aborting test'
 	rf_expect_stderr 'real aborting test' aborting_case
 fi
+rf_finish
+
+rf_start test_that_cannot_start_or_exits_with_3_is_not_red
+for rf_mode in 3 7 J; do
+	rf_repo "junit_$rf_mode" ''
+	rf_commit "T all pkg::suite ended_case run
+$rf_mode all pkg::suite ended_case" 'Add a test without valid JUnit evidence
+
+Red: pkg::suite ended_case
+Why: the failed event alone does not prove a libtest failure.'
+	rf_commit 'T all pkg::suite ended_case run' 'Implement it
+
+Why: the test now passes.'
+	rf_run "$rf_base"
+	rf_expect_violation "JUnit mode $rf_mode"
+	rf_expect_stderr "JUnit mode $rf_mode" 'pkg::suite ended_case'
+done
+rf_finish
+
+rf_start a_junit_report_from_an_earlier_run_is_not_red_evidence
+rf_repo stale_junit ''
+rf_commit 'T all pkg::suite repeated run
+F all pkg::suite repeated' 'Add a red test with fresh evidence
+
+Red: pkg::suite repeated
+Why: the first run produces a report.'
+rf_commit 'T all pkg::suite repeated run
+J all pkg::suite repeated' 'Extend the test without a fresh report
+
+Red: pkg::suite repeated
+Why: evidence from the previous revision cannot satisfy this run.'
+rf_stale=$rf_last
+rf_commit 'T all pkg::suite repeated run' 'Implement it
+
+Why: the test now passes.'
+rf_run "$rf_base"
+rf_expect_violation 'stale JUnit report for the same test'
+rf_short "$rf_stale"
+if ! grep -F -e "$rf_abbrev" "$rf_tmp/err" >"$rf_tmp/stale-errors" ||
+	! grep -Fq -e 'pkg::suite repeated' "$rf_tmp/stale-errors"; then
+	rf_note 'no error identifies the revision without fresh JUnit evidence'
+fi
+rf_finish
+
+rf_start failed_libtest_with_leaked_handles_is_still_red
+rf_repo junit_leak ''
+rf_commit 'T all pkg::suite leak_case run
+I all pkg::suite leak_case' 'Add a normally failing test with leaked handles
+
+Red: pkg::suite leak_case
+Why: the libtest failure still uses exit code 101.'
+rf_red=$rf_last
+rf_commit 'T all pkg::suite leak_case run' 'Implement it
+
+Why: the test now passes.'
+rf_run "$rf_base"
+rf_expect_pass 'JUnit records exit 101 with leaked handles'
+rf_expect_report 'leaked handles' "{\"head\":\"$rf_last\",\"os\":\"Linux\",\"results\":{\"$rf_red pkg::suite leak_case\":\"pass\"}}"
+rf_finish
+
+rf_junit_identity() {
+	rf_repo "junit_identity_$1" ''
+	rf_commit "T all pkg::suite selected_case run
+$1 all pkg::suite selected_case" 'Add a test with a JUnit report
+
+Red: pkg::suite selected_case
+Why: the report must identify the selected test and binary.'
+	rf_red=$rf_last
+	rf_commit 'T all pkg::suite selected_case run' 'Implement it
+
+Why: the selected test now passes.'
+	rf_run "$rf_base"
+}
+
+rf_start junit_failure_for_another_test_or_binary_is_not_red
+for rf_mode in A 8; do
+	rf_junit_identity "$rf_mode"
+	rf_expect_violation "JUnit identity mode $rf_mode"
+	rf_expect_stderr "JUnit identity mode $rf_mode" 'pkg::suite selected_case'
+done
+rf_finish
+
+rf_start duplicate_selected_junit_testcases_are_not_red
+rf_junit_identity 2
+rf_expect_violation 'JUnit repeats the selected testcase'
+rf_expect_stderr 'JUnit repeats the selected testcase' 'pkg::suite selected_case'
+rf_finish
+
+rf_start junit_setup_testcase_does_not_reject_the_selected_failure
+rf_junit_identity C
+rf_expect_pass 'JUnit includes an unrelated setup testcase'
+rf_expect_report 'JUnit with setup' "{\"head\":\"$rf_last\",\"os\":\"Linux\",\"results\":{\"$rf_red pkg::suite selected_case\":\"pass\"}}"
+rf_finish
+
+rf_start real_process_without_a_normal_test_failure_is_not_red
+rf_real_single missing_program '#[test]
+fn missing_program() {}' 'Red: pkg::suite missing_program' '#[test]
+fn missing_program() {}' 'experimental = ["wrapper-scripts"]
+
+[scripts.wrapper.missing]
+command = { command-line = "missing-program", relative-to = "workspace-root" }
+
+[[profile.default.scripts]]
+filter = "test(=missing_program)"
+run-wrapper = "missing"'
+rf_real_run
+rf_expect_violation 'test program cannot start'
+rf_expect_stderr 'test program cannot start' 'pkg::suite missing_program'
+rf_real_single without_execute_permission '#[test]
+fn cannot_execute() {}' 'Red: pkg::suite cannot_execute' '#[test]
+fn cannot_execute() {}' 'experimental = ["wrapper-scripts"]
+
+[scripts.wrapper.non-executable]
+command = { command-line = "run-test", relative-to = "workspace-root" }
+
+[[profile.default.scripts]]
+filter = "test(=cannot_execute)"
+run-wrapper = "non-executable"' run-test
+rf_real_run
+rf_expect_violation 'test launcher has no execute permission'
+rf_expect_stderr 'test launcher has no execute permission' 'pkg::suite cannot_execute'
+rf_real_single process_exit_three '#[test]
+fn exits_three() {
+    println!(r#"<testsuites><testsuite name="pkg::suite"><testcase name="exits_three" classname="pkg::suite"><failure type="test failure with exit code 101"/></testcase></testsuite></testsuites>"#);
+    std::process::exit(3);
+}' 'Red: pkg::suite exits_three' '#[test]
+fn exits_three() {}'
+rf_real_run
+rf_expect_violation 'test process exits with 3'
+rf_expect_stderr 'test process exits with 3' 'pkg::suite exits_three'
+rf_finish
+
+rf_start ordinary_assertion_failure_is_red
+rf_real_single assertion_red '#[test]
+fn ordinary_failure() {
+    assert_eq!(pkg::answer(), 1);
+}' 'Red: pkg::suite ordinary_failure' '#[test]
+fn ordinary_failure() {
+    assert_eq!(pkg::answer(), 0);
+}'
+rf_real_run
+rf_expect_pass 'ordinary assertion failure with a green head'
+rf_expect_report 'ordinary assertion failure' "{\"head\":\"$rf_head\",\"os\":\"Linux\",\"results\":{\"$rf_red pkg::suite ordinary_failure\":\"pass\"}}"
+rf_finish
+
+rf_start repository_junit_path_cannot_supply_the_judge_report
+rf_real_single redirected_junit '#[test]
+fn redirected_case() {
+    assert_eq!(pkg::answer(), 1);
+}' 'Red: pkg::suite redirected_case' '#[test]
+fn redirected_case() {
+    assert_eq!(pkg::answer(), 0);
+}' '[profile.default.junit]
+path = "redirected.xml"'
+rf_real_run
+rf_expect_violation 'nextest writes JUnit to the repository path'
+rf_expect_stderr 'nextest writes JUnit to the repository path' 'pkg::suite redirected_case'
+rf_finish
+
+rf_start setup_script_status_does_not_reject_a_red_test
+rf_real_single setup_script '#[test]
+fn setup_case() {
+    assert_eq!(pkg::answer(), 1);
+}' 'Red: pkg::suite setup_case' '#[test]
+fn setup_case() {
+    assert_eq!(pkg::answer(), 0);
+}' 'experimental = ["setup-scripts"]
+
+[scripts.setup.prepare]
+command = ["rustc", "--version"]
+capture-stdout = true
+capture-stderr = true
+
+[[profile.default.scripts]]
+filter = "test(=setup_case)"
+setup = "prepare"'
+rf_real_run
+rf_expect_pass 'ordinary assertion failure after a successful setup script'
+rf_expect_report 'ordinary assertion failure after setup' "{\"head\":\"$rf_head\",\"os\":\"Linux\",\"results\":{\"$rf_red pkg::suite setup_case\":\"pass\"}}"
 rf_finish
 
 printf 'red-first: %s failed, %s skipped\n' "$rf_failed" "$rf_skipped"
