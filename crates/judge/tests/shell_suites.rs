@@ -35,7 +35,35 @@ fn run_suite(name: &str) -> io::Result<ExitStatus> {
             suite.env_remove(variable);
         }
     }
+    run_suite_command(suite)
+}
+
+fn run_suite_command(mut suite: Command) -> io::Result<ExitStatus> {
     suite.status()
+}
+
+#[test]
+fn suite_that_only_skips_fails() -> io::Result<()> {
+    let mut suite = Command::new("sh");
+    suite.args([
+        "-c",
+        "printf '%s\\n' 'skip example: fixture unavailable' '0 passed, 0 failed, 1 skipped'",
+    ]);
+    let status = run_suite_command(suite)?;
+    assert!(!status.success(), "all-skipped suite returned {status}");
+    Ok(())
+}
+
+#[test]
+fn suite_with_a_passing_case_and_a_skip_passes() -> io::Result<()> {
+    let mut suite = Command::new("sh");
+    suite.args(["-c", "printf '%s\\n' 'ok example' 'skip another: fixture unavailable' '1 passed, 0 failed, 1 skipped'"]);
+    let status = run_suite_command(suite)?;
+    assert!(
+        status.success(),
+        "suite with a passing case returned {status}"
+    );
+    Ok(())
 }
 
 #[test]

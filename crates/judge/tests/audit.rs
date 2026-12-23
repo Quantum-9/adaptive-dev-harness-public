@@ -581,6 +581,13 @@ fn deleted_file_outside_a_tests_directory_is_not_a_removed_test_file() {
 }
 
 #[test]
+fn file_named_tests_is_not_a_test_file() {
+    for path in ["docs/tests", "tests"] {
+        assert_eq!(one_path(path, "D", false), Vec::<Finding>::new(), "{path}");
+    }
+}
+
+#[test]
 fn deleted_protected_test_file_yields_both_findings() {
     let got = one_path("tests/shell/a_test.sh", "D", true);
     let expected = vec![
