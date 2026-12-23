@@ -145,12 +145,12 @@ fn private_directory(path: &Path) -> io::Result<()> {
 }
 
 #[cfg(windows)]
-fn private_file(path: &Path) -> io::Result<()> {
+pub(crate) fn private_file(path: &Path) -> io::Result<()> {
     owner_only(path, "F")
 }
 
 #[cfg(windows)]
-fn owner_only(path: &Path, access: &str) -> io::Result<()> {
+pub(crate) fn owner_only(path: &Path, access: &str) -> io::Result<()> {
     let system = PathBuf::from(env::var_os("SystemRoot").ok_or(io::ErrorKind::NotFound)?);
     let tool = |name: &str| Command::new(system.join("System32").join(name));
     let account = tool("whoami.exe")
