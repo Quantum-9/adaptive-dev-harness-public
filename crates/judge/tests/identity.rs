@@ -946,6 +946,15 @@ fn availability_cannot_excuse_a_new_identity() {
 }
 
 #[test]
+fn runner_without_a_compiled_test_does_not_require_an_availability_witness() {
+    let absent = case(&[], &[]);
+    let found = classify(&absent, &chosen(&[(PAIR, Mode::Availability)]), Ok(true));
+    assert!(found.result.is_ok());
+    assert_eq!(found.errors, Vec::<String>::new());
+    assert_eq!(found.asked, Vec::<String>::new());
+}
+
+#[test]
 fn availability_for_a_test_that_was_already_runnable_is_an_error() {
     let mut same = case(&[(PAIR, State::Run)], &[(PAIR, State::Run)]);
     same.origins = map(&[(PAIR, BASE)]);

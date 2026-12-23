@@ -95,6 +95,239 @@ fn check_lint(manifest: &str, want: &[(&str, &str)]) -> Result<()> {
 }
 
 #[test]
+fn invisible_mark_inside_a_suppression_hides_nothing() -> Result<()> {
+    for mark in ['\u{200e}', '\u{200f}', '\u{0085}', '\u{2028}', '\u{2029}'] {
+        let source = format!(
+            "#[allow{mark}(dead_code)]\n#[expect{mark}(dead_code)]\n#[rustfmt::{mark}skip]\nfn f() {{}}\n"
+        );
+        check_rust(&source, &[(1, "allow"), (2, "expect"), (3, "rustfmt-skip")])?;
+    }
+    Ok(())
+}
+
+#[test]
+fn invisible_mark_in_quoted_text_does_not_make_a_suppression() -> Result<()> {
+    check_rust(
+        "const S: &str = \"#[allow\u{200e}(dead_code)] #[expect\u{200f}(dead_code)]\";\n#[allow (dead_code)]\nfn f() {}\n",
+        &[(2, "allow")],
+    )
+}
+
+#[test]
+fn comment_after_quoted_text_over_several_lines_is_reported() -> Result<()> {
+    let source = text(&[
+        "x=\"one",
+        "two\" # shellcheck disable=SC2034",
+        "y='one",
+        "two' # ordinary comment",
+    ]);
+    check(
+        "scripts/a.sh",
+        &source,
+        &[(2, "shellcheck-directive"), (4, "comment")],
+    )
+}
+
+#[test]
+fn single_line_shell_quotes_leave_only_the_real_comments() -> Result<()> {
+    let source = text(&[
+        "x=\"# shellcheck disable=SC2034\" # ordinary comment",
+        "y='# ordinary text' # shellcheck disable=SC2034",
+    ]);
+    check(
+        "scripts/a.sh",
+        &source,
+        &[(1, "comment"), (2, "shellcheck-directive")],
+    )
+}
+
+#[test]
+fn lifetime_or_interpreter_line_before_a_quote_hides_nothing() -> Result<()> {
+    let sources = [
+        text(&[r#"m!('r"\"");"#, "#[allow(x)]", "fn f() {}"]),
+        text(&[r#"m!('br"\"");"#, "#[allow(x)]", "fn f() {}"]),
+        text(&[r#"m!('cr"\"");"#, "#[allow(x)]", "fn f() {}"]),
+        text(&[r#"m!('r#r"\"");"#, "#[allow(x)]", "fn f() {}"]),
+    ];
+    for source in sources {
+        check_rust(&source, &[(2, "allow")])?;
+    }
+    check_rust(
+        "#!/usr/bin/env runner #[expect(y)] \"\n#[allow(x)]\nfn f() {}\n",
+        &[(1, "comment"), (2, "allow")],
+    )
+}
+
+#[test]
+fn rust_interpreter_line_with_bom_or_doc_comment_is_counted_once() -> Result<()> {
+    let mut found = Vec::new();
+    for shebang in ["\u{feff}#!/bin/sh \"", "#! /** docs */ [allow(y)] \""] {
+        let source = text(&[shebang, "#[allow(x)]", "fn f() {}"]);
+        found.push(scan_all("src/a.rs", &source)?);
+    }
+    assert_eq!(found, vec![vec![(1, "comment"), (2, "allow")]; 2]);
+    Ok(())
+}
+
+#[test]
+fn initial_inner_attribute_is_not_an_interpreter_line() -> Result<()> {
+    check_each_rust(
+        &[
+            "#![allow(x)]",
+            "\u{feff}#![allow(x)]",
+            "#!  [allow(x)]",
+            "#! /* EXTERNAL: https://example.com/x */ [allow(x)]",
+        ],
+        &[(1, "allow")],
+    )?;
+    check_rust("#! // note\n[allow(x)]\n", &[(1, "comment"), (2, "allow")])
+}
+
+#[test]
+fn literal_suffix_or_raw_identifier_before_a_quote_hides_nothing() -> Result<()> {
+    for first in [
+        r#"m!("a"r"\"");"#,
+        r#"m!('a'br"\"");"#,
+        r#"m!(b'a'cr"\"");"#,
+        r#"m!(r#r"\"");"#,
+    ] {
+        let source = text(&[first, "#[allow(x)]", "fn f() {}"]);
+        check_rust(&source, &[(2, "allow")])?;
+    }
+    Ok(())
+}
+
+#[test]
+fn actual_raw_literals_hide_their_contents_but_not_the_next_item() -> Result<()> {
+    for prefix in ["r", "br", "cr"] {
+        let source = format!("m!({prefix}\"#[allow(x)]\\\");\n#[allow(y)]\nfn f() {{}}\n");
+        check_rust(&source, &[(2, "allow")])?;
+    }
+    check_rust(
+        &text(&[r#"m!(1r"\"");"#, "#[allow(x)]", "fn f() {}"]),
+        &[(2, "allow")],
+    )
+}
+
+#[test]
+fn raw_name_in_a_tool_attribute_is_reported() -> Result<()> {
+    let source = text(&["#[rustfmt::r#skip]", "#[mutants::r#skip]", "fn f() {}"]);
+    check_rust(&source, &[(1, "rustfmt-skip"), (2, "mutants-skip")])
+}
+
+#[test]
+fn raw_suppression_names_match_their_plain_names() -> Result<()> {
+    let source = text(&[
+        "#[r#allow(x)]",
+        "#[r#expect(x)]",
+        "#[cfg(r#clippy)]",
+        "fn f() {}",
+    ]);
+    check_rust(&source, &[(1, "allow"), (2, "expect"), (3, "cfg-clippy")])
+}
+
+#[test]
+fn ambiguous_shell_quotes_or_groups_keep_line_comment_findings() -> Result<()> {
+    for source in [
+        "x=\"open\n# note\n",
+        "x=\"$(printf open\n# note\n",
+        "x=$'one\n# note\ntwo'\n",
+        "x=\"${v:-'one\n# note\ntwo'}\"\n",
+    ] {
+        check("scripts/a.sh", source, &[(2, "comment")])?;
+    }
+    Ok(())
+}
+
+#[test]
+fn only_tab_stripping_here_document_accepts_an_indented_end_marker() -> Result<()> {
+    let source = text(&["cat <<DOC", "# visible", "\tDOC", "true # real"]);
+    check("scripts/a.sh", &source, &[(2, "comment"), (4, "comment")])
+}
+
+#[test]
+fn comment_after_arithmetic_shift_is_reported() -> Result<()> {
+    check("scripts/a.sh", "x=$((1 << 3)) # real\n", &[(1, "comment")])
+}
+
+#[test]
+fn arithmetic_shift_operand_is_not_a_here_document_marker() -> Result<()> {
+    let source = text(&[
+        "BITS=3",
+        "x=$((",
+        "    1 << BITS",
+        "))",
+        "true # visible before matching word",
+        "BITS",
+        "true # visible after matching word",
+    ]);
+    check("scripts/a.sh", &source, &[(5, "comment"), (7, "comment")])
+}
+
+#[test]
+fn justfile_indented_expressions_and_assignment_colons_are_outside_recipes() -> Result<()> {
+    let source = text(&[
+        "text := 'assignment: value'",
+        "part := ( # expression: continued below",
+        "    '''one",
+        "    two''' # visible continuation comment",
+        ")",
+    ]);
+    check("justfile", &source, &[(2, "comment"), (4, "comment")])
+}
+
+#[test]
+fn justfile_recipe_header_can_have_a_default_and_a_comment_with_colons() -> Result<()> {
+    let source = text(&[
+        "show label='default: value': # comment: recipe",
+        "    #!/bin/sh",
+        "    x=\"$(printf '%s' 'value' # substitution comment",
+        "    )\"",
+        "    true # recipe comment",
+    ]);
+    check(
+        "justfile",
+        &source,
+        &[
+            (1, "comment"),
+            (2, "comment"),
+            (3, "comment"),
+            (5, "comment"),
+        ],
+    )
+}
+
+#[test]
+fn justfile_here_document_lines_are_scanned_individually() -> Result<()> {
+    let source = text(&[
+        "recipe:",
+        "    #!/bin/sh",
+        "    cat <<DOC",
+        "    \"body text",
+        "    # visible body line",
+        "    DOC",
+        "    true # visible outside body",
+    ]);
+    check(
+        "justfile",
+        &source,
+        &[(2, "comment"), (5, "comment"), (7, "comment")],
+    )
+}
+
+#[test]
+fn other_raw_tool_names_are_not_skips() -> Result<()> {
+    let source = text(&[
+        "#[rustfmt::r#other]",
+        "#[mutants::r#other]",
+        "#[rustfmt::skip]",
+        "#[mutants::skip]",
+        "fn f() {}",
+    ]);
+    check_rust(&source, &[(3, "rustfmt-skip"), (4, "mutants-skip")])
+}
+
+#[test]
 fn allow_word_before_a_parenthesis_is_reported() -> Result<()> {
     check_each_rust(
         &[
