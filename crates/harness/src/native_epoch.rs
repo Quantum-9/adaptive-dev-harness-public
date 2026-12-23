@@ -45,3 +45,7 @@ impl NativeEpoch {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "native_epoch_tests.rs"]
+mod tests;

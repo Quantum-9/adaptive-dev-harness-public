@@ -50,3 +50,7 @@ fn offset(data: &[u8], start: usize) -> Option<usize> {
     let position = usize::try_from(u32::from_le_bytes(bytes.try_into().ok()?)).ok()?;
     (position >= 20 && position.is_multiple_of(4)).then_some(position)
 }
+
+#[cfg(test)]
+#[path = "native_acl_tests.rs"]
+pub(crate) mod tests;
