@@ -5,6 +5,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[cfg(any(windows, target_os = "linux"))]
+#[path = "storage_authority_tests.rs"]
+mod authority;
 #[path = "storage_pairing_tests.rs"]
 mod pairing;
 #[path = "storage_recovery_tests.rs"]
