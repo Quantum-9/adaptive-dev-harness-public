@@ -1266,14 +1266,14 @@ moved_lines_are_not_reported_again() {
 	put .githooks/pre-commit '#!/bin/sh' '# shellcheck disable=SC2086' 'echo one' '# hook note' 'echo two'
 	each_comment_file comments_before
 	seed
-	put src/m.rs 'fn h0() {}' '#[allow(dead_code)]' 'fn add_a() {}' '// added note' 'fn add_b() {}' '#[expect(unused)]' 'fn h1() {}' '// before delete' '#[rustfmt::skip]' 'fn h2() {}' '#[cfg_attr(any(), mutants::skip)]' 'fn new_a() {}' '#[expect(dead_code)]' 'fn new_b() {}' '/* after grow */' 'fn h3() {}' '#[cfg(not(clippy))]' 'fn new_c() {}' '#[allow(unused)]' 'fn h4() {}'
+	put src/m.rs 'fn h0() {}' 'fn add_a() {}' 'fn add_b() {}' '// added note' '#[allow(dead_code)]' '#[expect(unused)]' 'fn h1() {}' '// before delete' '#[rustfmt::skip]' 'fn h2() {}' '#[cfg_attr(any(), mutants::skip)]' 'fn new_a() {}' '#[expect(dead_code)]' 'fn new_b() {}' '/* after grow */' 'fn h3() {}' '#[cfg(not(clippy))]' 'fn new_c() {}' '#[allow(unused)]' 'fn h4() {}'
 	put lib/m.sh 'echo h0' '# shellcheck disable=SC2086' 'echo add_a' '# added note' 'echo add_b' '# keep one' 'echo h1' '# keep two' '# shellcheck disable=SC2034' 'echo h2' '# shellcheck disable=SC2154' 'echo new_a' '# shellcheck disable=SC2016' 'echo new_b' '# keep three' 'echo h3' '# keep four' 'echo new_c' '# shellcheck disable=SC2155' 'echo h4'
 	put .githooks/pre-commit '#!/bin/sh' 'echo add' '# shellcheck disable=SC2086' 'echo one' 'echo three' '# hook added' 'echo four' '# hook note' 'echo two'
 	each_comment_file comments_after
 	commit 'Move findings' 'Why: lines move'
 	audit "$base"
-	want_fail 14
-	want_only src/m.rs "$head" undeclared comment:4 expect:13
+	want_fail 16
+	want_only src/m.rs "$head" undeclared comment:4 mutants-skip:11 expect:13 cfg-clippy:17
 	want_only lib/m.sh "$head" undeclared comment:4 shellcheck-directive:13
 	want_only .githooks/pre-commit "$head" undeclared comment:6 shadow-config
 	for path in cfg/m.toml ci/m.yml ci/m.yaml justfile .gitattributes .gitignore; do
@@ -1775,10 +1775,357 @@ suppression_that_keeps_its_column_is_not_reported() {
 	want_only src/string.rs "$first" undeclared allow:3
 }
 
+invisible_mark_inside_a_suppression_hides_nothing() {
+	fresh
+	for direction in left right; do
+		case $direction in
+		left) mark=$(printf '\342\200\216') ;;
+		right) mark=$(printf '\342\200\217') ;;
+		esac
+		put "src/$direction.rs" "#[allow${mark}(dead_code)]" 'fn a() {}' "#[expect${mark}(dead_code)]" 'fn b() {}' "#[rustfmt::${mark}skip]" 'fn c() {}'
+	done
+	reports_after 6
+	for direction in left right; do
+		want_only "src/$direction.rs" "$head" undeclared allow:1 expect:3 rustfmt-skip:5
+	done
+}
+
+comment_after_quoted_text_over_several_lines_is_reported() {
+	fresh
+	put lib/quoted.sh 'x="one' 'two" # shellcheck disable=SC2034' "y='one" "two' # ordinary comment"
+	reports_after 2
+	want_only lib/quoted.sh "$head" undeclared shellcheck-directive:2 comment:4
+}
+
+comment_inside_quoted_text_over_several_lines_is_not_reported() {
+	fresh
+	put lib/quoted.sh 'x="one' '# shellcheck disable=SC2034' 'two"' "y='one" '# ordinary text' "two'"
+	commit 'Add quoted text' 'Why: the hashes are inside the quotes'
+	audit "$base"
+	want_pass
+	want_only lib/quoted.sh "$head" undeclared
+}
+
+single_line_shell_quotes_leave_only_the_real_comments() {
+	fresh
+	put lib/quoted.sh 'x="# shellcheck disable=SC2034" # ordinary comment' "y='# ordinary text' # shellcheck disable=SC2034"
+	reports_after 2
+	want_only lib/quoted.sh "$head" undeclared comment:1 shellcheck-directive:2
+}
+
+lifetime_or_interpreter_line_before_a_quote_hides_nothing() {
+	fresh
+	put src/lifetime.rs 'm!('\''r"\"");' '#[allow(x)]' 'fn f() {}'
+	put src/interpreter.rs '#!/usr/bin/env runner #[expect(y)] "' '#[allow(x)]' 'fn f() {}'
+	commit 'Add Rust files' 'Why: the suppressions follow a literal or interpreter line'
+	audit "$base"
+	want_fail 3
+	want_only src/lifetime.rs "$head" undeclared allow:2
+	want_only src/interpreter.rs "$head" undeclared comment:1 allow:2
+}
+
+literal_suffix_or_raw_identifier_before_a_quote_hides_nothing() {
+	fresh
+	put src/suffix.rs 'm!("a"r"\"");' '#[allow(x)]' 'fn f() {}'
+	put src/identifier.rs 'm!(r#r"\"");' '#[allow(x)]' 'fn f() {}'
+	reports_after 2
+	want_only src/suffix.rs "$head" undeclared allow:2
+	want_only src/identifier.rs "$head" undeclared allow:2
+}
+
+item_inserted_under_an_unchanged_allow_is_reported() {
+	fresh
+	put src/allow.rs '#[allow(dead_code)]' '#[doc = "example"]' 'fn existing() {}'
+	put src/expect.rs '#[expect(dead_code)]' 'fn existing() {}'
+	put src/statement.rs 'fn f() {' '    #[rustfmt::skip]' '    let old = 0;' '}'
+	put src/field.rs 'struct S {' '    #[mutants::skip]' '    old: u8,' '}'
+	put src/arm.rs 'fn f(n: u8) {' '    match n {' '        #[cfg(not(clippy))]' '        0 => (),' '        _ => (),' '    }' '}'
+	put src/impl.rs '#[allow(dead_code)]' 'impl X {' '    fn old() {}' '}'
+	seed
+	put src/allow.rs '#[allow(dead_code)]' '#[doc = "example"]' 'fn added() {}' 'fn existing() {}'
+	put src/expect.rs '#[expect(dead_code)]' 'fn added() {}' 'fn existing() {}'
+	put src/statement.rs 'fn f() {' '    #[rustfmt::skip]' '    let new = 0;' '    let old = 0;' '}'
+	put src/field.rs 'struct S {' '    #[mutants::skip]' '    new: u8,' '    old: u8,' '}'
+	put src/arm.rs 'fn f(n: u8) {' '    match n {' '        #[cfg(not(clippy))]' '        1 => (),' '        0 => (),' '        _ => (),' '    }' '}'
+	put src/impl.rs '#[allow(dead_code)]' 'impl X {' '    fn added() {}' '}' 'impl X {' '    fn old() {}' '}'
+	reports_after 6
+	want_only src/allow.rs "$head" undeclared allow:1
+	want_only src/expect.rs "$head" undeclared expect:1
+	want_only src/statement.rs "$head" undeclared rustfmt-skip:2
+	want_only src/field.rs "$head" undeclared mutants-skip:2
+	want_only src/arm.rs "$head" undeclared cfg-clippy:3
+	want_only src/impl.rs "$head" undeclared allow:1
+}
+
+item_enabled_by_a_deleted_line_above_an_unchanged_allow_is_reported() {
+	fresh
+	put src/allow.rs '#[cfg(any())]' '#[allow(dead_code)]' 'fn existing() {}'
+	put src/expect.rs '#[expect(dead_code)]' '#[cfg(any())]' 'fn existing() {}'
+	put src/module.rs '#[cfg_attr(all(), cfg(any()))]' 'mod m {' '    #[allow(dead_code)]' '    fn f() {}' '}'
+	put src/nested.rs 'mod outer {' '    mod inner {' '        #![cfg(any())]' '        #[allow(dead_code)]' '        fn f() {}' '    }' '}'
+	put src/file.rs '#![cfg(any())]' '#![allow(dead_code)]' 'fn f() {}'
+	seed
+	put src/allow.rs '#[allow(dead_code)]' 'fn existing() {}'
+	put src/expect.rs '#[expect(dead_code)]' 'fn existing() {}'
+	put src/module.rs 'mod m {' '    #[allow(dead_code)]' '    fn f() {}' '}'
+	put src/nested.rs 'mod outer {' '    mod inner {' '        #![cfg(all())]' '        #[allow(dead_code)]' '        fn f() {}' '    }' '}'
+	put src/file.rs '#![allow(dead_code)]' 'fn f() {}'
+	reports_after 5
+	want_only src/allow.rs "$head" undeclared allow:1
+	want_only src/expect.rs "$head" undeclared expect:1
+	want_only src/module.rs "$head" undeclared allow:2
+	want_only src/nested.rs "$head" undeclared allow:4
+	want_only src/file.rs "$head" undeclared allow:1
+}
+
+test_or_bench_conditions_are_part_of_the_suppression() {
+	fresh
+	for condition in test tokio::test bench; do
+		case $condition in
+		test) path=src/test_mode.rs ;;
+		tokio::test) path=src/async_mode.rs ;;
+		bench) path=src/bench_mode.rs ;;
+		esac
+		put "$path" "#[$condition]" '#[allow(dead_code)]' 'fn item() {}'
+	done
+	seed
+	for path in src/test_mode.rs src/async_mode.rs src/bench_mode.rs; do
+		put "$path" '#[allow(dead_code)]' 'fn item() {}'
+	done
+	reports_after 3
+	for path in src/test_mode.rs src/async_mode.rs src/bench_mode.rs; do
+		want_only "$path" "$head" undeclared allow:1
+	done
+}
+
+change_that_leaves_the_covered_item_is_not_reported() {
+	fresh
+	put src/item.rs '#[allow(dead_code)]' 'impl X {' '    fn f() -> u8 { 1 }' '}' '#[cfg(any())]' 'fn neighbor() {}'
+	seed
+	put src/item.rs '#[allow(dead_code)]' 'impl X {' '    fn f() -> u8 { 2 }' '}' '#[cfg(any())]' 'fn neighbor() {}'
+	commit 'Edit the body of the only matching implementation' 'Why: the head and conditions stay equal'
+	put src/item.rs '#[allow(dead_code)]' 'impl X {' '    fn f() -> u8 { 2 }' '}' 'impl X {' '    fn other() {}' '}' '#[cfg(all())]' 'fn neighbor() {}'
+	commit 'Change neighboring items' 'Why: the same complete implementation remains covered'
+	audit "$base"
+	want_pass
+	has_text "$c/all" 'audit: 0 declared, 0 undeclared'
+}
+
+swapping_two_items_with_equal_heads_reports_the_retargeted_allow() {
+	fresh
+	put src/item.rs '#[allow(dead_code)]' 'impl X {' '    fn first() {}' '}' 'impl X {' '    fn second() {}' '}'
+	seed
+	put src/item.rs '#[allow(dead_code)]' 'impl X {' '    fn second() {}' '}' 'impl X {' '    fn first() {}' '}'
+	reports_after 1
+	want_only src/item.rs "$head" undeclared allow:1
+}
+
+body_edit_of_an_item_with_a_duplicate_head_reports_its_allow() {
+	fresh
+	put src/item.rs '#[allow(dead_code)]' 'impl X {' '    fn first() -> u8 { 1 }' '}' 'impl X {' '    fn second() {}' '}'
+	seed
+	put src/item.rs '#[allow(dead_code)]' 'impl X {' '    fn first() -> u8 { 2 }' '}' 'impl X {' '    fn second() {}' '}'
+	reports_after 1
+	want_only src/item.rs "$head" undeclared allow:1
+}
+
+unchanged_allow_and_expect_keep_covering_the_same_items() {
+	fresh
+	for kind in allow expect; do
+		put "src/$kind.rs" 'const ABOVE: u8 = 0;' "#[$kind(dead_code)]" 'fn kept() -> u8 {' '    0' '}' 'fn another() {}'
+	done
+	seed
+	for kind in allow expect; do
+		put "src/$kind.rs" 'const ABOVE: u8 = 1;' "#[$kind(dead_code)]" 'fn kept() -> u8 {' '    0' '}' 'fn another() {}'
+	done
+	commit 'Edit above the attribute' 'Why: the suppressed item is unchanged'
+	for kind in allow expect; do
+		put "src/$kind.rs" 'const ABOVE: u8 = 1;' "#[$kind(dead_code)]" 'fn kept() -> u8 {' '    1' '}' 'fn another() {}'
+	done
+	commit 'Edit the item body' 'Why: the attribute still covers the same item'
+	for kind in allow expect; do
+		put "src/$kind.rs" 'const ABOVE: u8 = 1;' 'fn another() {}' "#[$kind(dead_code)]" 'fn kept() -> u8 {' '    1' '}'
+	done
+	commit 'Move the suppressed item after its neighbor' 'Why: the attribute moves with the item'
+	audit "$base"
+	want_pass
+	has_text "$c/all" 'audit: 0 declared, 0 undeclared'
+}
+
+raw_name_in_a_tool_attribute_is_reported() {
+	fresh
+	put src/tool.rs '#[rustfmt::r#skip]' '#[mutants::r#skip]' 'fn f() {}'
+	reports_after 2
+	want_only src/tool.rs "$head" undeclared rustfmt-skip:1 mutants-skip:2
+}
+
+file_named_tests_is_shown_like_any_other_file() {
+	fresh
+	owners '/docs/tests @owner'
+	put docs/tests 'before'
+	seed
+	put docs/tests 'after'
+	commit 'Edit a file named tests' 'Why: the path names an ordinary file' 'Audit: protected-path docs/tests — ADR-0001'
+	edited=$head
+	git -C "$r" rm -q -- docs/tests
+	commit 'Delete the file named tests' 'Why: it is no longer needed' 'Audit: protected-path docs/tests — ADR-0001'
+	audit "$base"
+	edited_short=$(short "$edited")
+	head_short=$(short "$head")
+	want_n 1 docs/tests protected-path declared "~$edited_short"
+	want_n 1 docs/tests protected-path declared "~$head_short"
+	want_none test-file-removed
+	no_text "$c/all" 'findings in test files'
+	no_text "$r/target/audit/tests.log" docs/tests
+	want_pass
+}
+
+deleted_file_inside_tests_is_still_private() {
+	fresh
+	put docs/tests/example.txt fixture
+	seed
+	git -C "$r" rm -q -- docs/tests/example.txt
+	commit 'Delete a file under tests' 'Why: it is a test file'
+	audit "$base"
+	want_fail 1
+	has_text "$c/all" '1 findings in test files'
+	no_text "$c/all" docs/tests/example.txt
+	no_text "$r/target/audit/audit.log" docs/tests/example.txt
+	has_text "$r/target/audit/tests.log" docs/tests/example.txt
+	has_text "$r/target/audit/tests.log" test-file-removed
+}
+
+lint_finding_names_the_line_of_the_changed_lint() {
+	fresh
+	put Cargo.toml '[package]' 'name = "fixture"' 'version = "0.0.0"' 'description = "Checks unwrap_used"' '[workspace.lints.clippy]' 'unwrap_used = "deny"' '[lints.clippy]' 'extra_unwrap_used = "deny"' 'todo = "deny"'
+	seed
+	put Cargo.toml '[package]' 'name = "fixture"' 'version = "0.0.0"' 'description = "Checks unwrap_used"' '[workspace.lints.clippy]' 'unwrap_used = "deny"' '[lints.clippy]' 'extra_unwrap_used = "deny"' '' 'unwrap_used = { level = "allow", priority = 0 }' 'expect_used.level = "allow"' '[lints.clippy.panic]' 'level = "allow"'
+	commit 'Change a lint level' 'Why: check the finding source line' 'Audit: protected-path Cargo.toml — ADR-0001'
+	audit "$base"
+	want_fail 4
+	head_short=$(short "$head")
+	for line in 9 10 11 12; do
+		want_n 1 Cargo.toml lint-level "$line" undeclared "~$head_short"
+	done
+	for line in 4 6 8 13; do
+		want_none Cargo.toml lint-level "$line"
+	done
+}
+
+lint_name_in_description_alone_is_not_a_lint_finding() {
+	fresh
+	put Cargo.toml '[package]' 'name = "fixture"' 'version = "0.0.0"' 'description = "Checks unwrap_used"' '[lints.clippy]' 'unwrap_used = "deny"'
+	seed
+	put Cargo.toml '[package]' 'name = "fixture"' 'version = "0.0.0"' 'description = "Mentions unwrap_used"' '[lints.clippy]' 'unwrap_used = "deny"'
+	commit 'Edit the description' 'Why: the lint level did not change' 'Audit: protected-path Cargo.toml — ADR-0001'
+	audit "$base"
+	want_pass
+	want_only Cargo.toml "$head" declared protected-path
+}
+
+scanned_file_that_is_not_utf8_does_not_stop_the_audit() {
+	fresh
+	mkdir -p "$r/lib"
+	printf 'x="caf\351"\ntrue # review note\n' >"$r/lib/word.sh"
+	commit 'Add a Latin-1 shell file' 'Why: the comment remains visible' 'Audit: comment lib/word.sh — fixture comment'
+	audit "$base"
+	if [ "$status" -eq 2 ]; then
+		diagnostic=$(cat "$c/err")
+		fail_case "exit 2: $diagnostic"
+	fi
+	want_pass
+	want_only lib/word.sh "$head" declared comment:2
+}
+
+scanned_utf8_file_reports_its_comment() {
+	fresh
+	put lib/word.sh 'x="café"' 'true # review note'
+	commit 'Add a UTF-8 shell file' 'Why: the comment remains visible' 'Audit: comment lib/word.sh — fixture comment'
+	audit "$base"
+	want_pass
+	want_only lib/word.sh "$head" declared comment:2
+}
+
+unchanged_non_utf8_line_does_not_stop_the_audit() {
+	fresh
+	mkdir -p "$r/lib"
+	printf 'x="caf\351"\n' >"$r/lib/word.sh"
+	seed
+	printf 'true # review note\n' >>"$r/lib/word.sh"
+	commit 'Add a comment after a Latin-1 line' 'Why: the added line must still be scanned'
+	audit "$base"
+	want_fail 1
+	want_only lib/word.sh "$head" undeclared comment:2
+}
+
+non_utf8_codeowners_is_rejected() {
+	fresh
+	printf '/docs/ @caf\351\n' >"$r/.github/CODEOWNERS"
+	commit 'Write invalid CODEOWNERS encoding' 'Why: CODEOWNERS must be decoded strictly'
+	audit "$base"
+	want_status 2
+	no_text "$c/all" 'pass audit'
+}
+
+invalid_bytes_in_test_source_are_logged_as_replacement_characters() {
+	fresh
+	mkdir -p "$r/tests"
+	printf 'true # caf\351\n' >"$r/tests/word.sh"
+	commit 'Add a Latin-1 test source line' 'Why: the Tester log keeps the decoded source'
+	audit "$base"
+	want_fail 1
+	replacement=$(printf 'true # caf\357\277\275')
+	has_text "$r/target/audit/tests.log" 'comment tests/word.sh:1'
+	has_text "$r/target/audit/tests.log" "$replacement"
+}
+
+git_failure_is_not_named_as_a_wrong_base() {
+	fresh
+	put docs/file.md text
+	commit 'Add documentation' 'Why: use a valid base and a nonempty range'
+	audit "$base"
+	want_pass
+	audit no-such-revision
+	want_status 2
+	no_text "$c/all" 'git failed:'
+	printf '\n[broken\n' >>"$r/.git/config"
+	audit "$base"
+	want_status 2
+	if ! grep -Fq -e "git failed: rev-parse $base" "$c/err"; then
+		diagnostic=$(cat "$c/err")
+		fail_case "no failing Git operation: $diagnostic"
+	fi
+	no_text "$c/all" 'expected one base revision'
+}
+
 passed=0
 failed=0
 skipped=0
 for name in \
+	invisible_mark_inside_a_suppression_hides_nothing \
+	comment_after_quoted_text_over_several_lines_is_reported \
+	comment_inside_quoted_text_over_several_lines_is_not_reported \
+	single_line_shell_quotes_leave_only_the_real_comments \
+	lifetime_or_interpreter_line_before_a_quote_hides_nothing \
+	literal_suffix_or_raw_identifier_before_a_quote_hides_nothing \
+	item_inserted_under_an_unchanged_allow_is_reported \
+	item_enabled_by_a_deleted_line_above_an_unchanged_allow_is_reported \
+	test_or_bench_conditions_are_part_of_the_suppression \
+	change_that_leaves_the_covered_item_is_not_reported \
+	swapping_two_items_with_equal_heads_reports_the_retargeted_allow \
+	body_edit_of_an_item_with_a_duplicate_head_reports_its_allow \
+	unchanged_allow_and_expect_keep_covering_the_same_items \
+	raw_name_in_a_tool_attribute_is_reported \
+	file_named_tests_is_shown_like_any_other_file \
+	deleted_file_inside_tests_is_still_private \
+	lint_finding_names_the_line_of_the_changed_lint \
+	lint_name_in_description_alone_is_not_a_lint_finding \
+	scanned_file_that_is_not_utf8_does_not_stop_the_audit \
+	scanned_utf8_file_reports_its_comment \
+	unchanged_non_utf8_line_does_not_stop_the_audit \
+	non_utf8_codeowners_is_rejected \
+	invalid_bytes_in_test_source_are_logged_as_replacement_characters \
+	git_failure_is_not_named_as_a_wrong_base \
 	clean_diff_passes \
 	declarations_are_one_per_finding_in_the_introducing_commit \
 	protected_paths_include_markdown_modes_and_both_sides_of_renames \

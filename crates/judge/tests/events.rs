@@ -198,6 +198,49 @@ fn red_run_accepts_the_fail_line_twice() {
 }
 
 #[test]
+fn setup_script_status_does_not_reject_a_red_test() {
+    let stderr = REAL_FAILING_ERR.replacen(
+        "        FAIL [",
+        concat!(
+            "       SETUP [      1/2] warmup: rustc --version\n",
+            "  SETUP LEAK [   0.020s] warmup: rustc --version\n",
+            "       SETUP [      2/2] prepare: rustc --version\n",
+            "  SETUP SLOW [>  0.010s] prepare: rustc --version\n",
+            "  SETUP PASS [   0.032s] prepare: rustc --version\n",
+            "        FAIL ["
+        ),
+        1,
+    );
+    let run = Run {
+        code: Some(100),
+        stdout: REAL_FAILING_OUT.as_bytes(),
+        stderr: stderr.as_bytes(),
+    };
+    assert_eq!(
+        validate(&run, &suite_object(), "failing", true).map_err(|error| error.to_string()),
+        Ok(())
+    );
+}
+
+#[test]
+fn failing_setup_status_or_setup_only_cannot_be_red_evidence() {
+    for stderr in [
+        "  SETUP FAIL [   0.005s] prepare: rustc --version\n        FAIL [   0.005s] (1/1) pkg::suite case\n",
+        "  SETUP PASS [   0.005s] prepare: rustc --version\n        SLOW [>  0.005s] (1/1) pkg::suite case\n",
+    ] {
+        assert!(
+            judge(
+                Some(100),
+                &bytes(&events(true, "boom")),
+                stderr.as_bytes(),
+                true
+            )
+            .is_err()
+        );
+    }
+}
+
+#[test]
 fn control_run_with_an_ok_event_exit_0_and_a_pass_line_is_accepted() {
     assert_eq!(control_with(&["PASS"]), Ok(()));
 }
