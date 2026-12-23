@@ -37,9 +37,6 @@ These are defects, not allowed behaviour. The rule is [G15](../good-code.md#g15-
 
 Only these thirteen named defects were deferred ([round 60](grill-notes.md#round-60-second-judge-session-plan-decisions)). An entry leaves only in the commit that fixes it, after its regression test was independently red for the intended reason. A new entry needs explicit owner approval by name.
 
-| Bug | Input | Wrong result | Effect | Pending regression test |
-|---|---|---|---|---|
-| Quoted text over several lines in `#` files | (1) A shell file gains `x="one`, then `two" # shellcheck disable=SC2034`.<br>(2) A shell file gains `x="one`, then `# shellcheck disable=SC2034`, then `two"`. | (1) The audit reports no `shellcheck-directive`. Any other comment there is missed too.<br>(2) The audit reports a `shellcheck-directive` inside the quoted text. | (1) Lets a bad change through<br>(2) Blocks a good change | (1) `comment_after_quoted_text_over_several_lines_is_reported`<br>(2) `comment_inside_quoted_text_over_several_lines_is_not_reported` |
 | A suite that only skips | A shell suite skips every one of its cases. | Its Rust test in `shell_suites.rs` passes. | Lets a bad change through | `suite_that_only_skips_fails` |
 
 ## Working lessons
