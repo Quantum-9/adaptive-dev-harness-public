@@ -159,6 +159,12 @@ pub struct Transition<'a> {
 }
 
 impl Transition<'_> {
+    #[must_use]
+    pub(crate) fn existing(&self, pair: &str) -> bool {
+        let prior = previous(self.names, pair);
+        self.old.compiled.contains_key(prior) && self.old.runnable.contains(prior)
+    }
+
     pub fn classify(
         &self,
         choices: &Selections,
@@ -181,7 +187,8 @@ impl Transition<'_> {
                 }
                 _ => false,
             };
-            if !acceptable(mode, added, existing, witness) {
+            let known = mode == Some(Mode::Control) && self.existing(pair);
+            if !known && !acceptable(mode, added, existing, witness) {
                 errors.push(format!(
                     "{} missing Red: or invalid classification {pair}",
                     self.sha
