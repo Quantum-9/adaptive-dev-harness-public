@@ -2,7 +2,7 @@ use adapter::{
     Adapter, Answer, Claude, Codex, Ending, Event, Fake, Inventory, Launch, Probe, Report, Result,
     State, Task, Transcript, Usage,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 
 const SESSION: &[u8] = b"{\"type\":\"session\",\"id\":\"s\"}\n";
 const CLEAN: &[u8] = b"{\"type\":\"done\",\"usage\":{\"input\":1,\"cache_read\":2,\"cache_written\":3,\"output\":4}}\n";
@@ -306,5 +306,275 @@ fn a_missing_usage_field_does_not_turn_into_zero_or_keep_prior_usage() -> Result
             report(Ending::Finished, None),
         )
     );
+    Ok(())
+}
+
+const CLAUDE_INIT: &str = r#"{"type":"system","subtype":"init","session_id":"s","claude_code_version":"2.1.347"}
+"#;
+const CLAUDE_CLEAN: &str = r#"{"type":"result","is_error":false,"subtype":"success","usage":{"input_tokens":1,"cache_read_input_tokens":2,"cache_creation_input_tokens":3,"output_tokens":4}}
+"#;
+const CLAUDE_COMMAND: &str = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"c"}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"c"}]}}
+"#;
+const ERROR_USAGE: Usage = Usage {
+    input: 5,
+    cache_read: 6,
+    cache_written: 7,
+    output: 8,
+    whole_session: false,
+};
+
+#[test]
+fn claude_result_that_meets_only_one_clean_condition_reports_an_error() -> Result<()> {
+    for (is_error, subtype, ending) in [
+        (false, "success", Ending::Finished),
+        (
+            false,
+            "error_max_turns",
+            Ending::Failed("error_max_turns".into()),
+        ),
+        (
+            true,
+            "success",
+            Ending::Failed("the Engine reported an error".into()),
+        ),
+    ] {
+        let end = json!({
+            "type": "result",
+            "is_error": is_error,
+            "subtype": subtype,
+            "usage": {
+                "input_tokens": 1,
+                "cache_read_input_tokens": 2,
+                "cache_creation_input_tokens": 3,
+                "output_tokens": 4,
+            },
+        });
+        let mut transcript = Transcript::new(&Claude, None);
+        let events = transcript.push(format!("{CLAUDE_INIT}{end}\n").as_bytes())?;
+        assert_eq!(
+            (events, transcript.finish(Some(0), true)),
+            (
+                vec![Event::Activity, Event::Session("s".into()), Event::Activity],
+                report(ending, Some(USAGE)),
+            ),
+            "is_error {is_error}, subtype {subtype}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn claude_user_content_as_a_text_is_only_activity() -> Result<()> {
+    let start = json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"c"}]}});
+    let text = json!({"type":"user","message":{
+        "content": r#"[{"type":"tool_result","tool_use_id":"c"}]"#,
+    }});
+    let close =
+        json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"c"}]}});
+    let mut transcript = Transcript::new(&Claude, None);
+    let events = transcript
+        .push(format!("{CLAUDE_INIT}{start}\n{text}\n{close}\n{CLAUDE_CLEAN}").as_bytes())?;
+    assert_eq!(
+        (events, transcript.finish(Some(0), true)),
+        (
+            vec![
+                Event::Activity,
+                Event::Session("s".into()),
+                Event::Activity,
+                Event::CommandStarted("c".into()),
+                Event::Activity,
+                Event::Activity,
+                Event::CommandFinished("c".into()),
+                Event::Activity,
+            ],
+            report(Ending::Finished, Some(USAGE)),
+        )
+    );
+    Ok(())
+}
+
+#[test]
+fn claude_content_of_a_wrong_kind_is_the_reason_for_rejecting_its_line() -> Result<()> {
+    for (kind, content) in [
+        ("assistant", json!("text")),
+        ("assistant", json!({"type":"text"})),
+        ("assistant", Value::Null),
+        ("user", json!({"type":"text"})),
+        ("user", json!(1)),
+        ("user", Value::Null),
+    ] {
+        let line = |content: &Value| {
+            format!(
+                "{}\n",
+                json!({"type": kind, "message": {"content": content}})
+            )
+        };
+        let mut transcript = Transcript::new(&Claude, None);
+        assert_eq!(
+            transcript.push(line(&json!([{"type":"text"}])).as_bytes())?,
+            vec![Event::Activity],
+            "{kind} with a list"
+        );
+        assert!(
+            transcript.push(line(&content).as_bytes()).is_err(),
+            "accepted {kind} content {content}"
+        );
+        assert_eq!(
+            transcript.finish(Some(0), true),
+            Report {
+                ending: Ending::Incomplete,
+                session: None,
+                usage: None,
+            }
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn codex_item_that_is_no_command_opens_and_ends_nothing() -> Result<()> {
+    for kind in ["todo_list", "reasoning", "agent_message", "error"] {
+        let item = |event: &str, id: &str, kind: &str| {
+            format!("{}\n", json!({"type":event,"item":{"id":id,"type":kind}}))
+        };
+        let bytes = [
+            "{\"type\":\"thread.started\",\"thread_id\":\"s\"}\n{\"type\":\"turn.started\"}\n",
+            &item("item.started", "i", kind),
+            &item("item.completed", "i", kind),
+            &item("item.started", "i", "command_execution"),
+            &item("item.completed", "i", "command_execution"),
+            &item("item.started", "left open", kind),
+            "{\"type\":\"turn.completed\"}\n",
+        ]
+        .concat();
+        let mut transcript = Transcript::new(&Codex, None);
+        let events = transcript.push(bytes.as_bytes())?;
+        assert_eq!(
+            (events, transcript.finish(Some(0), true)),
+            (
+                vec![
+                    Event::Activity,
+                    Event::Session("s".into()),
+                    Event::Activity,
+                    Event::Activity,
+                    Event::Activity,
+                    Event::Activity,
+                    Event::CommandStarted("i".into()),
+                    Event::Activity,
+                    Event::CommandFinished("i".into()),
+                    Event::Activity,
+                    Event::Activity,
+                ],
+                report(Ending::Finished, None),
+            ),
+            "{kind}"
+        );
+    }
+    Ok(())
+}
+
+struct EngineOutput<'a> {
+    adapter: &'a dyn Adapter,
+    opening: &'static str,
+    turn: &'static str,
+    command: &'static str,
+    clean: &'static str,
+    clean_usage: Usage,
+    error: &'static str,
+    error_usage: Option<Usage>,
+}
+
+fn engine_outputs(fake: &Fake) -> [EngineOutput<'_>; 3] {
+    [
+        EngineOutput {
+            adapter: fake,
+            opening: "{\"type\":\"session\",\"id\":\"s\"}\n",
+            turn: "{\"type\":\"session\",\"id\":\"s\"}\n",
+            command: "{\"type\":\"start\",\"id\":\"c\"}\n{\"type\":\"end\",\"id\":\"c\"}\n",
+            clean: r#"{"type":"done","usage":{"input":1,"cache_read":2,"cache_written":3,"output":4}}
+"#,
+            clean_usage: USAGE,
+            error: r#"{"type":"done","error":"refused","usage":{"input":5,"cache_read":6,"cache_written":7,"output":8}}
+"#,
+            error_usage: Some(ERROR_USAGE),
+        },
+        EngineOutput {
+            adapter: &Claude,
+            opening: CLAUDE_INIT,
+            turn: CLAUDE_INIT,
+            command: CLAUDE_COMMAND,
+            clean: CLAUDE_CLEAN,
+            clean_usage: USAGE,
+            error: r#"{"type":"result","is_error":true,"subtype":"error_during_execution","result":"refused","usage":{"input_tokens":5,"cache_read_input_tokens":6,"cache_creation_input_tokens":7,"output_tokens":8}}
+"#,
+            error_usage: Some(ERROR_USAGE),
+        },
+        EngineOutput {
+            adapter: &Codex,
+            opening: "{\"type\":\"thread.started\",\"thread_id\":\"s\"}\n{\"type\":\"turn.started\"}\n",
+            turn: "{\"type\":\"turn.started\"}\n",
+            command: r#"{"type":"item.started","item":{"id":"c","type":"command_execution"}}
+{"type":"item.completed","item":{"id":"c","type":"command_execution"}}
+"#,
+            clean: r#"{"type":"turn.completed","usage":{"input_tokens":3,"cached_input_tokens":2,"cache_write_input_tokens":3,"output_tokens":4}}
+"#,
+            clean_usage: Usage {
+                whole_session: true,
+                ..USAGE
+            },
+            error: "{\"type\":\"turn.failed\",\"error\":{\"message\":\"refused\"}}\n",
+            error_usage: None,
+        },
+    ]
+}
+
+#[test]
+fn a_new_turn_or_command_cancels_a_clean_end_and_its_usage() -> Result<()> {
+    for engine in engine_outputs(&fake()) {
+        let usage = Some(engine.clean_usage);
+        let command_and_clean = [engine.command, engine.clean].concat();
+        let turn_and_clean = [engine.turn, engine.clean].concat();
+        for (later, ending, usage) in [
+            ("", Ending::Finished, usage),
+            (engine.turn, Ending::Incomplete, None),
+            (engine.command, Ending::Incomplete, None),
+            (&turn_and_clean, Ending::Finished, usage),
+            (&command_and_clean, Ending::Finished, usage),
+        ] {
+            for (stopped, ending) in [(false, ending), (true, Ending::Stopped)] {
+                let mut transcript = Transcript::new(engine.adapter, None);
+                transcript.push([engine.opening, engine.clean].concat().as_bytes())?;
+                if stopped {
+                    transcript.stop();
+                }
+                transcript.push(later.as_bytes())?;
+                assert_eq!(
+                    transcript.finish(Some(0), true),
+                    report(ending, usage),
+                    "stopped {stopped}, after {}then {later}",
+                    engine.clean
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_new_turn_or_command_keeps_an_error_end_as_the_cause() -> Result<()> {
+    for engine in engine_outputs(&fake()) {
+        let turn_command_and_clean = [engine.turn, engine.command, engine.clean].concat();
+        for later in [engine.turn, engine.command, &turn_command_and_clean] {
+            let mut transcript = Transcript::new(engine.adapter, None);
+            transcript.push([engine.opening, engine.error, later].concat().as_bytes())?;
+            assert_eq!(
+                transcript.finish(Some(0), true),
+                report(Ending::Failed("refused".into()), engine.error_usage),
+                "after {}then {later}",
+                engine.error
+            );
+        }
+    }
     Ok(())
 }

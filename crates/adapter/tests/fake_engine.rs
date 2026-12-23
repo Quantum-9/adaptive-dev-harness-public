@@ -278,6 +278,60 @@ fn non_unicode_argument_exits_two_before_printing_stdout() -> Result<()> {
 }
 
 #[test]
+fn arguments_without_a_known_name_and_a_value_exit_two_before_printing_stdout() -> Result<()> {
+    for args in [
+        [].as_slice(),
+        &["--marker="],
+        &["--marker"],
+        &["--marker=marker", "--marker="],
+        &["--marker=marker", "--role="],
+        &["--marker=marker", "--model="],
+        &["--marker=marker", "--access="],
+        &["--marker=marker", "--resume="],
+        &["--marker=marker", "--role"],
+        &["--marker=marker", "--unknown=value"],
+    ] {
+        let output = Command::new(BINARY).args(args).output()?;
+        assert_eq!(
+            (
+                output.status.code(),
+                output.stdout,
+                !output.stderr.is_empty()
+            ),
+            (Some(2), Vec::new(), true),
+            "{args:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn role_model_and_access_arguments_are_accepted_and_ignored() -> Result<()> {
+    let marker = Marker::new()?;
+    let role = "--role=-role \"quoted\" --marker=\nλ";
+    for (args, id) in [
+        ([role].as_slice(), "fake-session"),
+        (&["--model=m-1._:/@"], "fake-session"),
+        (&["--access=read"], "fake-session"),
+        (&["--access=edit"], "fake-session"),
+        (&[role, "--model=m", "--access=read"], "fake-session"),
+        (&[role, "--model=m", "--access=edit", "--resume=old"], "old"),
+        (
+            &["--role=a", "--role=b", "--model=a", "--model=b"],
+            "fake-session",
+        ),
+    ] {
+        let (code, stdout, stderr) = Engine::start(&marker.path(), args, b"")?.output()?;
+        assert_eq!(
+            (code, json_lines(&stdout)?, stderr),
+            (Some(0), vec![session(id), done()], false),
+            "{args:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn invalid_prompt_line_exits_two_even_when_stderr_cannot_be_written() -> Result<()> {
     let scratch = Marker::new()?;
     let input = scratch.path();
