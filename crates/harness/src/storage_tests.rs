@@ -5,6 +5,13 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[path = "storage_pairing_tests.rs"]
+mod pairing;
+#[path = "storage_recovery_tests.rs"]
+mod recovery;
+#[path = "storage_reopen_tests.rs"]
+mod reopen;
+
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 struct Scratch {
@@ -63,27 +70,27 @@ fn storage_claim_is_durable_and_never_regranted_on_reopen() -> TestResult {
     let path = scratch.db_path();
     let mut store = Store::open(&path)?;
     assert_eq!(store.claim("absent")?, Claim::Unavailable);
-    assert!(!store.finish("absent", true)?);
+    assert!(!matches!(store.finish("absent", true), Ok(true)));
     assert!(
         store.authorize("attempt", "inert task", "worktree-a", "fake-engine")?,
         "M0_STORAGE_AUTHORIZATION_MISSING"
     );
     assert_eq!(stored_state(&path, "attempt")?, "ready");
-    assert!(!store.finish("attempt", true)?);
+    assert!(!matches!(store.finish("attempt", true), Ok(true)));
     assert_eq!(store.claim("attempt")?, Claim::Granted);
     assert_eq!(stored_state(&path, "attempt")?, "claimed");
     drop(store);
 
-    let mut reopened = Store::open(&path)?;
-    assert_eq!(reopened.claim("attempt")?, Claim::Unavailable);
-    assert_eq!(stored_state(&path, "attempt")?, "claimed");
-    assert!(reopened.finish("attempt", true)?);
-    assert!(!reopened.finish("attempt", false)?);
-    drop(reopened);
-
-    let mut terminal = Store::open(&path)?;
-    assert_eq!(terminal.claim("attempt")?, Claim::Unavailable);
-    assert_eq!(stored_state(&path, "attempt")?, "succeeded");
+    for _ in 0..2 {
+        let mut reopened = Store::open(&path)?;
+        assert_eq!(reopened.claim("attempt")?, Claim::Unavailable);
+        drop(reopened.finish("attempt", true));
+        assert_eq!(
+            stored_state(&path, "attempt")?,
+            "claimed",
+            "rule: an ordinary completion never records success"
+        );
+    }
     Ok(())
 }
 
@@ -566,6 +573,7 @@ fn storage_v4_recovery_refuses_unattested_success_unchanged() -> TestResult {
     let mut store = bound_claim(&path)?;
     let _proposal = store.propose(V4_ATTEMPT, V4_EPOCH, V4_REVISION)?;
     drop(store);
+    drop(Store::open_existing(&path, V4_EPOCH)?);
     let tamper = Connection::open(&path)?;
     assert_eq!(
         tamper.execute(
@@ -577,20 +585,18 @@ fn storage_v4_recovery_refuses_unattested_success_unchanged() -> TestResult {
     drop(tamper);
     let before = evidence(&path)?;
     for _ in 0..2 {
-        if let Ok(mut recovered) = Store::open_existing(&path, V4_EPOCH) {
-            assert!(!matches!(recovered.claim(V4_ATTEMPT), Ok(Claim::Granted)));
-            assert!(!matches!(recovered.finish(V4_ATTEMPT, true), Ok(true)));
-            assert!(!matches!(
-                recovered.record_hold(V4_ATTEMPT, HoldReason::Indeterminate),
-                Ok(true)
-            ));
-        }
+        assert!(
+            Store::open_existing(&path, V4_EPOCH).is_err(),
+            "rule: a success without its attestation is the only reason to refuse this store"
+        );
         assert_eq!(
             evidence(&path)?,
             before,
             "M0_INVALID_SUCCESS_RECOVERY_CHANGED"
         );
     }
+    Connection::open(&path)?.execute("UPDATE attempts SET state = 'claimed'", [])?;
+    drop(Store::open_existing(&path, V4_EPOCH)?);
     Ok(())
 }
 
