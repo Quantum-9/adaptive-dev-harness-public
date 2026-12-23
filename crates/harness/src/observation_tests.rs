@@ -111,7 +111,7 @@ fn a_failure_is_latched_before_its_write_and_always_refuses() -> TestResult {
         let mut at_write = None;
         let accepted = run.record_failure(cause, || {
             at_write = Some(run.state().observed(run.started));
-            Ok(())
+            Ok(true)
         })?;
         assert_eq!(
             at_write,
@@ -159,7 +159,7 @@ fn only_a_failure_that_wins_before_the_deadline_is_written() -> TestResult {
         let mut written = false;
         let outcome = run.record_failure(cause, || {
             written = true;
-            Ok(())
+            Ok(true)
         });
         assert!(outcome.is_err());
         assert!(!written, "rule: {cause:?} is not written");

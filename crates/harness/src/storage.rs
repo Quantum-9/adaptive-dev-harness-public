@@ -92,8 +92,8 @@ impl Wall {
 }
 
 enum Access {
-    Legacy,
-    Bound(Wall),
+    Unbound,
+    Bound(Instant),
     Recovery,
 }
 
@@ -155,8 +155,12 @@ impl Store {
 
     fn wall(&self) -> Result<Option<Wall>> {
         match self.access {
-            Access::Legacy => Ok(None),
-            Access::Bound(wall) => Ok(Some(wall)),
+            Access::Unbound => Ok(None),
+            Access::Bound(end) => Ok(Some(Wall {
+                end,
+                #[cfg(any(windows, target_os = "linux"))]
+                clock: self.clock,
+            })),
             Access::Recovery => Err(Error::InvalidQuery),
         }
     }
@@ -186,16 +190,13 @@ impl Store {
     }
 
     pub(crate) fn bind(&mut self, epoch: &str, deadline: i64, wall: Instant) -> Result<()> {
-        if !matches!(self.access, Access::Legacy) {
+        if !matches!(self.access, Access::Unbound) {
             return Err(Error::InvalidQuery);
         }
-        self.access = Access::Bound(Wall {
-            end: wall,
-            #[cfg(any(windows, target_os = "linux"))]
-            clock: self.clock,
-        });
-        let wall = self.wall()?;
-        let transaction = self.operation(wall)?;
+        self.access = Access::Bound(wall);
+        let limit = self.wall()?;
+        self.access = Access::Recovery;
+        let transaction = self.operation(limit)?;
         for schema in [EPOCH, PROPOSALS, ATTESTATIONS] {
             transaction.execute_batch(schema)?;
         }
@@ -204,11 +205,12 @@ impl Store {
             params![epoch, deadline],
         )?;
         transaction.pragma_update(None, "user_version", 4)?;
-        check_wall(wall)?;
-        transaction.commit()
+        check_wall(limit)?;
+        transaction.commit()?;
+        self.access = Access::Bound(wall);
+        Ok(())
     }
 
-    #[inline(never)]
     pub(crate) fn propose(
         &mut self,
         attempt: &str,
@@ -331,7 +333,7 @@ impl Store {
     fn configure(mut connection: Connection) -> Result<Self> {
         connection.pragma_update(None, "foreign_keys", "ON")?;
         connection.pragma_update(None, "synchronous", "FULL")?;
-        migrate(&mut connection, None)?;
+        let access = migrate(&mut connection, None)?;
         let mode: String =
             connection.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
         let durability: i64 =
@@ -347,7 +349,7 @@ impl Store {
             probe_enabled: false,
             #[cfg(any(windows, target_os = "linux"))]
             clock: Clock::System,
-            access: Access::Legacy,
+            access,
         })
     }
 
@@ -426,29 +428,19 @@ impl Store {
     }
 
     pub(crate) fn finish(&mut self, attempt: &str, good: bool) -> Result<bool> {
+        if good {
+            return self.wall()?.map_or(Ok(false), |_| Err(Error::InvalidQuery));
+        }
         #[cfg(any(windows, target_os = "linux"))]
-        if !good && let Some(run) = self.observer() {
+        if let Some(run) = self.observer() {
             run.barrier("engine-write").map_err(probe_error)?;
         }
-        let wall = if good {
-            self.wall()?
-        } else {
-            self.failure_wall()?
-        };
+        let wall = self.failure_wall()?;
         let transaction = self.operation(wall)?;
-        let state = if good {
-            if wall.is_some() || shape(&transaction)? != (3, 2) {
-                return Err(Error::InvalidQuery);
-            }
-            verify_base(&transaction)?;
-            "succeeded"
-        } else {
-            "failed"
-        };
         let changed = transaction.execute(
-            "UPDATE attempts SET state = ?2 WHERE id = ?1 AND state = 'claimed'
+            "UPDATE attempts SET state = 'failed' WHERE id = ?1 AND state = 'claimed'
              AND NOT EXISTS (SELECT 1 FROM attempt_observations WHERE id = ?1)",
-            params![attempt, state],
+            [attempt],
         )?;
         check_wall(wall)?;
         transaction.commit()?;
@@ -468,7 +460,7 @@ fn check_wall(wall: Option<Wall>) -> Result<()> {
     Ok(())
 }
 
-fn migrate(connection: &mut Connection, epoch: Option<&str>) -> Result<()> {
+fn migrate(connection: &mut Connection, epoch: Option<&str>) -> Result<Access> {
     let migration = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let (version, objects) = shape(&migration)?;
     match (version, objects) {
@@ -491,26 +483,29 @@ fn migrate(connection: &mut Connection, epoch: Option<&str>) -> Result<()> {
                             JOIN attempt_proposals p USING(epoch,id,commit_id)
                             WHERE a.id=t.id AND a.epoch=e.epoch AND a.deadline_ns=e.deadline_ns
                             AND a.confirmed_ns>=0 AND a.confirmed_ns<e.deadline_ns
-                            AND p.result='accepted')))",
+                            AND p.result='accepted')))
+                     AND NOT EXISTS (
+                        SELECT 1 FROM attempt_attestations WHERE id NOT IN (
+                            SELECT id FROM attempts WHERE state='succeeded'))",
                     [epoch],
                     |_| Ok(()),
                 )?;
             }
-            return migration.commit();
+            migration.commit()?;
+            return Ok(Access::Recovery);
         }
         _ => return Err(Error::InvalidQuery),
     }
-    if epoch.is_some()
-        && migration.query_row(
-            "SELECT EXISTS(SELECT 1 FROM attempts WHERE state='succeeded')",
-            [],
-            |row| row.get::<_, bool>(0),
-        )?
-    {
+    if migration.query_row(
+        "SELECT EXISTS(SELECT 1 FROM attempts WHERE state='succeeded')",
+        [],
+        |row| row.get::<_, bool>(0),
+    )? {
         return Err(Error::InvalidQuery);
     }
     if version == 3 {
-        return migration.commit();
+        migration.commit()?;
+        return Ok(Access::Unbound);
     }
     if version == 2 {
         migration.execute_batch("ALTER TABLE attempt_observations RENAME TO old_observations")?;
@@ -523,7 +518,8 @@ fn migrate(connection: &mut Connection, epoch: Option<&str>) -> Result<()> {
         )?;
     }
     migration.pragma_update(None, "user_version", 3)?;
-    migration.commit()
+    migration.commit()?;
+    Ok(Access::Unbound)
 }
 
 fn shape(connection: &Connection) -> Result<(i64, i64)> {
