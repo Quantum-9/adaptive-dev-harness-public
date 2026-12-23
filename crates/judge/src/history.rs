@@ -140,12 +140,8 @@ pub(crate) fn message(sha: &str) -> Result<String> {
     Ok(message.to_owned())
 }
 
-pub(crate) fn blob_bytes(sha: &str, path: &str) -> Result<Vec<u8>> {
+pub(crate) fn blob(sha: &str, path: &str) -> Result<Vec<u8>> {
     git_bytes(&["cat-file", "blob", &format!("{sha}:{path}")])
-}
-
-pub(crate) fn blob(sha: &str, path: &str) -> Result<String> {
-    Ok(String::from_utf8(blob_bytes(sha, path)?)?)
 }
 
 pub struct Declaration<'a> {

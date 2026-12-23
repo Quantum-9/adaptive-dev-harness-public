@@ -216,7 +216,7 @@ impl Logs {
 }
 
 fn owners(sha: &str) -> Result<Owners> {
-    Owners::parse(&blob(sha, ".github/CODEOWNERS")?)
+    Owners::parse(std::str::from_utf8(&blob(sha, ".github/CODEOWNERS")?)?)
 }
 
 pub(crate) fn run(args: &[String]) -> Result<u8> {

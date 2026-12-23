@@ -8,7 +8,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use crate::history::{blob_bytes, changes, git, patch};
+use crate::history::{blob, changes, git, patch};
 use crate::{Result, json};
 
 const TRIAGE: &str = ".config/mutants-triage.txt";
@@ -273,7 +273,7 @@ fn holds_only_proofs(sha: &str, path: &str) -> Result<bool> {
     if !git(&["ls-tree", sha, "--", path])?.starts_with("100") {
         return Ok(false);
     }
-    let text = blob_bytes(sha, path)?;
+    let text = blob(sha, path)?;
     let first = text.split(|byte| *byte == b'\n').next().unwrap_or_default();
     Ok(first.strip_suffix(b"\r").unwrap_or(first) == PROOFS_ONLY)
 }
