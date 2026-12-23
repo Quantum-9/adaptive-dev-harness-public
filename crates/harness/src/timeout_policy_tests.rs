@@ -1,4 +1,7 @@
 use super::{Budget, Deadline, Event, Policy};
+use proptest::strategy::Strategy;
+use proptest::test_runner::{Config, RngAlgorithm, TestCaseError, TestRng, TestRunner};
+use proptest::{prop_assert, prop_assert_eq};
 use std::io;
 use std::time::Duration;
 
@@ -130,5 +133,79 @@ fn a_run_is_idle_only_between_commands() -> io::Result<()> {
     assert!(!budget.idle(), "rule: a started command is unfinished");
     assert!(budget.event(Event::Finished, ms(7))?.is_none());
     assert!(budget.idle());
+    Ok(())
+}
+
+const NAMES: [&str; 4] = ["command_ms", "inactivity_ms", "wall_ms", "grace_ms"];
+const DEFAULT_WALL_MS: u64 = 3_600_000;
+
+fn check<T: std::fmt::Debug>(
+    strategy: &impl Strategy<Value = T>,
+    rule: impl Fn(T) -> Result<(), TestCaseError>,
+) {
+    let config = Config {
+        failure_persistence: None,
+        ..Config::default()
+    };
+    let random = TestRng::from_seed(RngAlgorithm::ChaCha, &[23; 32]);
+    let outcome = TestRunner::new_with_rng(config, random).run(strategy, rule);
+    assert!(outcome.is_ok(), "{outcome:?}");
+}
+
+fn durations() -> impl Strategy<Value = [u64; 4]> {
+    NAMES.map(|_| 1..=DEFAULT_WALL_MS)
+}
+
+fn lines(values: [u64; 4]) -> Vec<String> {
+    NAMES
+        .iter()
+        .zip(values)
+        .map(|(name, value)| format!("{name}={value}\n"))
+        .collect()
+}
+
+#[test]
+fn property_a_policy_holds_exactly_the_four_named_durations() {
+    check(&durations(), |values| {
+        let parsed = Policy::parse(&lines(values).concat())
+            .map_err(|error| TestCaseError::fail(error.to_string()))?;
+        let held = [parsed.command, parsed.inactivity, parsed.wall, parsed.grace];
+        prop_assert_eq!(held, values.map(ms));
+        Ok(())
+    });
+}
+
+#[test]
+fn property_a_policy_with_a_missing_double_unknown_or_unreadable_line_is_refused() {
+    let input = (durations(), 0_usize..4, "[a-z]{1,8}");
+    check(&input, |(values, index, word)| {
+        let valid = lines(values);
+        let name = NAMES[index];
+        let mut missing = valid.clone();
+        let line = missing.remove(index);
+        let mut double = valid.clone();
+        double.push(line);
+        let mut unknown = valid.clone();
+        unknown.push(format!("x{word}_ms=1\n"));
+        let mut unreadable = valid;
+        unreadable[index] = format!("{name}={word}\n");
+        for malformed in [missing, double, unknown, unreadable] {
+            let text = malformed.concat();
+            prop_assert!(Policy::parse(&text).is_err(), "accepted {:?}", text);
+        }
+        Ok(())
+    });
+}
+
+#[test]
+fn an_earlier_reading_never_clears_an_expired_limit() -> io::Result<()> {
+    let mut budget = Budget::new(policy(30, 20, 70, 5)?);
+    assert_eq!(budget.poll(ms(70))?, Some(Deadline::Inactivity));
+    for earlier in [0, 19, 69] {
+        assert!(
+            !matches!(budget.poll(ms(earlier)), Ok(None)),
+            "rule: the first cause is latched"
+        );
+    }
     Ok(())
 }
