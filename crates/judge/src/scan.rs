@@ -1,5 +1,6 @@
 use crate::{
     Result,
+    cover::{self, group},
     history::{blob, patch},
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -8,12 +9,20 @@ use toml::de::DeTable;
 
 pub type Hits = Vec<(usize, &'static str)>;
 pub(crate) type SourceHits = Vec<(usize, &'static str, String)>;
-type Spans<'a> = Vec<(usize, usize, &'static str, Place<'a>)>;
+type Spans<'a> = Vec<(usize, usize, &'static str, Place<'a>, Extent<'a>)>;
 
 #[derive(Clone, Default, Eq, Ord, PartialEq, PartialOrd)]
 struct Place<'a> {
     column: usize,
     tokens: Vec<&'a str>,
+    head: Vec<&'a str>,
+    conditions: Vec<&'a str>,
+}
+
+#[derive(Default)]
+struct Extent<'a> {
+    item: Vec<&'a str>,
+    copies: usize,
 }
 
 fn hunk_range(field: Option<&str>, sign: char) -> Result<Range<usize>> {
@@ -193,8 +202,8 @@ fn raw_or_plain_name_len(s: &str) -> usize {
 }
 
 #[derive(Clone, Copy)]
-struct Token<'a> {
-    text: &'a str,
+pub(crate) struct Token<'a> {
+    pub(crate) text: &'a str,
     line: usize,
     column: usize,
 }
@@ -284,21 +293,6 @@ fn split_token(s: &str) -> Result<(&str, &str)> {
         .ok_or("invalid token boundary")?)
 }
 
-fn group<'t, 'a>(tokens: &'t [Token<'a>], open: &str, close: &str) -> &'t [Token<'a>] {
-    let mut depth = 0;
-    for (i, t) in tokens.iter().enumerate() {
-        if t.text == open {
-            depth += 1;
-        } else if t.text == close {
-            depth -= 1;
-            if depth == 0 {
-                return tokens.get(..=i).unwrap_or(tokens);
-            }
-        }
-    }
-    tokens
-}
-
 fn suppression(tokens: &[Token], prev: &str) -> Option<(&'static str, usize)> {
     let word = tokens.first()?;
     let rest = tokens.get(1..)?;
@@ -333,6 +327,42 @@ fn suppression(tokens: &[Token], prev: &str) -> Option<(&'static str, usize)> {
     (next == Some("::") && rest.get(1)?.text == "skip").then_some((kind, 3))
 }
 
+fn suppressions<'a>(tokens: &[Token<'a>], hits: &mut Spans<'a>) {
+    let texts = |range: Range<usize>| -> Vec<&'a str> {
+        let tokens = tokens.get(range).unwrap_or_default();
+        tokens.iter().map(|t| t.text).collect()
+    };
+    let runs = cover::runs(tokens);
+    let mut prev = "";
+    for (i, token) in tokens.iter().enumerate() {
+        let found = suppression(tokens.get(i..).unwrap_or_default(), prev);
+        prev = token.text;
+        let Some((kind, len)) = found else { continue };
+        let own = runs.iter().find_map(|run| {
+            let scope = run.attributes.iter().find(|range| range.contains(&i))?;
+            Some((scope.clone(), run))
+        });
+        let (scope, head, reach) = own.map_or((i..i + len, 0..0, 0..0), |(scope, run)| {
+            (scope, run.head.clone(), run.reach.clone())
+        });
+        let line = |index: usize| tokens.get(index).map_or(token.line, |t| t.line);
+        let item = texts(head.start..reach.end);
+        let head = texts(head);
+        let copies = tokens
+            .windows(head.len().max(1))
+            .filter(|w| w.iter().map(|t| t.text).eq(head.iter().copied()))
+            .count();
+        let place = Place {
+            column: token.column,
+            tokens: texts(scope),
+            head,
+            conditions: cover::conditions(tokens, &runs, i),
+        };
+        let end = line(i + len - 1);
+        hits.push((token.line, end, kind, place, Extent { item, copies }));
+    }
+}
+
 fn rust_hits(text: &str) -> Result<Spans<'_>> {
     let mut hits = Spans::new();
     let mut tokens = Vec::new();
@@ -342,7 +372,7 @@ fn rust_hits(text: &str) -> Result<Spans<'_>> {
     if let Some(rest) = tail.strip_prefix("#!")
         && !opens_attribute(rest)?
     {
-        hits.push((1, 1, "comment", Place::default()));
+        hits.push((1, 1, "comment", Place::default(), Extent::default()));
         tail = tail.trim_start_matches(|c| c != '\n');
     }
     while !tail.is_empty() {
@@ -350,7 +380,7 @@ fn rust_hits(text: &str) -> Result<Spans<'_>> {
         if let Some(body) = word.strip_prefix("//").or_else(|| word.strip_prefix("/*")) {
             let first = body.lines().next().unwrap_or_default();
             if let Some(kind) = comment(first, true, false) {
-                hits.push((line, line, kind, Place::default()));
+                hits.push((line, line, kind, Place::default(), Extent::default()));
             }
         } else if !word.chars().all(blank) {
             let raw = word.strip_prefix("r#").filter(|s| name_len(s) > 0);
@@ -366,32 +396,7 @@ fn rust_hits(text: &str) -> Result<Spans<'_>> {
             .map_or(column + word.len(), |i| word.len() - i - 1);
         tail = rest;
     }
-    let mut prev = "";
-    let mut rest = tokens.as_slice();
-    let mut attribute = rest;
-    let mut inside = 0;
-    while let Some((token, tail)) = rest.split_first() {
-        if inside == 0
-            && token.text == "#"
-            && tail.iter().find(|t| t.text != "!").map(|t| t.text) == Some("[")
-        {
-            attribute = group(rest, "[", "]");
-            inside = attribute.len();
-        }
-        if let Some((kind, len)) = suppression(rest, prev) {
-            let own = rest.get(..len).unwrap_or(rest);
-            let scope = if inside > 0 { attribute } else { own };
-            let place = Place {
-                column: token.column,
-                tokens: scope.iter().map(|t| t.text).collect(),
-            };
-            let end = own.last().map_or(token.line, |t| t.line);
-            hits.push((token.line, end, kind, place));
-        }
-        inside = inside.saturating_sub(1);
-        prev = token.text;
-        rest = tail;
-    }
+    suppressions(&tokens, &mut hits);
     Ok(hits)
 }
 
@@ -430,7 +435,7 @@ fn hash_hits(text: &str, hook: bool, syntax: Syntax) -> Spans<'_> {
             && let LineEnd::Comment(body) = line_end(line, syntax)
             && let Some(kind) = comment(body, false, shell)
         {
-            hits.push((i + 1, i + 1, kind, Place::default()));
+            hits.push((i + 1, i + 1, kind, Place::default(), Extent::default()));
         }
     }
     hits
@@ -479,7 +484,7 @@ pub fn hits(path: &str, text: &str, added: &BTreeSet<usize>) -> Result<Hits> {
     Ok(spans(path, text)?
         .into_iter()
         .filter(|(line, end, ..)| added.range(line..=end).next().is_some())
-        .map(|(line, _, kind, _)| (line, kind))
+        .map(|(line, _, kind, ..)| (line, kind))
         .collect())
 }
 
@@ -503,20 +508,20 @@ pub(crate) fn content(parent: &str, sha: &str, path: &str, status: &str) -> Resu
         .partition(|(line, end, ..)| added.range(line..=end).next().is_some());
     if !unchanged.is_empty() {
         let parent_text = text_of(parent, path)?;
-        let before: BTreeSet<_> = spans(path, &parent_text)?
+        let before: BTreeMap<_, _> = spans(path, &parent_text)?
             .into_iter()
-            .map(|(line, _, kind, place)| (line, kind, place))
+            .map(|(line, _, kind, place, extent)| ((line, kind, place), extent))
             .collect();
-        counted.extend(unchanged.into_iter().filter(|(line, _, kind, place)| {
-            unchanged_from
-                .range(..=line)
-                .next_back()
-                .is_none_or(|(new, old)| {
-                    !before.contains(&(old + (line - new), *kind, place.clone()))
-                })
+        let paired = |line: usize| {
+            let (new, old) = unchanged_from.range(..=line).next_back()?;
+            (!added.contains(&line)).then_some(old + (line - new))
+        };
+        counted.extend(unchanged.into_iter().filter(|(line, _, kind, place, now)| {
+            let was = paired(*line).and_then(|old| before.get(&(old, *kind, place.clone())));
+            was.is_none_or(|was| now.copies.max(was.copies) > 1 && now.item != was.item)
         }));
     }
-    for (line, _, kind, _) in counted {
+    for (line, _, kind, ..) in counted {
         let source = text.lines().nth(line - 1).ok_or("missing finding line")?;
         sourced.push((line, kind, source.to_owned()));
     }
