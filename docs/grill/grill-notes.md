@@ -141,6 +141,14 @@ Each decision names the fence: the reason behind the rule that it changes.
     - **Another family** needs the owner's explicit approval and a trial with known answers first.
 
     Fence: separate families exist so that a checker does not share the blind spots of the builder. One session had become Controller, Designer and Implementer at once, and unchecked work had grown past what a review can read.
+15. **Claude only while GPT and Gemini are out (2026-12-23).** The owner's words: "go with claude only now". This changes item 14 for that time and postpones the check by another family. It never drops it.
+    - **Roles.** Every role is Claude, and each is a separate fresh agent with only its own inputs: Designer, design reviewer, blind Tester, Implementer, Reviewer and Evaluator. No agent holds two of them for one slice. The session that starts them is only the Controller.
+    - **Checks.** Every mechanical check still runs and must pass: gate, audit, red-first, strict mutation testing, planted faults, and Kani and TLA+ with their own checks against an empty pass.
+    - **Label.** Work built this way carries "not cross-checked" in the `Why:` or `Audit:` line of its commit. A register lists each slice with its commits, its Tester and its Reviewer.
+    - **Merge gate.** Nothing merges and stage0 does not start until GPT or Gemini has reviewed every slice with that label, in batches of at most 400 lines. A draft pull request for CI results is titled "[not cross-checked]".
+    - **Limits.** A slice stays at 400 lines and one purpose. The limits on waiting branches and unchecked lines rest in this mode, because the queue of postponed reviews replaces them.
+
+    Fence: item 14 has another family check, so that a checker does not share the blind spots of the builder. The merge gate keeps that protection. Only the time of the check moves.
 
 ## Publication boundary
 
