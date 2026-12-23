@@ -27,7 +27,12 @@ fn ended_normally(stderr: &[u8], red: bool) -> bool {
         .filter_map(|line| line.trim_start_matches(' ').split_once(" ["))
         .map(|(status, _)| status)
         .filter(|s| s.starts_with(char::is_uppercase) && !s.contains(char::is_lowercase))
-        .filter(|s| *s != "SLOW")
+        .filter(|s| {
+            !matches!(
+                *s,
+                "SLOW" | "SETUP" | "SETUP SLOW" | "SETUP PASS" | "SETUP LEAK"
+            )
+        })
         .peekable();
     statuses.peek().is_some() && statuses.all(|s| accepted.contains(&s))
 }
