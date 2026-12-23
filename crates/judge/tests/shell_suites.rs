@@ -2,9 +2,9 @@
 
 use std::env;
 use std::fs;
-use std::io;
+use std::io::{self, BufRead, BufReader, Write};
 use std::path::Path;
-use std::process::{self, Command, ExitStatus};
+use std::process::{self, Command, ExitStatus, Stdio};
 
 fn run_suite(name: &str) -> io::Result<ExitStatus> {
     let manifest = env::var_os("CARGO_MANIFEST_DIR")
@@ -39,7 +39,23 @@ fn run_suite(name: &str) -> io::Result<ExitStatus> {
 }
 
 fn run_suite_command(mut suite: Command) -> io::Result<ExitStatus> {
-    suite.status()
+    let mut running = suite.stdout(Stdio::piped()).spawn()?;
+    let output = running
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::other("the suite has no output"))?;
+    let mut passed = false;
+    for line in BufReader::new(output).split(b'\n') {
+        let line = line?;
+        passed |= line.starts_with(b"ok ");
+        writeln!(io::stdout(), "{}", String::from_utf8_lossy(&line))?;
+    }
+    let status = running.wait()?;
+    if status.success() && !passed {
+        writeln!(io::stderr(), "no case of the suite passed")?;
+        return Command::new("sh").args(["-c", "exit 1"]).status();
+    }
+    Ok(status)
 }
 
 #[test]
