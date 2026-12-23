@@ -30,6 +30,40 @@ fn error_text(text: &str) -> String {
 }
 
 #[test]
+fn the_repository_protects_proofs_files_at_any_depth() -> Result<()> {
+    let parsed = owners(include_str!("../../../.github/CODEOWNERS"))?;
+    let file_name = concat!("proofs", ".rs");
+    let unprotected: Vec<_> = ["", "crates/harness/src/", "examples/nested/deeper/"]
+        .into_iter()
+        .map(|directory| format!("{directory}{file_name}"))
+        .filter(|path| !parsed.protects(path))
+        .collect();
+    assert!(unprotected.is_empty(), "unprotected paths: {unprotected:?}");
+    Ok(())
+}
+
+#[test]
+fn the_repository_protects_the_root_target_directory() -> Result<()> {
+    let parsed = owners(include_str!("../../../.github/CODEOWNERS"))?;
+    for path in [
+        "target",
+        "target/debug/judge",
+        "target/history/debug/judge",
+        "target/proof-tools/cache/.sha256",
+    ] {
+        assert!(parsed.protects(path), "unprotected path: {path}");
+    }
+    Ok(())
+}
+
+#[test]
+fn the_repository_leaves_nested_target_directories_unprotected() -> Result<()> {
+    let parsed = owners(include_str!("../../../.github/CODEOWNERS"))?;
+    assert!(!parsed.protects("docs/target/a"));
+    Ok(())
+}
+
+#[test]
 fn rooted_directory_with_a_trailing_slash_protects_itself_and_everything_below() -> Result<()> {
     check(
         "/tests/shell/",
