@@ -39,7 +39,6 @@ Only these thirteen named defects were deferred ([round 60](grill-notes.md#round
 
 | Bug | Input | Wrong result | Effect | Pending regression test |
 |---|---|---|---|---|
-| A test that cannot start or exits with 3 | On Linux, a `Red:` test whose program cannot start, or that calls `process::exit(3)`. | Red-first accepts it as a failing test. | Lets a bad change through | `test_that_cannot_start_or_exits_with_3_is_not_red` |
 | The ignored availability declaration | `Why: availability BINARY-ID TEST-NAME — REASON` for a test that this commit does not compile. | Red-first ignores the line silently. | Lets a bad change through | `availability_for_a_test_that_is_not_compiled_is_rejected` |
 | Quoted text over several lines in `#` files | (1) A shell file gains `x="one`, then `two" # shellcheck disable=SC2034`.<br>(2) A shell file gains `x="one`, then `# shellcheck disable=SC2034`, then `two"`. | (1) The audit reports no `shellcheck-directive`. Any other comment there is missed too.<br>(2) The audit reports a `shellcheck-directive` inside the quoted text. | (1) Lets a bad change through<br>(2) Blocks a good change | (1) `comment_after_quoted_text_over_several_lines_is_reported`<br>(2) `comment_inside_quoted_text_over_several_lines_is_not_reported` |
 | A suite that only skips | A shell suite skips every one of its cases. | Its Rust test in `shell_suites.rs` passes. | Lets a bad change through | `suite_that_only_skips_fails` |
