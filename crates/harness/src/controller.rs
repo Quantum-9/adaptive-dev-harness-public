@@ -6,7 +6,6 @@ use crate::native_launch::run_policy;
 use crate::reservation::Reservation;
 use crate::storage::{Claim, Store};
 use crate::supervisor::Decision;
-use crate::timeout_policy::Deadline;
 use crate::worktree;
 use harness_os::Outcome;
 use std::ffi::OsStr;
@@ -25,7 +24,7 @@ pub(super) fn execute(task: &OsStr, lifecycle: &Lifecycle) -> io::Result<bool> {
     };
     let engine = Path::new(engine_pin);
     let git = Path::new(git_pin);
-    let (reservation, fresh) = Reservation::acquire(engine, git)?;
+    let (reservation, fresh) = Reservation::acquire(engine, git, lifecycle)?;
     if !fresh {
         reservation.recover(crate::storage::HoldReason::Indeterminate)?;
         return Ok(false);
@@ -50,11 +49,10 @@ pub(super) fn execute(task: &OsStr, lifecycle: &Lifecycle) -> io::Result<bool> {
     match run_policy(engine, task, &target.path, &home, &temp, lifecycle)? {
         Outcome::Exited(0) => (),
         Outcome::Exited(code) => {
-            return lifecycle.record_failure(Decision::EngineExit(code), || {
-                store.finish(ATTEMPT, false).map(drop)
-            });
+            return lifecycle
+                .record_failure(Decision::EngineExit(code), || store.finish(ATTEMPT, false));
         }
-        Outcome::TimedOut => return Err(crate::lifecycle::expired(Deadline::Wall)),
+        Outcome::TimedOut => return Err(invalid("Engine end is unconfirmed")),
     }
     let replay;
     let grading_target = if option_env!("ADH_M0_BUILD_CANDIDATE_FILE").is_some() {
@@ -66,7 +64,9 @@ pub(super) fn execute(task: &OsStr, lifecycle: &Lifecycle) -> io::Result<bool> {
     };
     let accepted = grade(grading_target, git, &home, &temp, lifecycle)?;
     if !accepted {
-        return lifecycle.record_failure(Decision::JudgeRejected, || store.reject_judge(ATTEMPT));
+        return lifecycle.record_failure(Decision::JudgeRejected, || {
+            store.reject_judge(ATTEMPT).map(|()| true)
+        });
     }
     lifecycle.remaining()?;
     let revision = &grading_target.revision;
@@ -149,9 +149,8 @@ fn grade(
     git: &Path,
     home: &Path,
     temp: &Path,
-    #[cfg(any(windows, target_os = "linux"))] lifecycle: &crate::lifecycle::Lifecycle,
+    lifecycle: &Lifecycle,
 ) -> io::Result<bool> {
-    #[cfg(any(windows, target_os = "linux"))]
     lifecycle.remaining()?;
     #[cfg(target_os = "linux")]
     if option_env!("ADH_M0_BUILD_TRUSTED_JUST").is_some() {
@@ -161,14 +160,7 @@ fn grade(
     if option_env!("ADH_M0_BUILD_WINDOWS_JUDGE_SCRIPT").is_some() {
         return crate::windows_judge::on_success(target, git, home, temp, lifecycle);
     }
-    crate::inner_judge::accepts(
-        target,
-        git,
-        home,
-        temp,
-        #[cfg(any(windows, target_os = "linux"))]
-        lifecycle,
-    )
+    crate::inner_judge::accepts(target, git, home, temp, lifecycle)
 }
 
 fn invalid(reason: &str) -> io::Error {

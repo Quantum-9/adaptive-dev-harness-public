@@ -210,6 +210,7 @@ pub(super) fn expired(reason: Deadline) -> io::Error {
     io::Error::new(io::ErrorKind::TimedOut, Exhausted(reason))
 }
 
+#[cfg(test)]
 pub(super) fn reason(error: &io::Error) -> Option<Deadline> {
     error
         .get_ref()?
