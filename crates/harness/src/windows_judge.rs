@@ -122,3 +122,7 @@ fn hold(path: &Path) -> io::Result<File> {
     let _identity = harness_os::inspect(&file, harness_os::PathKind::File)?;
     Ok(file)
 }
+
+#[cfg(test)]
+#[path = "windows_judge_tests.rs"]
+mod tests;
