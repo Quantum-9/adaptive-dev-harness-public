@@ -90,7 +90,9 @@ END {
 	for (i = 1; i <= n; i++) {
 		b = order[i]
 		split(b, part, "::")
-		printf "%s\"%s\":{\"package-name\":\"%s\",\"binary-id\":\"%s\",\"binary-name\":\"%s\",\"package-id\":\"path+file:///fixture#%s@0.1.0\",\"kind\":\"test\",\"binary-path\":\"/fixture/target/debug/deps/%s\",\"build-platform\":\"target\",\"cwd\":\"/fixture\",\"status\":\"listed\",\"testcases\":{%s}}", (i > 1 ? "," : ""), b, part[1], b, part[2], part[1], part[2], cases[b]
+		kind = "test"
+		if (split(part[2], place, "/") == 2) { kind = place[1]; part[2] = place[2] }
+		printf "%s\"%s\":{\"package-name\":\"%s\",\"binary-id\":\"%s\",\"binary-name\":\"%s\",\"package-id\":\"path+file:///fixture#%s@0.1.0\",\"kind\":\"%s\",\"binary-path\":\"/fixture/target/debug/deps/%s\",\"build-platform\":\"target\",\"cwd\":\"/fixture\",\"status\":\"listed\",\"testcases\":{%s}}", (i > 1 ? "," : ""), b, part[1], b, part[2], part[1], kind, part[2], cases[b]
 	}
 	printf "}}\n"
 }' "$fake_cfg"
@@ -127,8 +129,17 @@ END {
 	else if (mode == "") print "P"
 	else print mode
 }' "$fake_cfg")
-fake_nx="{\"crate\":\"${fake_bin%%::*}\",\"test_binary\":\"${fake_bin#*::}\",\"kind\":\"test\"}"
-fake_name="$fake_bin\$$fake_test"
+fake_crate=${fake_bin%%::*}
+fake_target=${fake_bin#*::}
+fake_kind=test
+case $fake_target in
+*/*)
+	fake_kind=${fake_target%%/*}
+	fake_target=${fake_target#*/}
+	;;
+esac
+fake_nx="{\"crate\":\"$fake_crate\",\"test_binary\":\"$fake_target\",\"kind\":\"$fake_kind\"}"
+fake_name="$fake_crate::$fake_target\$$fake_test"
 case $fake_mode in
 R)
 	printf 'error[E0308]: mismatched types\nerror: could not compile `pkg` (test "suite") due to 1 previous error\n' >&2
@@ -1849,6 +1860,72 @@ setup = "prepare"'
 rf_real_run
 rf_expect_pass 'ordinary assertion failure after a successful setup script'
 rf_expect_report 'ordinary assertion failure after setup' "{\"head\":\"$rf_head\",\"os\":\"Linux\",\"results\":{\"$rf_red pkg::suite setup_case\":\"pass\"}}"
+rf_finish
+
+rf_start setup_script_output_does_not_reject_a_test
+rf_need_real
+if [ -n "$rf_real" ]; then
+	rf_dir=$rf_tmp/setup_output
+	mkdir -p "$rf_dir/src" "$rf_dir/tests" "$rf_dir/.config"
+	git -C "$rf_dir" init -q --template=
+	git -C "$rf_dir" symbolic-ref HEAD refs/heads/main
+	git -C "$rf_dir" config --local core.autocrlf false
+	printf '/target\n' >"$rf_dir/.gitignore"
+	printf '[package]\nname = "pkg"\nversion = "0.1.0"\nedition = "2021"\n\n[workspace]\n' >"$rf_dir/Cargo.toml"
+	printf 'version = 4\n\n[[package]]\nname = "pkg"\nversion = "0.1.0"\n' >"$rf_dir/Cargo.lock"
+	printf 'pub fn answer() -> u32 {\n    0\n}\n' >"$rf_dir/src/lib.rs"
+	cat >"$rf_dir/prepare.sh" <<'EOF'
+printf 'preparing the database\n{"level":"info"}\ncaf\351\nno line end'
+printf 'INFO [db] ready\nERROR [   0.005s] x\n' >&2
+EOF
+	printf '%s\n' 'experimental = ["setup-scripts"]' '' '[scripts.setup.prepare]' 'command = ["sh", "prepare.sh"]' '' '[[profile.default.scripts]]' 'filter = "all()"' 'setup = "prepare"' >"$rf_dir/.config/nextest.toml"
+	git -C "$rf_dir" add -A
+	git -C "$rf_dir" -c commit.gpgsign=false commit -q -m 'Start the crate' -m 'Why: the fixture needs a stub.'
+	rf_base=$(git -C "$rf_dir" rev-parse HEAD)
+	printf '#[test]\nfn red_case() {\n    assert_eq!(pkg::answer(), 42);\n}\n\n#[test]\nfn control_case() {\n    assert!(pkg::answer() < 100);\n}\n' >"$rf_dir/tests/suite.rs"
+	git -C "$rf_dir" add -A
+	git -C "$rf_dir" -c commit.gpgsign=false commit -q -m 'Add two tests' -m 'Red: pkg::suite red_case' -m 'Why: control pkg::suite control_case — the stub already stays below the limit' -m 'Why: the stub must fail the red test.'
+	rf_red=$(git -C "$rf_dir" rev-parse HEAD)
+	printf 'pub fn answer() -> u32 {\n    42\n}\n' >"$rf_dir/src/lib.rs"
+	git -C "$rf_dir" add -A
+	git -C "$rf_dir" -c commit.gpgsign=false commit -q -m 'Implement the answer' -m 'Why: the red test now passes.'
+	rf_real_run
+	rf_expect_pass 'red test and control after a setup script that prints'
+	rf_read_report
+	for rf_entry in "\"$rf_red pkg::suite red_case\":\"pass\"" "\"$rf_red pkg::suite control_case\":\"pass\""; do
+		case $rf_report in
+		*"$rf_entry"*) ;;
+		*) rf_note "real report lacks $rf_entry: '$rf_report'" ;;
+		esac
+	done
+fi
+rf_finish
+
+rf_start failing_setup_script_is_not_red
+rf_need_real
+if [ -n "$rf_real" ]; then
+	rf_real_single failing_setup '#[test]
+fn setup_case() {
+    assert_eq!(pkg::answer(), 1);
+}' 'Red: pkg::suite setup_case' '#[test]
+fn setup_case() {
+    assert_eq!(pkg::answer(), 0);
+}' 'experimental = ["setup-scripts"]
+
+[scripts.setup.prepare]
+command = ["rustc", "--no-such-option"]
+
+[[profile.default.scripts]]
+filter = "test(=setup_case)"
+setup = "prepare"'
+	rf_real_run
+	rf_expect_violation 'the setup script fails'
+	if ! grep -F -e 'pkg::suite setup_case' "$rf_tmp/err" >"$rf_tmp/named"; then
+		rf_note 'no problem on stderr names the pair'
+	elif ! grep -Eq '(^|[^0-9a-f])105([^0-9a-f]|$)' "$rf_tmp/named"; then
+		rf_note 'no problem line with the pair names exit status 105'
+	fi
+fi
 rf_finish
 
 rf_start control_for_a_test_that_is_new_on_one_system_passes_the_matrix
