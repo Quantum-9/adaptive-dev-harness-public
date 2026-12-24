@@ -28,3 +28,10 @@ uninterruptible controller-local I/O is not proven to obey a hard deadline.
 This proof covers neither general untrusted-candidate promotion nor hosted CI.
 The [real M0 adapters](../grill/grill-notes.md#m0-adapter-scope) require separate evidence.
 Existing authoritative documentation and online checks remain unchanged.
+
+## Note, 2026-12-23
+
+One shared launcher starts the Engine, the inner Judge and the reference
+Judge on Linux. ADR-0031, System bubblewrap is the Linux sandbox, has the
+decision, and the [sandbox spec](../../tests/contract/linux-sandbox.spec.md)
+has the promises.

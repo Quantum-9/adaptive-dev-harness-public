@@ -2,6 +2,9 @@
 
 Date: 2026-12-22
 Status: Accepted (owner decision, 2026-12-22). Not built yet
+Extended by: ADR-0032 (owner decision, 2026-12-23). How a process ended is a
+closed type. The [process contract](../../tests/contract/process.spec.md#how-a-run-ended)
+has the type and the added case `killed_by_signal`
 
 ## Context
 
