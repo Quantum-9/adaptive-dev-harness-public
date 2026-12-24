@@ -1388,13 +1388,28 @@ rf_repo broken_config ''
 rf_commit '' 'Touch the fixture
 
 Why: this is a valid revision range.'
-rf_run no-such-revision
-if [ "$rf_status" -ne 2 ]; then
-	rf_note "unknown base: exit $rf_status, expected 2"
-fi
-if grep -Fq -e 'git failed:' "$rf_tmp/err"; then
-	rf_note 'an unknown name was classified as a Git failure'
-fi
+git -C "$rf_dir" tag a-tree 'HEAD^{tree}'
+for rf_wrong in no-such-revision a-tree; do
+	rf_run "$rf_wrong"
+	if [ "$rf_status" -ne 2 ]; then
+		rf_note "$rf_wrong as base: exit $rf_status, expected 2"
+	fi
+	if grep -Fq -e 'git failed:' "$rf_tmp/err"; then
+		rf_note "$rf_wrong was classified as a Git failure"
+	fi
+done
+rf_lost=$(git -C "$rf_dir" commit-tree -p HEAD -m Lost 'HEAD^{tree}')
+git -C "$rf_dir" branch lost-branch "$rf_lost"
+git -C "$rf_dir" tag -a -m Lost lost-tag "$rf_lost"
+rf_rest=${rf_lost#??}
+rm -f -- "${rf_dir:?}/.git/objects/${rf_lost%"$rf_rest"}/$rf_rest"
+for rf_missing in "$rf_lost" lost-branch lost-tag; do
+	rf_run "$rf_missing"
+	if [ "$rf_status" -ne 2 ]; then
+		rf_note "missing object of $rf_missing: exit $rf_status, expected 2"
+	fi
+	rf_expect_stderr "missing object of $rf_missing" "git failed: rev-parse $rf_missing"
+done
 printf '\n[broken\n' >>"$rf_dir/.git/config"
 rf_run "$rf_base"
 if [ "$rf_status" -ne 2 ]; then

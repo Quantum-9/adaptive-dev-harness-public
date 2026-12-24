@@ -2079,15 +2079,33 @@ invalid_bytes_in_test_source_are_logged_as_replacement_characters() {
 	has_text "$r/target/audit/tests.log" "$replacement"
 }
 
+lose_a_commit() {
+	lost=$(git -C "$r" commit-tree -p HEAD -m Lost 'HEAD^{tree}')
+	git -C "$r" branch lost-branch "$lost"
+	git -C "$r" tag -a -m Lost lost-tag "$lost"
+	rest=${lost#??}
+	rm -f "${r:?}/.git/objects/${lost%"$rest"}/$rest"
+}
+
 git_failure_is_not_named_as_a_wrong_base() {
 	fresh
 	put docs/file.md text
 	commit 'Add documentation' 'Why: use a valid base and a nonempty range'
 	audit "$base"
 	want_pass
-	audit no-such-revision
-	want_status 2
-	no_text "$c/all" 'git failed:'
+	git -C "$r" tag a-tree 'HEAD^{tree}'
+	for wrong in no-such-revision a-tree; do
+		audit "$wrong"
+		want_status 2
+		no_text "$c/all" 'git failed:'
+	done
+	lose_a_commit
+	for missing in "$lost" lost-branch lost-tag; do
+		audit "$missing"
+		want_status 2
+		has_text "$c/err" "git failed: rev-parse $missing"
+		no_text "$c/all" 'expected one base revision'
+	done
 	printf '\n[broken\n' >>"$r/.git/config"
 	audit "$base"
 	want_status 2
