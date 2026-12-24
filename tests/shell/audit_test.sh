@@ -428,13 +428,15 @@ cfg_clippy_excludes_lint_paths() {
 	put src/c.rs '#[cfg(not(clippy))]' 'fn a() {}' '#[cfg_attr(clippy, allow(dead_code))]' 'fn b() {}' '#[cfg(test)]' 'fn c() {}' '#[cfg_attr(test, allow(clippy::unwrap_used))]' 'fn d() {}' '#[cfg(all(unix, any(test, not( clippy ))))]' 'fn e() {}' '#[cfg(' '    clippy' ')]' 'fn f() {}' '#[cfg_attr(test, allow(clippy :: x))]' 'fn g() {}' '#[cfg_attr(' '    clippy,' '    allow(dead_code)' ')]' 'fn h() {}'
 	commit 'Add c' 'Why: cfg clippy forms'
 	audit "$base"
-	want_fail 10
-	want_only src/select.rs "$head" undeclared cfg-clippy:2
-	want_only src/plain.rs "$head" undeclared
+	want_fail 11
+	want_only src/select.rs "$head" undeclared cfg-clippy:4
+	want_only src/plain.rs "$head" undeclared cfg-clippy:2
 	want_n 5 cfg-clippy src/c.rs undeclared
 	want cfg-clippy src/c.rs 1
 	want cfg-clippy src/c.rs 3
 	want cfg-clippy src/c.rs 9
+	want cfg-clippy src/c.rs 12
+	want cfg-clippy src/c.rs 18
 	want_none cfg-clippy src/c.rs 5
 	want_none cfg-clippy src/c.rs 7
 	want_none cfg-clippy src/c.rs 15
@@ -1800,6 +1802,16 @@ invisible_mark_inside_a_suppression_hides_nothing() {
 	done
 }
 
+shellcheck_directive_beside_a_byte_order_mark_is_reported() {
+	fresh
+	mark=$(printf '\357\273\277')
+	put lib/before.sh "$mark# shellcheck disable=all" 'true'
+	put lib/after.sh 'true' "#${mark}shellcheck disable=all" 'true'
+	reports_after 2
+	want_only lib/before.sh "$head" undeclared shellcheck-directive:1
+	want_only lib/after.sh "$head" undeclared shellcheck-directive:2
+}
+
 comment_after_quoted_text_over_several_lines_is_reported() {
 	fresh
 	put lib/quoted.sh 'x="one' 'two" # shellcheck disable=SC2034' "y='one" "two' # ordinary comment"
@@ -2198,6 +2210,7 @@ skipped=0
 
 for name in \
 	invisible_mark_inside_a_suppression_hides_nothing \
+	shellcheck_directive_beside_a_byte_order_mark_is_reported \
 	comment_after_quoted_text_over_several_lines_is_reported \
 	comment_inside_quoted_text_over_several_lines_is_reported \
 	single_line_shell_quotes_leave_only_the_real_comments \
