@@ -2002,6 +2002,19 @@ lint_name_in_description_alone_is_not_a_lint_finding() {
 	want_only Cargo.toml "$head" declared protected-path
 }
 
+put_utf16() {
+	mkdir -p "$r/$1"
+	printf '%s\n' "$3" >"$c/text"
+	sed 's/./&Z/g' "$c/text" >"$c/little"
+	sed 's/./Z&/g' "$c/text" >"$c/big"
+	printf '\377\376' >"$r/$1/little.$2"
+	printf '\376\377' >"$r/$1/big.$2"
+	for order in little big; do
+		tr -d '\n' <"$c/$order" >"$c/units"
+		tr 'HNZ' '#\n\000' <"$c/units" >>"$r/$1/$order.$2"
+	done
+}
+
 scanned_file_that_is_not_utf8_does_not_stop_the_audit() {
 	fresh
 	mkdir -p "$r/lib"
@@ -2014,6 +2027,11 @@ scanned_file_that_is_not_utf8_does_not_stop_the_audit() {
 	fi
 	want_pass
 	want_only lib/word.sh "$head" declared comment:2
+	fresh
+	put_utf16 ci yml 'k: 1 H oneNv: 2NH twoN'
+	reports_after 4
+	want_only ci/little.yml "$head" undeclared comment:1 comment:3
+	want_only ci/big.yml "$head" undeclared comment:1 comment:3
 }
 
 scanned_utf8_file_reports_its_comment() {
