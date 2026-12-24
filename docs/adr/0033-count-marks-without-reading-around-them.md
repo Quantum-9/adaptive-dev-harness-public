@@ -24,6 +24,7 @@ The audit no longer asks either question. The exact rules stand in the [audit sp
 - **Shell files and hooks:** a `#` counts where a shell word can begin, quoted or not. A shell starts a comment only at the start of a token. So whatever the quotes, here-documents and `case` patterns around it mean, the character before a comment is a line break, a blank, an operator character or a backquote.
 - **`justfile`, TOML, YAML and the other `#` files:** every `#` counts.
 - **Older marks in a `#` file:** when a commit changes the file, all comments on unchanged lines give one finding together, and each ShellCheck directive gives its own. In these files a mark is only text, and test scripts hold many.
+- **Added on 2026-12-25, after a Reviewer got past three rules.** ShellCheck skips a byte order mark and U+200B beside a `#`, so a `#` in a shell file now counts unless a visible ASCII character that is no operator stands directly before it. A macro can rename Clippy's condition, and `#[clippy::msrv = "1.0.0"]` loosens lints, so every `clippy` counts that is no lint name in a list. The pinned tools also obey `#![warn(warnings)]` and `#[automatically_derived]`, so both count as `allow`. No file here holds one of these marks outside a text.
 
 `cover.rs`, `hash.rs` and `shell.rs` go away, and so does the comparison with the parent's text in `scan.rs`. A trial version made `crates/judge/src` shrink from 2,901 to about 2,100 lines.
 
@@ -68,7 +69,7 @@ All of them are in test scripts, none in a shipped script. The old readers repor
 - A quoted ` # ` in a shell file, and any `#` in the other files, has to be declared or written differently.
 - Red-first now accepts two kinds of output that it refused: text on stdout that is no event, and a line on stderr that looks like a status but does not end with the selected pair. Such a line can be `SETUP FAIL`, but then nextest exits 105, which is refused as before. The JUnit report cannot replace the status lines, because it shows a test that timed out under `on-timeout = "pass"` as passed.
 - Tests that expect no finding for quoted text in `#` files, or for an unchanged suppression in a changed Rust file, change with the spec.
-- Still for reviewers: macro expansion, a condition or suppression on a `mod name;` or a crate root in another file, a shell alias for `#`, a hook in another language, and file types outside the closed list.
+- Still for reviewers: macro expansion, such as a macro that takes `clippy::x` apart and builds a condition from it, a condition or suppression on a `mod name;` or a crate root in another file, a shell alias for `#`, a hook in another language, and file types outside the closed list.
 
 ## Slices
 
@@ -85,5 +86,6 @@ Each has one purpose and at most 400 changed production lines. A blind Tester's 
 | 7 | Count every `#` in `justfile`, TOML, YAML and the other files | about 290 | their readers in `hash.rs` |
 | 8 | Count `#` at the start of a shell word | about 390 | `shell.rs`, the rest of `hash.rs` |
 | 9 | See `clippy` in `cfg_select!` | about 10 | |
+| 10 | The rules added on 2026-12-25 | about 10 | the reader of `cfg` and `cfg_select!` groups |
 
 Slice 7 also uses the new rule for lines that the shell reader is unsure of, so that slice 8 stays below the limit.
