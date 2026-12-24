@@ -6,6 +6,13 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::path::Path;
 use std::time::Duration;
 
+struct Pins<'a> {
+    pwsh: &'a str,
+    script: &'a str,
+    revision: &'a str,
+    arguments: fn(&str, &Path, &Path, &Path) -> io::Result<Vec<OsString>>,
+}
+
 pub(super) fn on_success(
     target: &Worktree,
     git: &Path,
@@ -13,20 +20,34 @@ pub(super) fn on_success(
     temp: &Path,
     lifecycle: &crate::lifecycle::Lifecycle,
 ) -> io::Result<bool> {
-    let executable = pin(option_env!("ADH_M0_BUILD_WINDOWS_JUDGE_PWSH"))?;
-    let script = pin(option_env!("ADH_M0_BUILD_WINDOWS_JUDGE_SCRIPT"))?;
-    let revision = pin(option_env!("ADH_M0_BUILD_WINDOWS_JUDGE_REVISION"))?;
-    if target.base_revision != revision {
+    let pins = Pins {
+        pwsh: pin(option_env!("ADH_M0_BUILD_WINDOWS_JUDGE_PWSH"))?,
+        script: pin(option_env!("ADH_M0_BUILD_WINDOWS_JUDGE_SCRIPT"))?,
+        revision: pin(option_env!("ADH_M0_BUILD_WINDOWS_JUDGE_REVISION"))?,
+        arguments: judge_arguments,
+    };
+    judge(&pins, target, git, home, temp, lifecycle)
+}
+
+fn judge(
+    pins: &Pins<'_>,
+    target: &Worktree,
+    git: &Path,
+    home: &Path,
+    temp: &Path,
+    lifecycle: &crate::lifecycle::Lifecycle,
+) -> io::Result<bool> {
+    if target.base_revision != pins.revision {
         return Err(io::Error::other("sealed Windows Judge revision differs"));
     }
-    let _executable = hold(Path::new(executable))?;
-    let _script = hold(Path::new(script))?;
+    let _executable = hold(Path::new(pins.pwsh))?;
+    let _script = hold(Path::new(pins.script))?;
     worktree::verify_frozen(target, git, home, temp)?;
     let workspace = crate::native_boundary::plain_path(&target.path)?;
-    let arguments = judge_arguments(script, &workspace, git, temp)?;
+    let arguments = (pins.arguments)(pins.script, &workspace, git, temp)?;
     let stage = lifecycle.stage(Duration::from_secs(600))?;
     let verdict = crate::native_launch::run_judge_process(
-        Path::new(executable),
+        Path::new(pins.pwsh),
         &arguments,
         &workspace,
         home,
