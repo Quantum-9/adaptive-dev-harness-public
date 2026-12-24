@@ -12,12 +12,16 @@ use crate::timeout_policy::Deadline::{self, Command, Inactivity, Wall};
 #[cfg(target_os = "linux")]
 #[path = "supervisor_admission_tests.rs"]
 mod admission;
+#[path = "supervisor_burst_tests.rs"]
+mod burst;
 #[path = "supervisor_cause_tests.rs"]
 mod cause;
 #[path = "supervisor_family_tests.rs"]
 mod family;
 #[path = "supervisor_shutdown_tests.rs"]
 mod shutdown;
+#[path = "supervisor_transcript_tests.rs"]
+mod transcript;
 #[path = "supervisor_writer_tests.rs"]
 mod writer;
 

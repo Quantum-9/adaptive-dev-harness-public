@@ -3,6 +3,9 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::process::ExitStatus;
 
+#[path = "inner_judge_settings_tests.rs"]
+mod settings;
+
 #[cfg(windows)]
 fn exited(code: u8) -> ExitStatus {
     use std::os::windows::process::ExitStatusExt;
