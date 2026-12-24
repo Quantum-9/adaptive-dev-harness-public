@@ -38,6 +38,7 @@ These checks were reviewed against the rule on 2026-12-22. Each fix needs its ow
 | Tools on PATH | Setup checks the installed tools once. CI hides a later change, because each run installs them again. | The planned M0 preflight rechecks each tool before it is used |
 | Kani | Runs on Linux, and by its pins on macOS, which has not been tried yet. Not on Windows itself | Run it in WSL2 on Windows, and fail when WSL2 is missing. The owner approved this requirement on 2026-12-22, for Kani only. Kani cannot prove Windows-only code, so property tests and planted bugs cover that. |
 | TLC | Runs on all three systems since the same day. macOS has not been tried yet. | Try it with the macOS build |
+| Tests of this project that start a sandbox, when the reference Judge runs them inside its own | On restricted Ubuntu a nested sandbox is not available, so they pass only outside that Judge | Run them in a disposable VM on the same machine, and fail when the VM is missing. The owner approved this on 2026-12-23 ([ADR-0031](0031-system-bubblewrap-is-the-linux-sandbox.md)). |
 | Crash and deadline proof | Runs on Linux and Windows, not on macOS | It comes with the macOS controller |
 
 Clippy, formatting, the supply-chain check, the fitness rules and the gate already hold on one machine for the code it compiles.
