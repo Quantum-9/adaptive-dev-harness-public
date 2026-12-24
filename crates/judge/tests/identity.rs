@@ -1173,6 +1173,39 @@ fn control_for_an_already_runnable_test_adds_no_error_after_a_declared_rename() 
     assert_eq!(found.result, Ok(map(&[(PAIR, BASE)])));
 }
 
+#[test]
+fn runner_that_does_not_compile_the_test_accepts_every_declaration() {
+    let absent = case(&[], &[]);
+    for mode in [Mode::Red, Mode::Control, Mode::Availability] {
+        let found = classify(&absent, &chosen(&[(PAIR, mode)]), Ok(true));
+        assert_eq!(found.errors, Vec::<String>::new(), "{mode:?}");
+        assert_eq!(found.result, Ok(Map::new()), "{mode:?}");
+        assert_eq!(found.asked, Vec::<String>::new(), "{mode:?}");
+    }
+}
+
+#[test]
+fn availability_for_a_renamed_test_that_was_already_runnable_is_an_error() {
+    let old = "pkg::s old";
+    let mut moved = case(&[(old, State::Run)], &[(PAIR, State::Run)]);
+    moved.names = map(&[(old, PAIR)]);
+    moved.origins = map(&[(old, BASE)]);
+    let found = classify(&moved, &chosen(&[(PAIR, Mode::Availability)]), Ok(true));
+    assert!(flagged(&found, PAIR), "{:?}", found.errors);
+}
+
+#[test]
+fn red_marker_covers_a_renamed_test_that_was_already_runnable() {
+    let old = "pkg::s old";
+    let mut moved = case(&[(old, State::Run)], &[(PAIR, State::Run)]);
+    moved.names = map(&[(old, PAIR)]);
+    moved.origins = map(&[(old, BASE)]);
+    let found = classify(&moved, &chosen(&[(PAIR, Mode::Red)]), Ok(true));
+    assert_eq!(found.errors, Vec::<String>::new());
+    assert_eq!(found.asked, Vec::<String>::new());
+    assert_eq!(found.result, Ok(map(&[(PAIR, BASE)])));
+}
+
 fn combine_control_reports(key: &str, outcomes: [&str; 3]) -> Vec<String> {
     let head = "1111111111111111111111111111111111111111";
     let report =
