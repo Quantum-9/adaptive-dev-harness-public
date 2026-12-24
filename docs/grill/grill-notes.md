@@ -156,6 +156,10 @@ Each decision names the fence: the reason behind the rule that it changes.
     - **What blocks.** After one round of fixes only a blocker stops a slice: a false success or a check that passes without checking, a second dispatch, a wrong recorded cause, a process left running, private details, or a failing required check. Every other finding goes on the register.
 
     Fence: item 15 put the check by another family before the merge, so that shared blind spots stay out of the main branch. The owner accepts that such a fault can now reach it. Stage0, which judges later work, keeps that protection.
+17. **Smaller answers (2026-12-24).**
+    - **Order of the later check.** GPT reads the critical path first: the Engine adapters, the offline controller, the Linux sandbox, the real run. Then the rest of the register.
+    - **Lint rules.** Rules 5, 7 and 11 of ADR-0032 stay in M0.
+    - **Access rights of the fixture.** The controller checks them on every file and folder of the fixture, not only on the folders that ADR-0018 names. Fence: ADR-0014 asks for a protected fixture, and ADR-0018 names five folders because it describes how to make one. A loose file deeper down could be changed by another user before it is read.
 
 ## Publication boundary
 
