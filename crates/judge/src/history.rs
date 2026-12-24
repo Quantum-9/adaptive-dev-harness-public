@@ -46,18 +46,27 @@ pub(crate) fn revision(name: &str) -> Result<Option<String>> {
     if name.is_empty() || name.starts_with('-') {
         return Ok(None);
     }
-    let commit = format!("{name}^{{commit}}");
-    let found = run_git(&[
-        "rev-parse",
-        "--verify",
-        "--quiet",
-        "--end-of-options",
-        &commit,
-    ])?;
+    let find = |object: &str| {
+        run_git(&[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            object,
+        ])
+    };
+    let found = find(&format!("{name}^{{commit}}"))?;
+    let failed = Err(format!("git failed: rev-parse {name}").into());
     match found.status.code() {
         Some(0) => Ok(Some(String::from_utf8(found.stdout)?.trim().to_owned())),
-        Some(1) => Ok(None),
-        _ => Err(format!("git failed: rev-parse {name}").into()),
+        Some(1) => {
+            let named = find(name)?;
+            let id = String::from_utf8(named.stdout)?;
+            let missing =
+                named.status.success() && !find(&format!("{}^{{}}", id.trim()))?.status.success();
+            if missing { failed } else { Ok(None) }
+        }
+        _ => failed,
     }
 }
 
