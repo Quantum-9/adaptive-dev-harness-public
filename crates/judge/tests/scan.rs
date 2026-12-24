@@ -52,9 +52,13 @@ fn sorted_hits(want: &[(usize, &'static str)]) -> Hits {
     sorted
 }
 
-fn check_lines(source: &str, lines: &[usize], want: &[(usize, &'static str)]) -> Result<()> {
-    let got = scan_lines("src/a.rs", source, lines)?;
-    assert_eq!(got, sorted_hits(want), "{lines:?} of {source:?}");
+fn check_any_added(source: &str, want: &[(usize, &'static str)]) -> Result<()> {
+    let all = every_line(source);
+    let one_each = all.iter().map(|line| BTreeSet::from([*line]));
+    for added in one_each.chain([BTreeSet::new(), all.clone()]) {
+        let got = scan("src/a.rs", source, &added)?;
+        assert_eq!(got, sorted_hits(want), "{added:?} of {source:?}");
+    }
     Ok(())
 }
 
@@ -194,6 +198,16 @@ fn initial_inner_attribute_is_not_an_interpreter_line() -> Result<()> {
         &[(1, "allow")],
     )?;
     check_rust("#! // note\n[allow(x)]\n", &[(1, "comment"), (2, "allow")])
+}
+
+#[test]
+fn combining_mark_before_a_quote_belongs_to_the_name() -> Result<()> {
+    let source = text(&[
+        "m!('e\u{301}r\"\\\"\");",
+        "#[allow(dead_code)]",
+        "fn f() {}",
+    ]);
+    check_rust(&source, &[(2, "allow")])
 }
 
 #[test]
@@ -707,20 +721,13 @@ fn a_comment_between_tokens_separates_them() -> Result<()> {
 #[test]
 fn only_a_later_line_of_the_attribute_added_reports_the_first_token_line() -> Result<()> {
     let source = text(&["#[allow(", "    dead_code", ")]", "fn z() {}"]);
-    assert_eq!(scan_lines("src/a.rs", &source, &[2])?, vec![(1, "allow")]);
-    assert_eq!(scan_lines("src/a.rs", &source, &[3])?, vec![(1, "allow")]);
-    assert_eq!(scan_lines("src/a.rs", &source, &[1])?, vec![(1, "allow")]);
-    assert_eq!(scan_lines("src/a.rs", &source, &[4])?, vec![]);
-    assert_eq!(scan_lines("src/a.rs", &source, &[])?, vec![]);
-    Ok(())
+    check_any_added(&source, &[(1, "allow")])
 }
 
 #[test]
 fn a_later_line_added_to_an_attribute_below_other_code_keeps_the_attribute_line() -> Result<()> {
     let source = text(&["fn a() {}", "#[allow(", "    x", ")]"]);
-    assert_eq!(scan_lines("src/a.rs", &source, &[3])?, vec![(2, "allow")]);
-    assert_eq!(scan_lines("src/a.rs", &source, &[1])?, vec![]);
-    Ok(())
+    check_any_added(&source, &[(2, "allow")])
 }
 
 #[test]
@@ -733,18 +740,8 @@ fn a_later_line_added_to_an_inner_attribute_reports_its_first_line() -> Result<(
 #[test]
 fn only_the_line_of_a_nested_suppression_added_reports_that_line() -> Result<()> {
     let source = text(&["#[cfg_attr(", "    test,", "    allow(x)", ")]"]);
-    check_lines(&source, &[3], &[(3, "allow")])
-}
-
-#[test]
-fn lines_of_an_attribute_outside_every_suppression_report_nothing() -> Result<()> {
-    let source = text(&["#[cfg_attr(", "    test,", "    allow(x)", ")]"]);
-    check_lines(&source, &[1], &[])?;
-    check_lines(&source, &[2], &[])?;
-    check_lines(&source, &[4], &[])?;
-    let split = text(&["#[", "allow(x)]"]);
-    check_lines(&split, &[1], &[])?;
-    check_lines(&split, &[2], &[(2, "allow")])
+    check_any_added(&source, &[(3, "allow")])?;
+    check_any_added(&text(&["#[", "allow(x)]"]), &[(2, "allow")])
 }
 
 #[test]
@@ -756,36 +753,56 @@ fn two_suppressions_on_different_lines_of_one_attribute_count_apart() -> Result<
         "    expect(b)",
         ")]",
     ]);
-    check_lines(&source, &[3], &[(3, "allow")])?;
-    check_lines(&source, &[4], &[(4, "expect")])?;
-    check_lines(&source, &[3, 4], &[(3, "allow"), (4, "expect")])?;
-    check_lines(&source, &[2], &[])?;
-    check_lines(&source, &[5], &[])
+    check_any_added(&source, &[(3, "allow"), (4, "expect")])
 }
 
 #[test]
-fn a_multi_line_cfg_counts_from_its_word_to_its_closing_parenthesis() -> Result<()> {
-    let source = text(&["#[cfg(", "    clippy", ")]", "fn f() {}"]);
-    check_lines(&source, &[1], &[(1, "cfg-clippy")])?;
-    check_lines(&source, &[2], &[(1, "cfg-clippy")])?;
-    check_lines(&source, &[3], &[(1, "cfg-clippy")])?;
-    check_lines(&source, &[4], &[])
-}
-
-#[test]
-fn a_multi_line_cfg_attr_counts_from_its_word_to_its_closing_parenthesis() -> Result<()> {
+fn every_mark_of_a_changed_rust_file_is_reported_whichever_lines_were_added() -> Result<()> {
     let source = text(&[
-        "#[cfg_attr(",
-        "    clippy,",
-        "    allow(x)",
-        ")]",
-        "fn f() {}",
+        "#[allow(x)]",
+        "#[expect(y)]",
+        "#[rustfmt::skip]",
+        "#[mutants::skip]",
+        "#[cfg(not(clippy))]",
+        "fn a() {",
+        "    f();",
+        "}",
+        "// note",
+        "#[allow(x)]",
+        "fn b() {} /* over",
+        "lines */",
     ]);
-    check_lines(&source, &[1], &[(1, "cfg-clippy")])?;
-    check_lines(&source, &[2], &[(1, "cfg-clippy")])?;
-    check_lines(&source, &[3], &[(1, "cfg-clippy"), (3, "allow")])?;
-    check_lines(&source, &[4], &[(1, "cfg-clippy")])?;
-    check_lines(&source, &[5], &[])
+    check_any_added(
+        &source,
+        &[
+            (1, "allow"),
+            (2, "expect"),
+            (3, "rustfmt-skip"),
+            (4, "mutants-skip"),
+            (5, "cfg-clippy"),
+            (9, "comment"),
+            (10, "allow"),
+            (11, "comment"),
+        ],
+    )
+}
+
+#[test]
+fn allowed_comments_of_a_changed_rust_file_are_not_reported() -> Result<()> {
+    let source = text(&[
+        "// SAFETY: the handle is owned",
+        "// EXTERNAL: https://example.com/x",
+        "fn a() {}",
+    ]);
+    check_any_added(&source, &[])
+}
+
+#[test]
+fn a_multi_line_cfg_is_reported_at_its_word() -> Result<()> {
+    let plain = text(&["#[cfg(", "    clippy", ")]", "fn f() {}"]);
+    check_any_added(&plain, &[(1, "cfg-clippy")])?;
+    let payload = text(&["#[cfg_attr(", "    clippy,", "    allow(x)", ")]"]);
+    check_any_added(&payload, &[(1, "cfg-clippy"), (3, "allow")])
 }
 
 #[test]
@@ -799,18 +816,7 @@ fn nested_parentheses_inside_the_arguments_stay_inside_the_suppression() -> Resu
         ")]",
         "fn f() {}",
     ]);
-    for line in 1..=6 {
-        check_lines(&source, &[line], &[(1, "allow")])?;
-    }
-    check_lines(&source, &[7], &[])
-}
-
-#[test]
-fn lines_after_skip_do_not_belong_to_rustfmt_skip() -> Result<()> {
-    let source = text(&["#[rustfmt::skip::macros(", "    vec", ")]"]);
-    check_lines(&source, &[1], &[(1, "rustfmt-skip")])?;
-    check_lines(&source, &[2], &[])?;
-    check_lines(&source, &[3], &[])
+    check_any_added(&source, &[(1, "allow")])
 }
 
 #[test]
@@ -833,21 +839,97 @@ fn a_comment_line_inside_an_attribute_counts_for_the_comment_and_the_suppression
     Ok(())
 }
 
+const HASH_FILES: [&str; 9] = [
+    "scripts/a.sh",
+    ".githooks/pre-commit",
+    "Cargo.toml",
+    ".github/workflows/ci.yml",
+    "a.yaml",
+    "justfile",
+    ".gitattributes",
+    ".gitignore",
+    ".config/pins.txt",
+];
+
 #[test]
-fn an_attribute_on_lines_that_were_not_added_is_not_reported() -> Result<()> {
+fn older_comments_of_a_hash_file_give_one_finding_at_the_first_of_them() -> Result<()> {
+    let source = text(&["a", "# one", "b", "# two", "c", "# three"]);
+    for path in HASH_FILES {
+        for (added, want) in [
+            (vec![], vec![(2, "comment")]),
+            (vec![1], vec![(2, "comment")]),
+            (vec![6], vec![(2, "comment"), (6, "comment")]),
+            (vec![2], vec![(2, "comment"), (4, "comment")]),
+            (
+                vec![2, 4],
+                vec![(2, "comment"), (4, "comment"), (6, "comment")],
+            ),
+        ] {
+            let got = scan_lines(path, &source, &added)?;
+            assert_eq!(got, want, "{path} {added:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn older_allowed_comment_is_not_the_first_older_comment() -> Result<()> {
+    let source = text(&["# EXTERNAL: https://example.com/x", "a", "# one", "b"]);
+    for path in HASH_FILES {
+        assert_eq!(
+            scan_lines(path, &source, &[4])?,
+            vec![(3, "comment")],
+            "{path}"
+        );
+    }
+    let only = text(&["# EXTERNAL: https://example.com/x", "a"]);
+    for path in HASH_FILES {
+        assert_eq!(scan_lines(path, &only, &[2])?, vec![], "{path}");
+    }
+    Ok(())
+}
+
+#[test]
+fn each_older_shellcheck_directive_gives_its_own_finding() -> Result<()> {
     let source = text(&[
-        "#[allow(x)]",
-        "#[expect(y)]",
-        "#[rustfmt::skip]",
-        "#[mutants::skip]",
-        "#[cfg(not(clippy))]",
-        "fn b() {}",
+        "set -eu",
+        "# a",
+        "# b",
+        "# shellcheck disable=SC2086",
+        "# c",
+        "# shellcheck disable=SC2034",
     ]);
-    assert_eq!(scan_lines("src/a.rs", &source, &[6])?, vec![]);
-    assert_eq!(
-        scan_lines("src/a.rs", &source, &[2, 4])?,
-        vec![(2, "expect"), (4, "mutants-skip")]
-    );
+    for path in ["scripts/a.sh", ".githooks/pre-commit"] {
+        assert_eq!(
+            scan_lines(path, &source, &[5])?,
+            vec![
+                (2, "comment"),
+                (4, "shellcheck-directive"),
+                (5, "comment"),
+                (6, "shellcheck-directive"),
+            ],
+            "{path}"
+        );
+        assert_eq!(
+            scan_lines(path, &source, &[4])?,
+            vec![
+                (2, "comment"),
+                (4, "shellcheck-directive"),
+                (6, "shellcheck-directive"),
+            ],
+            "{path}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn older_interpreter_line_is_allowed_on_line_one_of_a_hook_only() -> Result<()> {
+    let hook = ".githooks/pre-commit";
+    let first = text(&["#!/bin/sh", "true"]);
+    assert_eq!(scan_lines(hook, &first, &[2])?, vec![]);
+    let moved = text(&["", "#!/bin/sh", "true"]);
+    assert_eq!(scan_lines(hook, &moved, &[1])?, vec![(2, "comment")]);
     Ok(())
 }
 
@@ -905,30 +987,15 @@ fn rust_whole_line_block_comment_is_reported() -> Result<()> {
 
 #[test]
 fn rust_block_comment_over_several_lines_counts_at_its_first_line_only() -> Result<()> {
-    let source = text(&["/* a", "b", "c */"]);
-    assert_eq!(scan_lines("src/a.rs", &source, &[1])?, vec![(1, "comment")]);
-    assert_eq!(scan_lines("src/a.rs", &source, &[2])?, vec![]);
-    assert_eq!(scan_lines("src/a.rs", &source, &[3])?, vec![]);
-    Ok(())
+    check_any_added(&text(&["/* a", "b", "c */"]), &[(1, "comment")])
 }
 
 #[test]
 fn rust_comment_after_a_block_comment_ends_counts_at_its_own_line() -> Result<()> {
-    let source = text(&["/* a", "b */ x(); // c"]);
-    assert_eq!(scan_lines("src/a.rs", &source, &[2])?, vec![(2, "comment")]);
-    assert_eq!(
-        scan_lines("src/a.rs", &source, &[1, 2])?,
-        vec![(1, "comment"), (2, "comment")]
-    );
-    Ok(())
-}
-
-#[test]
-fn rust_comment_on_a_line_that_was_not_added_is_not_reported() -> Result<()> {
-    let source = text(&["// a", "let x = 1;", "// b"]);
-    assert_eq!(scan_lines("src/a.rs", &source, &[2])?, vec![]);
-    assert_eq!(scan_lines("src/a.rs", &source, &[3])?, vec![(3, "comment")]);
-    Ok(())
+    check_any_added(
+        &text(&["/* a", "b */ x(); // c"]),
+        &[(1, "comment"), (2, "comment")],
+    )
 }
 
 #[test]
@@ -1451,16 +1518,13 @@ fn rust_nested_block_comment_over_several_lines_counts_at_its_first_line_only() 
         "*/ fn b() {}",
         "// after",
     ]);
-    check_rust(&source, &[(2, "comment"), (7, "comment")])?;
-    check_lines(&source, &[2], &[(2, "comment")])?;
-    check_lines(&source, &[3, 4, 5, 6], &[])
+    check_any_added(&source, &[(2, "comment"), (7, "comment")])
 }
 
 #[test]
 fn rust_block_comment_with_an_unclosed_inner_comment_runs_to_the_end_of_the_file() -> Result<()> {
     let source = text(&["/* a /* b */", "#[allow(x)]", "// c", "#![expect(y)]"]);
-    check_rust(&source, &[(1, "comment")])?;
-    check_lines(&source, &[2, 3, 4], &[])
+    check_any_added(&source, &[(1, "comment")])
 }
 
 #[test]
@@ -1943,15 +2007,10 @@ fn lint_levels_rejects_text_that_is_not_toml() {
 struct Occurrence {
     kind: &'static str,
     first: usize,
-    last: usize,
 }
 
 fn start_line(tree: &TokenTree) -> usize {
     tree.span().start().line
-}
-
-fn end_line(tree: &TokenTree) -> usize {
-    tree.span().end().line
 }
 
 fn is_punct(tree: Option<&TokenTree>, wanted: char) -> bool {
@@ -1984,7 +2043,6 @@ fn call_occurrence(trees: &[TokenTree], index: usize, kind: &'static str) -> Opt
     (is_call && !member).then(|| Occurrence {
         kind,
         first: start_line(word),
-        last: end_line(open),
     })
 }
 
@@ -1995,7 +2053,6 @@ fn path_occurrence(trees: &[TokenTree], index: usize, kind: &'static str) -> Opt
     (separated && is_ident(Some(tail), "skip")).then(|| Occurrence {
         kind,
         first: start_line(word),
-        last: end_line(tail),
     })
 }
 
@@ -2020,7 +2077,6 @@ fn cfg_occurrence(trees: &[TokenTree], index: usize) -> Option<Occurrence> {
     mentions_clippy(&inner).then(|| Occurrence {
         kind: "cfg-clippy",
         first: start_line(word),
-        last: end_line(open),
     })
 }
 
@@ -2036,7 +2092,6 @@ fn word_occurrence(trees: &[TokenTree], index: usize) -> Option<Occurrence> {
         "rustfmt_skip" => Some(Occurrence {
             kind: "rustfmt-skip",
             first: start_line(word),
-            last: end_line(word),
         }),
         "rustfmt" => path_occurrence(trees, index, "rustfmt-skip"),
         "mutants" => path_occurrence(trees, index, "mutants-skip"),
@@ -2092,10 +2147,9 @@ fn token_occurrences(source: &str) -> Result<Vec<Occurrence>> {
     Ok(found)
 }
 
-fn expected_suppressions(source: &str, added: &BTreeSet<usize>) -> Result<Hits> {
+fn expected_suppressions(source: &str) -> Result<Hits> {
     let mut want: Hits = token_occurrences(source)?
         .into_iter()
-        .filter(|found| (found.first..=found.last).any(|line| added.contains(&line)))
         .map(|found| (found.first, found.kind))
         .collect();
     want.sort_unstable();
@@ -2491,7 +2545,7 @@ fn added_lines() -> impl Strategy<Value = BTreeSet<usize>> {
 }
 
 fn compare_suppressions(source: &str, added: &BTreeSet<usize>) -> Case {
-    let want = expected_suppressions(source, added).map_err(fail)?;
+    let want = expected_suppressions(source).map_err(fail)?;
     let got = actual_suppressions(source, added).map_err(fail)?;
     prop_assert_eq!(got, want, "source: {:?} added: {:?}", source, added);
     Ok(())
@@ -2616,7 +2670,6 @@ fn compare_comments(parts: &[(String, Tail)], subset: Option<&BTreeSet<usize>>) 
     let want: Hits = built
         .comments
         .iter()
-        .filter(|line| added.contains(line))
         .map(|line| (*line, "comment"))
         .collect();
     let got = scan("src/a.rs", &built.source, &added).map_err(fail)?;
@@ -2732,6 +2785,20 @@ fn shell_line() -> BoxedStrategy<String> {
         .boxed()
 }
 
+fn comments_with_one_for_older(
+    marks: impl Iterator<Item = usize>,
+    added: &BTreeSet<usize>,
+) -> Hits {
+    let (new, older): (Vec<usize>, Vec<usize>) = marks.partition(|line| added.contains(line));
+    let mut want: Hits = new
+        .into_iter()
+        .chain(older.first().copied())
+        .map(|line| (line, "comment"))
+        .collect();
+    want.sort_unstable();
+    want
+}
+
 fn compare_lines(
     path: &str,
     lines: &[String],
@@ -2739,12 +2806,12 @@ fn compare_lines(
     subset: &BTreeSet<usize>,
 ) -> Case {
     let source = format!("{}\n", lines.join("\n"));
-    let want: Hits = lines
+    let marks = lines
         .iter()
         .enumerate()
-        .filter(|(index, line)| is_comment(line) && subset.contains(&(index + 1)))
-        .map(|(index, _)| (index + 1, "comment"))
-        .collect();
+        .filter(|(_, line)| is_comment(line))
+        .map(|(index, _)| index + 1);
+    let want = comments_with_one_for_older(marks, subset);
     let got = scan(path, &source, subset).map_err(fail)?;
     prop_assert_eq!(got, want, "source: {:?} added: {:?}", source, subset);
     Ok(())
@@ -2881,16 +2948,12 @@ fn flatten(blocks: &[Block]) -> (Vec<String>, Vec<usize>) {
 fn compare_documents(blocks: &[Block], mask: &[bool]) -> Case {
     let (lines, scanned) = flatten(blocks);
     let added = lines_added(lines.len(), mask);
-    let want: Hits = scanned
-        .iter()
-        .filter(|line| {
-            added.contains(line)
-                && lines
-                    .get(*line - 1)
-                    .is_some_and(|text| shell_comment_line(text))
-        })
-        .map(|line| (*line, "comment"))
-        .collect();
+    let marks = scanned.into_iter().filter(|line| {
+        lines
+            .get(line - 1)
+            .is_some_and(|text| shell_comment_line(text))
+    });
+    let want = comments_with_one_for_older(marks, &added);
     let source = format!("{}\n", lines.join("\n"));
     let got = scan("scripts/a.sh", &source, &added).map_err(fail)?;
     prop_assert_eq!(got, want, "source: {:?} added: {:?}", source, added);
