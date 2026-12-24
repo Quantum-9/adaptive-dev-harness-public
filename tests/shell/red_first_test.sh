@@ -1137,7 +1137,7 @@ rf_head_cwd=
 for rf_name in first_marked second_marked third_marked; do
 	rf_line="|nextest|run|--locked|--workspace|--no-fail-fast|--retries|0|-E|binary_id(=pkg::suite) & test(=$rf_name)|--tool-config-file|CONFIG|--message-format|libtest-json-plus|--message-format-version|0.1|--color|never|--status-level|pass|--success-output|never|--failure-output|never"
 	if ! rf_count=$(awk -F '|' -v OFS='|' -v h="$rf_red" -v want="$rf_line" '
-		$1 == h && $2 == "1" && $14 ~ /^judge:(\/|[A-Za-z]:[/\\])/ && $14 ~ /[/\\]target[/\\]red-first[/\\]nextest\.toml$/ {
+		$1 == h && $2 == "1" && $14 ~ /^judge:(\/|[A-Za-z]:[\/\\])/ && $14 ~ /[\/\\]target[\/\\]red-first[\/\\]nextest\.toml$/ {
 			$14 = "CONFIG"
 			rest = substr($0, length($1) + length($2) + length($3) + 3)
 			if (rest == want) n++
@@ -2010,9 +2010,12 @@ git -C "$rf_dir" add -- tests/suite.rs
 git -C "$rf_dir" -c commit.gpgsign=false commit -q -m 'Enable the same test on macOS' -m 'Why: control pkg::suite cross_os_control — the existing answer is also correct on macOS' -m 'Why: expand coverage to all runners.'
 rf_head=$(git -C "$rf_dir" rev-parse HEAD)
 rf_key="$rf_head pkg::suite cross_os_control"
+rf_own_os=$RUNNER_OS
 for rf_os in Linux Windows macOS; do
 	rm -f -- "$rf_dir/target/red-first/report.json"
-	RUNNER_OS=$rf_os rf_real_run
+	RUNNER_OS=$rf_os
+	rf_real_run
+	RUNNER_OS=$rf_own_os
 	rf_expect_pass "$rf_os cross-system control"
 	rf_outcome=existing
 	if [ "$rf_os" = macOS ]; then
