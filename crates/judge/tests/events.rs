@@ -1,4 +1,4 @@
-use judge::events::{Run, validate};
+use judge::events::{Run, failed_as_a_test, validate};
 use proptest::prelude::*;
 use proptest::test_runner::{Config, RngSeed};
 use serde_json::{Value, json};
@@ -109,10 +109,24 @@ fn events(red: bool, text: &str) -> Vec<Value> {
     ]
 }
 
+fn event_line(event: &Value) -> String {
+    let mut rest = event.clone();
+    let kind = rest
+        .as_object_mut()
+        .and_then(|fields| fields.remove("type"));
+    kind.map_or_else(
+        || event.to_string(),
+        |kind| {
+            rest.to_string()
+                .replacen('{', &format!("{{\"type\":{kind},"), 1)
+        },
+    )
+}
+
 fn bytes(events: &[Value]) -> Vec<u8> {
     let mut out = Vec::new();
     for event in events {
-        out.extend_from_slice(event.to_string().as_bytes());
+        out.extend_from_slice(event_line(event).as_bytes());
         out.push(b'\n');
     }
     out
@@ -224,20 +238,228 @@ fn setup_script_status_does_not_reject_a_red_test() {
 
 #[test]
 fn failing_setup_status_or_setup_only_cannot_be_red_evidence() {
-    for stderr in [
-        "  SETUP FAIL [   0.005s] prepare: rustc --version\n        FAIL [   0.005s] (1/1) pkg::suite case\n",
-        "  SETUP PASS [   0.005s] prepare: rustc --version\n        SLOW [>  0.005s] (1/1) pkg::suite case\n",
+    let failed = "  SETUP FAIL [   0.005s] prepare: rustc --version\n";
+    let only_slow = "  SETUP PASS [   0.005s] prepare: rustc --version\n        SLOW [>  0.005s] (1/1) pkg::suite case\n";
+    for (code, stdout, stderr) in [
+        (105, Vec::new(), failed),
+        (105, bytes(&events(true, "boom")), failed),
+        (100, bytes(&events(true, "boom")), failed),
+        (100, bytes(&events(true, "boom")), only_slow),
     ] {
-        assert!(
-            judge(
-                Some(100),
-                &bytes(&events(true, "boom")),
-                stderr.as_bytes(),
-                true
-            )
-            .is_err()
-        );
+        let got = judge(Some(code), &stdout, stderr.as_bytes(), true);
+        assert!(got.is_err(), "{code} {stderr}");
     }
+}
+
+const SETUP_STDOUT: [&[u8]; 4] = [
+    b"preparing the database\n",
+    b"{\"level\":\"info\"}\n",
+    b"caf\xe9\n",
+    b"no line end",
+];
+
+const SETUP_STDERR: [&str; 3] = [
+    "INFO [db] ready",
+    "ERROR [   0.005s] x",
+    "  SETUP FAIL [   0.005s] prepare: rustc --version",
+];
+
+fn judge_either(red: bool, stdout: &[u8], extra: &str) -> Result<(), String> {
+    let (code, status) = if red { (100, "FAIL") } else { (0, "PASS") };
+    let mut stderr = extra.as_bytes().to_vec();
+    stderr.extend(stderr_of(&[status]));
+    judge(Some(code), stdout, &stderr, red)
+}
+
+fn events_with(red: bool, position: usize, text: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (index, event) in events(red, "boom").iter().enumerate() {
+        if index == position {
+            out.extend_from_slice(text);
+        }
+        out.extend(bytes(std::slice::from_ref(event)));
+    }
+    if position == 4 {
+        out.extend_from_slice(text);
+    }
+    out
+}
+
+#[test]
+fn setup_script_output_on_stdout_does_not_reject_a_test() {
+    for red in [true, false] {
+        for text in SETUP_STDOUT {
+            for position in 0..=4 {
+                let got = judge_either(red, &events_with(red, position, text), "");
+                assert_eq!(got, Ok(()), "{red} {position} {text:?}");
+            }
+        }
+        let all = events_with(red, 0, &SETUP_STDOUT.concat());
+        assert_eq!(judge_either(red, &all, ""), Ok(()), "{red}");
+    }
+}
+
+#[test]
+fn setup_script_output_on_stderr_does_not_reject_a_test() {
+    for red in [true, false] {
+        let stdout = bytes(&events(red, "boom"));
+        for line in SETUP_STDERR {
+            let got = judge_either(red, &stdout, &format!("{line}\n"));
+            assert_eq!(got, Ok(()), "{red} {line}");
+        }
+    }
+}
+
+#[test]
+fn status_line_for_another_pair_is_ignored() {
+    for end in [
+        "(1/1) pkg::suite other",
+        "(1/1) pkg::suite case extra",
+        "(1/1) other-pkg::suite case",
+        "(1/1) pkg::suite  case",
+    ] {
+        for red in [true, false] {
+            let line = format!("     TIMEOUT [   0.005s] {end}\n");
+            let got = judge_either(red, &bytes(&events(red, "boom")), &line);
+            assert_eq!(got, Ok(()), "{red} {end}");
+        }
+    }
+}
+
+#[test]
+fn status_line_for_another_pair_is_no_evidence() {
+    let stderr = b"        FAIL [   0.005s] (1/1) pkg::suite other\n";
+    assert!(judge(Some(100), &bytes(&events(true, "x")), stderr, true).is_err());
+}
+
+#[test]
+fn bad_status_that_ends_with_the_pair_rejects_the_run() {
+    for status in ["ABORT", "TIMEOUT", "TERMINATING", "TIMEOUT-PASS"] {
+        for red in [true, false] {
+            let got = judge_either(red, &bytes(&events(red, "boom")), &status_line(status));
+            assert!(got.is_err(), "{red} {status}");
+        }
+    }
+}
+
+#[test]
+fn setup_script_line_with_a_type_counts_as_an_event() {
+    for text in [
+        "{\"type\":\"info\"}\n",
+        "{\"type\":\n",
+        "ready {\"type\":\"info\"}\n",
+        "{\"type\":\"test\",\"event\":\"ok\",\"name\":\"pkg::suite$case\"}\n",
+    ] {
+        for red in [true, false] {
+            for position in 0..=4 {
+                let got = judge_either(red, &events_with(red, position, text.as_bytes()), "");
+                assert!(got.is_err(), "{red} {position} {text}");
+            }
+        }
+    }
+}
+
+#[test]
+fn json_line_that_does_not_begin_with_its_type_is_no_event() {
+    for red in [true, false] {
+        for text in [
+            "{\"event\":\"ok\",\"name\":\"pkg::suite$case\",\"type\":\"test\"}\n",
+            "{\"exec_time\":0.001,\"event\":\"failed\",\"name\":\"pkg::suite$case\",\"type\":\"test\"}\n",
+            "{ \"type\":\"test\",\"event\":\"ok\",\"name\":\"pkg::suite$case\"}\n",
+            "{\"type\" :\"test\",\"event\":\"ok\",\"name\":\"pkg::suite$case\"}\n",
+        ] {
+            for position in 0..=4 {
+                let got = judge_either(red, &events_with(red, position, text.as_bytes()), "");
+                assert_eq!(got, Ok(()), "{red} {position} {text}");
+            }
+        }
+        for index in 0..4 {
+            let mut stdout = Vec::new();
+            for (place, event) in events(red, "boom").iter().enumerate() {
+                if place == index {
+                    stdout.extend_from_slice(format!("{event}\n").as_bytes());
+                } else {
+                    stdout.extend(bytes(std::slice::from_ref(event)));
+                }
+            }
+            assert!(judge_either(red, &stdout, "").is_err(), "{red} {index}");
+        }
+    }
+}
+
+#[test]
+fn text_after_an_event_on_its_line_rejects_the_run() {
+    for red in [true, false] {
+        let mut stdout = bytes(&events(red, "boom"));
+        stdout.pop();
+        stdout.extend_from_slice(b" trailing\n");
+        assert!(judge_either(red, &stdout, "").is_err(), "{red}");
+    }
+}
+
+fn testcase(name: &str, failure: Option<&str>) -> String {
+    let inner = failure.map_or(String::new(), |reason| {
+        format!("<failure type=\"{reason}\">boom</failure>")
+    });
+    format!("<testcase name=\"{name}\" classname=\"pkg::suite\" time=\"0.005\">{inner}</testcase>")
+}
+
+fn junit(cases: &str) -> String {
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<testsuites name=\"nextest-run\"><testsuite name=\"pkg::suite\">{cases}</testsuite></testsuites>\n"
+    )
+}
+
+fn failed(report: &str) -> bool {
+    failed_as_a_test(report, "pkg::suite", "case").is_ok()
+}
+
+#[test]
+fn report_with_exit_code_101_is_a_failed_test() {
+    for reason in [
+        "test failure with exit code 101",
+        "test failure with exit code 101 (leaked handles)",
+    ] {
+        assert!(failed(&junit(&testcase("case", Some(reason)))), "{reason}");
+    }
+}
+
+#[test]
+fn report_with_another_ending_is_not_a_failed_test() {
+    for reason in [
+        "test failure with exit code 3",
+        "test failure with exit code 70",
+        "test failure with exit code 1010",
+        "test abort with signal 6",
+        "test timeout",
+        "",
+    ] {
+        assert!(!failed(&junit(&testcase("case", Some(reason)))), "{reason}");
+    }
+    assert!(!failed(&junit(&testcase("case", None))));
+}
+
+#[test]
+fn report_without_exactly_one_selected_testcase_is_not_a_failed_test() {
+    let good = testcase("case", Some("test failure with exit code 101"));
+    let other = testcase("other", Some("test failure with exit code 101"));
+    assert!(!failed(""));
+    assert!(!failed(&junit("")));
+    assert!(!failed(&junit(&other)));
+    assert!(!failed(&junit(&format!("{good}{good}"))));
+    assert!(failed(&junit(&format!("{other}{good}"))));
+}
+
+#[test]
+fn junit_tags_inside_the_assertion_text_change_nothing() {
+    let text = "&lt;testcase name=&quot;case&quot; classname=&quot;pkg::suite&quot;&gt;&lt;failure type=&quot;test failure with exit code 101&quot;/&gt;&lt;/testcase&gt;";
+    let with = |code: u8| {
+        junit(&format!(
+            "<testcase name=\"case\" classname=\"pkg::suite\"><failure type=\"test failure with exit code {code}\">{text}</failure><system-out>{text}</system-out></testcase>"
+        ))
+    };
+    assert!(failed(&with(101)));
+    assert!(!failed(&with(3)));
 }
 
 #[test]
@@ -644,16 +866,6 @@ fn second_suite_start_is_rejected() {
 }
 
 #[test]
-fn line_that_is_not_json_is_rejected() {
-    let mut stdout = bytes(&events(true, "x"));
-    stdout.extend_from_slice(b"not json\n");
-    assert!(judge(Some(100), &stdout, &stderr_of(&["FAIL"]), true).is_err());
-    let mut broken = bytes(&events(true, "x"));
-    broken.extend_from_slice(&[0xff, 0xfe, b'\n']);
-    assert!(judge(Some(100), &broken, &stderr_of(&["FAIL"]), true).is_err());
-}
-
-#[test]
 fn duplicate_json_keys_are_rejected() {
     let name = "pkg::suite$case";
     let lines = [
@@ -672,7 +884,7 @@ fn duplicate_json_keys_are_rejected() {
             if index == 2 {
                 stdout.extend_from_slice(format!("{line}\n").as_bytes());
             }
-            stdout.extend_from_slice(format!("{event}\n").as_bytes());
+            stdout.extend(bytes(std::slice::from_ref(event)));
         }
         assert!(judge(Some(100), &stdout, &stderr_of(&["FAIL"]), true).is_err());
     }
