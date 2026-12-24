@@ -881,6 +881,61 @@ fn clippy_outside_cfg_parentheses_is_not_cfg_clippy() -> Result<()> {
 }
 
 #[test]
+fn clippy_inside_cfg_select_is_reported() -> Result<()> {
+    check_each_rust(
+        &[
+            "cfg_select! { clippy => { fn a() {} } _ => {} }",
+            "cfg_select! { unix => {} not(clippy) => { fn a() {} } _ => {} }",
+            "cfg_select! { all(unix, any(test, clippy)) => {} _ => {} }",
+            "cfg_select!(clippy => {} _ => {});",
+            "cfg_select![clippy => {} _ => {}];",
+            "cfg_select ! { clippy => {} _ => {} }",
+            "cfg_select! /* EXTERNAL: https://example.com/x */ { clippy => {} }",
+            "core::cfg_select! { clippy => {} _ => {} }",
+            "r#cfg_select! { clippy => {} _ => {} }",
+            "cfg_select! { r#clippy => {} _ => {} }",
+            "cfg_select! { clippy => {} not(clippy) => {} }",
+            "mod m { cfg_select! { clippy => {} _ => {} } }",
+        ],
+        &[(1, "cfg-clippy")],
+    )
+}
+
+#[test]
+fn clippy_inside_cfg_select_is_reported_at_the_line_of_the_macro_name() -> Result<()> {
+    let source = text(&[
+        "fn a() {}",
+        "cfg_select!",
+        "{",
+        "    unix => {}",
+        "    clippy => {}",
+        "}",
+    ]);
+    check_any_added(&source, &[(2, "cfg-clippy")])
+}
+
+#[test]
+fn cfg_select_without_the_clippy_condition_is_not_reported() -> Result<()> {
+    check_each_rust(
+        &[
+            "cfg_select! { unix => {} _ => {} }",
+            "cfg_select! { unix => { clippy::f(); } _ => {} }",
+            "cfg_select! { unix => { f(\"clippy\"); } _ => {} }",
+            "cfg_select! { feature = \"clippy\" => {} _ => {} }",
+            "cfg_select! { unix => {} _ => {} } fn clippy() {}",
+            "cfg_select(clippy);",
+            "fn f(cfg_select: bool) { if cfg_select { clippy } }",
+            "my_cfg_select! { clippy => {} _ => {} }",
+        ],
+        &[],
+    )?;
+    check_rust(
+        "cfg_select! { unix => { #[allow(clippy::x)] fn a() {} } _ => {} }",
+        &[(1, "allow")],
+    )
+}
+
+#[test]
 fn nested_cfg_attr_suppressions_are_reported() -> Result<()> {
     check_rust("#[cfg_attr(a, cfg_attr(b, allow(x)))]\n", &[(1, "allow")])?;
     check_rust(
@@ -2224,11 +2279,28 @@ fn find_attributes(trees: &[TokenTree], found: &mut Vec<Occurrence>) {
     }
 }
 
+fn find_selects(trees: &[TokenTree], found: &mut Vec<Occurrence>) {
+    for (index, tree) in trees.iter().enumerate() {
+        let inner = children(tree).unwrap_or_default();
+        let word = index.checked_sub(2).and_then(|first| trees.get(first));
+        let is_select = is_ident(word, "cfg_select") && is_punct(before(trees, index), '!');
+        found.extend(
+            word.filter(|_| is_select && mentions_clippy(&inner))
+                .map(|name| Occurrence {
+                    kind: "cfg-clippy",
+                    first: start_line(name),
+                }),
+        );
+        find_selects(&inner, found);
+    }
+}
+
 fn token_occurrences(source: &str) -> Result<Vec<Occurrence>> {
     let stream = TokenStream::from_str(source)?;
     let trees: Vec<TokenTree> = stream.into_iter().collect();
     let mut found = Vec::new();
     find_attributes(&trees, &mut found);
+    find_selects(&trees, &mut found);
     Ok(found)
 }
 
@@ -2648,6 +2720,63 @@ proptest! {
     #[test]
     fn random_rust_suppressions_match_the_token_stream_for_random_added_lines(
         source in rust_source(),
+        added in added_lines(),
+    ) {
+        compare_suppressions(&source, &added)?;
+    }
+}
+
+const SELECT_CONDITIONS: &[&str] = &[
+    "_",
+    "unix",
+    "clippy",
+    "not(clippy)",
+    "any(test, clippy)",
+    "feature = \"clippy\"",
+];
+
+const SELECT_BODIES: &[&str] = &["{}", "{ clippy::f(); }", "{ f(\"clippy\"); }", "{ g(); }"];
+
+const SELECT_GROUPS: &[(&str, &str)] = &[("{", "}"), ("(", ");"), ("[", "];")];
+
+fn select_fragment() -> BoxedStrategy<String> {
+    let arm = (
+        prop::sample::select(SELECT_CONDITIONS.to_vec()),
+        separator(),
+        prop::sample::select(SELECT_BODIES.to_vec()),
+    )
+        .prop_map(|(condition, gap, body)| format!("{condition} =>{gap}{body}\n"));
+    (
+        prop::sample::select(vec!["cfg_select", "my_select"]),
+        separator(),
+        separator(),
+        prop::sample::select(SELECT_GROUPS.to_vec()),
+        prop::collection::vec(arm, 0..4),
+    )
+        .prop_map(|(name, first, second, (open, close), arms)| {
+            let arms = arms.concat();
+            format!("{name}{first}!{second}{open}{arms}{close}\n")
+        })
+        .boxed()
+}
+
+fn select_source() -> BoxedStrategy<String> {
+    let fragment = prop_oneof![
+        3 => select_fragment(),
+        1 => attribute_fragment(),
+        1 => filler_fragment(),
+    ];
+    prop::collection::vec(fragment, 1..6)
+        .prop_map(|parts| parts.concat())
+        .boxed()
+}
+
+proptest! {
+    #![proptest_config(config(17, 300))]
+
+    #[test]
+    fn random_cfg_select_calls_match_the_token_stream(
+        source in select_source(),
         added in added_lines(),
     ) {
         compare_suppressions(&source, &added)?;
