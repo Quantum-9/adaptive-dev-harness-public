@@ -1,12 +1,12 @@
+#[cfg(kani)]
+mod proofs;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, Write};
 
 use crate::history::{self, Declaration, History, Listing, blob, git};
 use crate::{Result, owners::Owners, scan};
-
-#[cfg(kani)]
-mod proofs;
 
 fn adrs(base: &str) -> Result<BTreeSet<String>> {
     let mut ids = BTreeSet::new();
