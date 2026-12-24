@@ -5,7 +5,7 @@ Status: Proposed
 
 ## Context
 
-The owner decided on 2026-12-21 that M0 has two real adapters, Claude Code and Codex. Codex comes forward from M2, and Claude Code is no longer deferred. The generic ACP adapter moves from M6 to M2, next to OpenCode and Antigravity. ACP clients that drive the Harness stay in M6, and routing stays in M2. Three points still wait for the owner's confirmation. They are marked in the [owner decision](../grill/grill-notes.md#engines-in-m0-and-m2-2026-12-21), and this ADR settles none of them.
+The owner decided on 2026-12-21 that M0 has two real adapters, Claude Code and Codex. Codex comes forward from M2, and Claude Code is no longer deferred. The generic ACP adapter moves from M6 to M2, next to OpenCode and Antigravity. ACP clients that drive the Harness stay in M6, and routing stays in M2. The owner confirmed three more points on 2026-12-24: the user picks the Engine for each run, Engines that the user adds come in M2, and a real agent runs only in a throwaway sandbox. They stand in the [owner decision](../grill/grill-notes.md#engines-in-m0-and-m2-2026-12-21), and this ADR settles none of them.
 
 The offline M0 work, ADR-0003 to ADR-0018, stands on another branch. Its statements that the Claude adapter is deferred (ADRs 0009, 0010, 0011, 0014, 0015 and 0016) are superseded by this decision.
 

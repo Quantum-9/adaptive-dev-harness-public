@@ -112,6 +112,8 @@ The owner decided:
 - The generic ACP adapter moves from M6 to M2. OpenCode and Antigravity also come in M2. Engines that the user adds come in M2 too. This supersedes the M6 plan for that part. ACP clients that drive the Harness, such as T3 and Zed, stay in M6.
 - A real agent runs only in a throwaway sandbox, and CI uses recorded or fake output and never a login.
 
+The owner confirmed three of these points on 2026-12-24: who picks the Engine, when Engines of the user come, and where a real agent runs.
+
 [ADR-0020](../adr/0020-engine-adapters.md) holds the interface and what M2 still has to decide about it.
 
 ## Publication boundary
