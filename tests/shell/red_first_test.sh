@@ -2062,6 +2062,70 @@ rf_expect_violation 'a compiled but ignored test declared as a control'
 rf_expect_stderr 'a compiled but ignored test declared as a control' "$rf_last missing Red: or invalid classification pkg::suite ignored_control"
 rf_finish
 
+rf_start renamed_control_that_was_runnable_before_is_existing
+rf_repo renamed_control 'T all pkg::suite old_name run'
+rf_commit 'T all pkg::suite new_name run' 'Rename a test and declare it as a control
+
+Audit: test-removed tests/suite.rs — pkg::suite old_name — rename to pkg::suite new_name — the name now says what it checks
+Why: control pkg::suite new_name — it passed under its old name
+Why: clearer test names.'
+rf_key="$rf_last pkg::suite new_name"
+for rf_os in Linux Windows macOS; do
+	rf_run_os "$rf_os" "$rf_base"
+	rf_expect_pass "$rf_os renamed control"
+	rf_expect_report "$rf_os renamed control" "{\"head\":\"$rf_last\",\"os\":\"$rf_os\",\"results\":{\"$rf_key\":\"existing\"}}"
+	case $rf_os in
+	Linux) rf_linux=$rf_report ;;
+	Windows) rf_windows=$rf_report ;;
+	macOS) rf_macos=$rf_report ;;
+	esac
+done
+rf_combine "$rf_linux" "$rf_windows" "$rf_macos"
+rf_expect_violation 'a renamed control that is new nowhere'
+rf_expect_stderr 'a renamed control that is new nowhere' "$rf_key"
+rf_finish
+
+rf_start control_for_a_test_that_is_hidden_at_its_commit_is_rejected
+for rf_state in ignored filtered; do
+	rf_repo "hidden_control_$rf_state" 'T all pkg::suite kept_control run'
+	rf_commit "T all pkg::suite kept_control $rf_state" 'Hide a test and declare it as a control
+
+Why: control pkg::suite kept_control — it passed before this change
+Why: check a control that cannot run.'
+	rf_intro=$rf_last
+	rf_commit 'T all pkg::suite kept_control run' 'Run the test again
+
+Why: availability pkg::suite kept_control — nothing hides it any more
+Why: only the earlier commit hides the test.'
+	rf_run "$rf_base"
+	rf_expect_violation "control that is $rf_state at its commit"
+	rf_short "$rf_intro"
+	if ! grep -F -e "$rf_abbrev" "$rf_tmp/err" >"$rf_tmp/hidden" ||
+		! grep -F -e 'pkg::suite kept_control' "$rf_tmp/hidden" >"$rf_tmp/hidden-pair" ||
+		! grep -Fq -e 'not runnable' "$rf_tmp/hidden-pair"; then
+		rf_note "control that is $rf_state at its commit: no problem says that the pair is not runnable there"
+	fi
+done
+rf_finish
+
+rf_existing_in_one_report() {
+	for rf_old_os in Linux Windows macOS; do
+		rf_linux=pass
+		rf_windows=pass
+		rf_macos=pass
+		case $rf_old_os in
+		Linux) rf_linux=existing ;;
+		Windows) rf_windows=existing ;;
+		macOS) rf_macos=existing ;;
+		esac
+		rf_combine "{\"head\":\"$rf_last\",\"os\":\"Linux\",\"results\":{\"$rf_key\":\"$rf_linux\"}}" \
+			"{\"head\":\"$rf_last\",\"os\":\"Windows\",\"results\":{\"$rf_key\":\"$rf_windows\"}}" \
+			"{\"head\":\"$rf_last\",\"os\":\"macOS\",\"results\":{\"$rf_key\":\"$rf_macos\"}}"
+		rf_expect_violation "an existing outcome for $1 on $rf_old_os"
+		rf_expect_stderr "an existing outcome for $1 on $rf_old_os" "$rf_key"
+	done
+}
+
 rf_start red_marker_is_never_reported_as_existing
 rf_repo existing_red 'T all pkg::suite regression run'
 rf_commit 'T all pkg::suite regression run
@@ -2077,12 +2141,21 @@ rf_key="$rf_intro pkg::suite regression"
 rf_run "$rf_base"
 rf_expect_pass 'red evidence from an existing test'
 rf_expect_report 'a red marker on an existing test' "{\"head\":\"$rf_last\",\"os\":\"Linux\",\"results\":{\"$rf_key\":\"pass\"}}"
-rf_linux="{\"head\":\"$rf_last\",\"os\":\"Linux\",\"results\":{\"$rf_key\":\"existing\"}}"
-rf_windows="{\"head\":\"$rf_last\",\"os\":\"Windows\",\"results\":{\"$rf_key\":\"pass\"}}"
-rf_macos="{\"head\":\"$rf_last\",\"os\":\"macOS\",\"results\":{\"$rf_key\":\"pass\"}}"
-rf_combine "$rf_linux" "$rf_windows" "$rf_macos"
-rf_expect_violation 'an existing outcome for a red marker'
-rf_expect_stderr 'an existing outcome for a red marker' "$rf_key"
+rf_existing_in_one_report 'a red marker'
+rf_repo existing_availability 'T all pkg::suite returning run'
+rf_commit 'T all pkg::suite returning filtered' 'Filter a test on the base branch
+
+Why: the base branch hid it for a while.'
+rf_base=$rf_last
+rf_commit 'T all pkg::suite returning run' 'Run the filtered test again
+
+Why: availability pkg::suite returning — the default filter no longer excludes it
+Why: the test should run in every gate.'
+rf_key="$rf_last pkg::suite returning"
+rf_run "$rf_base"
+rf_expect_pass 'availability with a base witness'
+rf_expect_report 'an availability declaration' "{\"head\":\"$rf_last\",\"os\":\"Linux\",\"results\":{\"$rf_key\":\"pass\"}}"
+rf_existing_in_one_report 'an availability declaration'
 rf_finish
 
 printf 'red-first: %s failed, %s skipped\n' "$rf_failed" "$rf_skipped"
