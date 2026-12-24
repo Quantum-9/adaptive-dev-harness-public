@@ -121,7 +121,7 @@ The order is: the rules for the first copy, `cargo fetch`, `cargo metadata`, `ca
 
 - It is started from the checkout, so whatever `justfile` and `scripts/kani.sh` do before the comparison with HEAD counts, and so do the programs on `PATH`.
 - It takes the list of proofs from HEAD, so it cannot see that a proof was deleted together with its planted bug, or that a proof no longer says its rule.
-- A macro from a crates.io package can expand differently under Kani's nightly compiler, such as `#[rustversion::nightly]` above a function in a shipped file.
+- A macro from a crates.io package can expand differently under Kani, such as `#[rustversion::nightly]` above a function in a shipped file. Called in a `proofs.rs`, it can also bring in an `impl` or a whole file that changes what the shipped code means.
 - Shipped code is compiled, but the program need not call it, or not with the arguments or the state that a proof gives it.
 - A proof can notice something other than the rule, such as a line number or the text of a file, leave out the bad input with `kani::assume`, or call a function of its own that hides an imported one.
 - Code can notice while it runs that Kani stops at a panic instead of unwinding.
