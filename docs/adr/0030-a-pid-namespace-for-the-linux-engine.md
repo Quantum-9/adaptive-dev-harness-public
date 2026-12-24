@@ -27,10 +27,9 @@ is not a trusted fixture, so that reason no longer holds.
 3. **No namespace, no launch.** When the system refuses one, the Harness does
    not start the Engine, and says why. It never falls back to the group
    alone.
-4. **Ubuntu comes first.** Ubuntu restricts user namespaces, which this
-   needs. The AppArmor profile that allows only the Harness to create them
-   (ADR-0027) must be in place first, after an independent review confirms
-   the cause. The system-wide restriction is never turned off.
+4. **Replaced on 2026-12-23 (owner decision)** by ADR-0031, System
+   bubblewrap is the Linux sandbox. It required an AppArmor profile for the
+   Harness on Ubuntu first.
 5. **Red first.** A test in which a `setsid` child survives terminate must
    fail before the fix.
 
