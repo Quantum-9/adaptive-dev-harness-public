@@ -76,7 +76,7 @@ Each has one purpose and at most 400 changed production lines. A blind Tester's 
 
 | # | Purpose | Lines | Deletes |
 |---|---|---|---|
-| 1 | Accept `/` in a binary ID, the fourteenth bug | 1 | |
+| 1 | Withdrawn on 2026-12-24. The controller branch already accepts `PACKAGE::bin/TARGET`, and no other slash | 0 | |
 | 2 | Ignore what a setup script prints | about 25 | the list of `SETUP` words |
 | 3 | Name a missing base object as a Git failure | about 10 | |
 | 4 | One name per meaning in `identity.rs`, no change in behaviour, with the missing control tests | about 10 | a condition that is always true |
@@ -86,4 +86,4 @@ Each has one purpose and at most 400 changed production lines. A blind Tester's 
 | 8 | Count `#` at the start of a shell word | about 390 | `shell.rs`, the rest of `hash.rs` |
 | 9 | See `clippy` in `cfg_select!` | about 10 | |
 
-Slice 1 comes first because another branch needs it. Slice 7 also uses the new rule for lines that the shell reader is unsure of, so that slice 8 stays below the limit.
+Slice 7 also uses the new rule for lines that the shell reader is unsure of, so that slice 8 stays below the limit.
