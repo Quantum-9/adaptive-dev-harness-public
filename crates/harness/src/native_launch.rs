@@ -60,11 +60,15 @@ fn quote(value: &OsStr, output: &mut Vec<u16>) -> io::Result<()> {
     Ok(())
 }
 
+pub(super) fn system_root() -> io::Result<&'static Path> {
+    option_env!("SystemRoot")
+        .map(Path::new)
+        .filter(|path| path.is_absolute())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "missing absolute SystemRoot"))
+}
+
 fn private_environment(home: &Path, temp: &Path) -> io::Result<Vec<u16>> {
-    let system = option_env!("SystemRoot")
-        .map(OsString::from)
-        .filter(|p| Path::new(p).is_absolute())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "missing absolute SystemRoot"))?;
+    let system = system_root()?;
     let mut block = Vec::new();
     for (name, value) in [
         ("HOME", home.as_os_str()),

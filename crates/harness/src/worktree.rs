@@ -11,7 +11,7 @@ pub(crate) struct Worktree {
     pub(crate) revision: String,
     pub(crate) base_revision: String,
     capture: Option<Capture>,
-    witness: Option<(PathBuf, Vec<u8>)>,
+    pub(crate) witness: Option<(PathBuf, Vec<u8>)>,
 }
 
 struct Git<'a> {
@@ -37,6 +37,7 @@ impl Git<'_> {
             .env("TEMP", self.temp)
             .env("LC_ALL", "C")
             .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_ATTR_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", self.home.join("m0-test.gitconfig"))
             .env("GIT_OPTIONAL_LOCKS", "0")
             .env("GIT_TERMINAL_PROMPT", "0")
@@ -49,6 +50,8 @@ impl Git<'_> {
                 "core.fsmonitor=false",
                 "-c",
                 "core.untrackedCache=false",
+                "-c",
+                "core.attributesFile=",
             ])
             .args(arguments)
             .stdin(Stdio::null())
@@ -103,6 +106,13 @@ impl Git<'_> {
     }
 
     fn clean(&self, directory: &Path) -> io::Result<()> {
+        let attributes = [
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "info/attributes",
+        ];
+        absent(Path::new(&self.text(directory, &attributes)?))?;
         let output = self.run(
             directory,
             &[
@@ -580,26 +590,107 @@ pub(crate) fn replay_candidate(
     })
 }
 
+pub(crate) struct JudgeFolder {
+    pub(crate) copy: Worktree,
+    pub(crate) home: PathBuf,
+    pub(crate) temp: PathBuf,
+}
+
+pub(crate) fn judge_folder(source: &Worktree, git: &Path) -> io::Result<JudgeFolder> {
+    let root = source
+        .path
+        .parent()
+        .ok_or_else(|| invalid("missing private fixture root"))?;
+    let mut folder = root.as_os_str().to_owned();
+    folder.push("-judge");
+    let folder = new_private_directory(Path::new(&folder))?;
+    let home = new_private_directory(&folder.join("home"))?;
+    let temp = new_private_directory(&folder.join("tmp"))?;
+    #[cfg(windows)]
+    {
+        crate::native_acl::protect(&folder, &source.lifecycle)?;
+        for path in [&folder, &home, &temp] {
+            let handle = crate::native_boundary::directory(path)?;
+            crate::native_acl::ensure_private(&handle, true)?;
+        }
+    }
+    let client = Git {
+        lifecycle: &source.lifecycle,
+        executable: git,
+        home: &home,
+        temp: &temp,
+        hooks: home.join("hooks"),
+    };
+    let bundle = folder.join("commit.bundle");
+    let mut create = ["bundle", "create", "--quiet"].map(OsStr::new).to_vec();
+    create.extend([bundle.as_os_str(), OsStr::new("HEAD")]);
+    client.run(&source.path, &create)?;
+    let path = new_repository(&client, &source.path, &folder.join("work"))?;
+    let unbundle = [
+        OsStr::new("bundle"),
+        OsStr::new("unbundle"),
+        bundle.as_os_str(),
+    ];
+    client.run(&path, &unbundle)?;
+    let checkout = ["checkout", "--detach", &source.revision];
+    client.run(&path, &checkout.map(OsStr::new))?;
+    if checkout_files(&source.path)? != checkout_files(&path)? {
+        return Err(invalid("graded folder differs from its commit"));
+    }
+    let copy = Worktree {
+        lifecycle: source.lifecycle.clone(),
+        path,
+        revision: source.revision.clone(),
+        base_revision: source.base_revision.clone(),
+        capture: None,
+        witness: source.witness.clone(),
+    };
+    verify_frozen(&copy, git, &home, &temp)?;
+    Ok(JudgeFolder { copy, home, temp })
+}
+
+fn checkout_files(root: &Path) -> io::Result<Inventory> {
+    let mut files = inventory(root)?;
+    files.retain(|path, _| !path.starts_with(".git"));
+    Ok(files)
+}
+
+fn new_private_directory(path: &Path) -> io::Result<PathBuf> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        fs::DirBuilder::new().mode(0o700).create(path)?;
+    }
+    #[cfg(not(unix))]
+    fs::create_dir(path)?;
+    ordinary_directory(path)
+}
+
 fn independent_checkout(
     git: &Git<'_>,
     capture: &Capture,
     destination: &Path,
     base_revision: &str,
 ) -> io::Result<PathBuf> {
-    let format = git.text(&capture.seed, &["rev-parse", "--show-object-format"])?;
+    let path = new_repository(git, &capture.seed, destination)?;
+    let common = ordinary_directory(&path.join(".git"))?;
+    copy_sealed_objects(&capture.seed_files, &common.join("objects"))?;
+    let args = ["checkout", "--detach", base_revision];
+    git.run(&path, &args.map(OsStr::new))?;
+    verify_seed(git, &path, &common)?;
+    Ok(path)
+}
+
+fn new_repository(git: &Git<'_>, source: &Path, destination: &Path) -> io::Result<PathBuf> {
+    let format = git.text(source, &["rev-parse", "--show-object-format"])?;
     if !matches!(format.as_str(), "sha1" | "sha256") {
         return Err(invalid("unknown private Git object format"));
     }
     let format = format!("--object-format={format}");
     fs::create_dir(destination)?;
     let path = ordinary_directory(destination)?;
-    let args = ["init", "--quiet", &format];
+    let args = ["init", "--quiet", "--template=", &format];
     git.run(&path, &args.map(OsStr::new))?;
-    let common = ordinary_directory(&path.join(".git"))?;
-    copy_sealed_objects(&capture.seed_files, &common.join("objects"))?;
-    let args = ["checkout", "--detach", base_revision];
-    git.run(&path, &args.map(OsStr::new))?;
-    verify_seed(git, &path, &common)?;
     Ok(path)
 }
 
