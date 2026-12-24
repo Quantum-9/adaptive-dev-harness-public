@@ -102,7 +102,11 @@ fn comment(text: &str, rust: bool, shell: bool) -> Option<&'static str> {
     {
         return None;
     }
-    if shell && body.starts_with("shellcheck") {
+    if shell
+        && text
+            .trim_start_matches(|c: char| !c.is_ascii_graphic())
+            .starts_with("shellcheck")
+    {
         Some("shellcheck-directive")
     } else {
         Some("comment")
@@ -112,7 +116,7 @@ fn comment(text: &str, rust: bool, shell: bool) -> Option<&'static str> {
 fn marks(line: &str, shell: bool) -> impl Iterator<Item = &'static str> {
     let starts_word = |before: &str| {
         let last = before.chars().next_back();
-        last.is_none_or(|c| c.is_whitespace() || ";|&()<>`".contains(c))
+        last.is_none_or(|c| !c.is_ascii_graphic() || ";|&()<>`".contains(c))
     };
     line.match_indices('#')
         .filter_map(|(i, _)| line.split_at_checked(i))
@@ -235,36 +239,20 @@ fn split_token(s: &str) -> Result<(&str, &str)> {
         .ok_or("invalid token boundary")?)
 }
 
-fn names_clippy(rest: &[Token]) -> bool {
-    let (open, close) = match rest.first().map(|t| t.text) {
-        Some("(") => ("(", ")"),
-        Some("[") => ("[", "]"),
-        Some("{") => ("{", "}"),
-        _ => return false,
-    };
-    let mut depth = 0;
-    let end = rest.iter().position(|t| {
-        depth += i32::from(t.text == open) - i32::from(t.text == close);
-        depth == 0
-    });
-    let group = rest.get(..end.unwrap_or(rest.len())).unwrap_or_default();
-    group
-        .iter()
-        .enumerate()
-        .any(|(i, t)| t.text == "clippy" && group.get(i + 1).is_none_or(|next| next.text != "::"))
-}
-
 fn suppression(tokens: &[Token], prev: &str) -> Option<&'static str> {
     let (word, rest) = tokens.split_first()?;
     let next = rest.first().map(|t| t.text);
-    let call = next == Some("(");
-    let lint = call && !matches!(prev, "." | ":" | "::");
+    let lint = next == Some("(") && !matches!(prev, "." | ":" | "::");
     let skip = next == Some("::") && rest.get(1).is_some_and(|t| t.text == "skip");
+    let listed = matches!(rest, [colons, name, end, ..]
+        if colons.text == "::"
+            && name_len(name.text) == name.text.len()
+            && matches!(end.text, "," | ")"));
     match word.text {
-        "allow" if lint => Some("allow"),
+        "allow" | "warn" if lint => Some("allow"),
         "expect" if lint => Some("expect"),
-        "cfg" | "cfg_attr" if call && names_clippy(rest) => Some("cfg-clippy"),
-        "cfg_select" if next == Some("!") && names_clippy(rest.get(1..)?) => Some("cfg-clippy"),
+        "automatically_derived" => Some("allow"),
+        "clippy" if !listed => Some("cfg-clippy"),
         "rustfmt_skip" => Some("rustfmt-skip"),
         "rustfmt" if skip => Some("rustfmt-skip"),
         "mutants" if skip => Some("mutants-skip"),
