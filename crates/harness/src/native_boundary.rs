@@ -128,7 +128,7 @@ fn hold_chain(path: &Path) -> io::Result<Vec<File>> {
     Ok(handles)
 }
 
-fn directory(path: &Path) -> io::Result<File> {
+pub(super) fn directory(path: &Path) -> io::Result<File> {
     let handle = OpenOptions::new()
         .access_mode(READ_CONTROL_AND_ATTRIBUTES)
         .share_mode(SHARE_READ_WRITE)

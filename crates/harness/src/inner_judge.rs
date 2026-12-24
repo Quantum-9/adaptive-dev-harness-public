@@ -1,8 +1,9 @@
 use crate::worktree::{self, Worktree};
+use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::io::{Read, Seek};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 use std::time::Duration;
 
@@ -27,13 +28,22 @@ pub(super) fn accepts(
         ));
     }
     worktree::verify_frozen(target, git, home, temp)?;
+    let folder = if target.witness.is_none() {
+        Some(worktree::judge_folder(target, git)?)
+    } else {
+        None
+    };
+    let log = temp.join("inner-judge-output.log");
+    let (target, home, temp) = folder.as_ref().map_or((target, home, temp), |folder| {
+        (&folder.copy, folder.home.as_path(), folder.temp.as_path())
+    });
     #[cfg(any(windows, target_os = "linux"))]
     let stage = lifecycle.stage(Duration::from_secs(15))?;
     let mut output = OpenOptions::new()
         .read(true)
         .write(true)
         .create_new(true)
-        .open(temp.join("inner-judge-output.log"))?;
+        .open(log)?;
     let status = run(
         formatter,
         &target.path,
@@ -69,6 +79,59 @@ fn verdict(status: ExitStatus, output: &mut File) -> io::Result<bool> {
     ))
 }
 
+fn arguments(cwd: &Path, temp: &Path) -> io::Result<Vec<OsString>> {
+    let mut arguments = vec!["--config-path".into(), settings(cwd, temp)?.into()];
+    arguments.extend(ARGUMENTS.map(OsString::from));
+    Ok(arguments)
+}
+
+fn settings(cwd: &Path, temp: &Path) -> io::Result<PathBuf> {
+    if let Some(index) = index(cwd)? {
+        if !index.starts_with(b"DIRC\0\0\0\x02") || !tracks(&index, "src/lib.rs")? {
+            return Err(io::Error::other("graded folder has no plain Git index"));
+        }
+        for name in [
+            "src/.rustfmt.toml",
+            "src/rustfmt.toml",
+            ".rustfmt.toml",
+            "rustfmt.toml",
+        ] {
+            if tracks(&index, name)? {
+                return Ok(cwd.join(name));
+            }
+        }
+    }
+    let defaults = temp.join("inner-judge-defaults.toml");
+    match fs::remove_file(&defaults) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        Ok(()) | Err(_) => (),
+    }
+    File::create_new(&defaults)?;
+    Ok(defaults)
+}
+
+fn index(cwd: &Path) -> io::Result<Option<Vec<u8>>> {
+    let mut directory = cwd.join(".git");
+    if directory.is_file() {
+        let link = fs::read_to_string(&directory)?;
+        let link = link.trim_end().strip_prefix("gitdir: ");
+        directory = cwd.join(link.ok_or(io::ErrorKind::InvalidData)?);
+    }
+    if !directory.try_exists()? {
+        return Ok(None);
+    }
+    fs::read(directory.join("index")).map(Some)
+}
+
+fn tracks(index: &[u8], name: &str) -> io::Result<bool> {
+    // EXTERNAL: https://git-scm.com/docs/index-format
+    let length = u8::try_from(name.len()).map_err(io::Error::other)?;
+    let entry = [&[length], name.as_bytes(), &[0]].concat();
+    Ok(index
+        .windows(entry.len())
+        .any(|bytes| bytes == entry || cfg!(windows) && bytes.eq_ignore_ascii_case(&entry)))
+}
+
 #[cfg(target_os = "linux")]
 fn run(
     formatter: &Path,
@@ -85,7 +148,7 @@ fn run(
         .env_clear()
         .env("HOME", home)
         .env("TMPDIR", temp)
-        .args(ARGUMENTS)
+        .args(arguments(cwd, temp)?)
         .stdin(Stdio::null())
         .stdout(Stdio::from(output))
         .stderr(Stdio::null());
@@ -102,10 +165,9 @@ fn run(
     stage: &crate::lifecycle::Stage<'_>,
 ) -> io::Result<ExitStatus> {
     use std::os::windows::process::ExitStatusExt;
-    let arguments = ARGUMENTS.map(std::ffi::OsString::from);
     crate::native_launch::run_judge_process(
         formatter,
-        &arguments,
+        &arguments(cwd, temp)?,
         cwd,
         home,
         temp,
