@@ -15,41 +15,41 @@ pub struct Run<'a> {
     pub stderr: &'a [u8],
 }
 
-fn ended_normally(stderr: &[u8], red: bool) -> bool {
+fn ended_normally(stderr: &[u8], pair: &str, red: bool) -> bool {
     let accepted = if red {
         ["FAIL", "FAIL + LEAK"]
     } else {
         ["PASS", "LEAK"]
     };
     let text = String::from_utf8_lossy(stderr);
+    let end = format!(" {pair}");
     let mut statuses = text
         .lines()
+        .filter(|line| line.ends_with(&end))
         .filter_map(|line| line.trim_start_matches(' ').split_once(" ["))
         .map(|(status, _)| status)
         .filter(|s| s.starts_with(char::is_uppercase) && !s.contains(char::is_lowercase))
-        .filter(|s| {
-            !matches!(
-                *s,
-                "SLOW" | "SETUP" | "SETUP SLOW" | "SETUP PASS" | "SETUP LEAK"
-            )
-        })
+        .filter(|s| *s != "SLOW")
         .peekable();
     statuses.peek().is_some() && statuses.all(|s| accepted.contains(&s))
 }
 
 pub fn validate(run: &Run, suite: &Value, name: &str, red: bool) -> Result<()> {
-    if run.code != Some(if red { 100 } else { 0 }) || !ended_normally(run.stderr, red) {
+    let id = json::string(suite, "binary-id")?;
+    if run.code != Some(if red { 100 } else { 0 })
+        || !ended_normally(run.stderr, &format!("{id} {name}"), red)
+    {
         return Err(STATUS.into());
     }
-    let events = std::str::from_utf8(run.stdout)?
+    let events = String::from_utf8_lossy(run.stdout)
         .lines()
+        .filter_map(|line| line.get(line.find("{\"type\":")?..))
         .map(|s| json::parse(s.as_bytes()))
         .collect::<Result<Vec<_>>>()?;
     let [start, running, result, end] = events.as_slice() else {
         return Err("missing or extra nextest events".into());
     };
     let expected = if red { "failed" } else { "ok" };
-    let id = json::string(suite, "binary-id")?;
     let package = suite
         .get("package-name")
         .and_then(Value::as_str)
