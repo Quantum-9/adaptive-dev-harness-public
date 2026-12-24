@@ -54,7 +54,7 @@ A **word** is bounded by anything that is not a letter, a digit or `_`. Words co
 - A proof is a function without parameters in such a file. The line `#[kani::proof]` stands above its line `fn NAME() {`, with nothing but `#[kani::unwind(N)]` between them. Its name is unique in the workspace. So the script can list all proofs without asking Kani, and none can go missing unseen.
 - Each of its assertions about the rule has a message that starts with `proof: ` and says the rule.
 - It has at least one `kani::cover!`. Kani must be able to reach every one of them. This shows that the assumptions still allow the case that the proof is about.
-- Its planted bug is `tests/kani/PACKAGE/NAME.patch`: a patch in Git's format, with paths from the repository root, that breaks the rule in the code of PACKAGE. It changes only files `crates/PACKAGE/src/**/*.rs` that HEAD has and that are [**shipped**](#shipped-files). It renames and copies no file.
+- Its planted bug is `tests/kani/PACKAGE/NAME.patch`: a patch in Git's format, with paths from the repository root, that breaks the rule in the code of PACKAGE. It changes only files `crates/PACKAGE/src/**/*.rs` that HEAD has and that are [**shipped**](#shipped-files). It changes only their content: it adds, deletes, renames and copies no file, puts no link in place of one, and changes no mode.
 - Above its first `diff --git` line the patch has exactly one of each of these lines:
   - `Rule: TEXT`: the rule, word for word from the source. Line breaks and repeated spaces don't count.
   - `Source: PATH`: the document that says it, a `docs/**/*.md` or `tests/**/*.spec.md` file.
@@ -81,7 +81,7 @@ In a `.rs` file, but not in a `proofs.rs`, a text in double quotes that is made 
 
 The compiler itself says what it read. Kani's compiler writes a dependency file (`*.d`) for each crate, in any folder below `RUN/target`. There each source file has a line of its own that ends in `:`, with nothing after it. A space in a path is written as `\ `. After each run of Kani, in the files that this run wrote:
 
-- A path without `..` that is relative, or that is below the copy, names a file of the copy. HEAD must have that path, letter by letter, because on macOS `mod proofs;` also loads a `Proofs.rs`. It may not end in `/proofs/mod.rs`. Every other path must be absolute, below `RUN/cargo/` or `RUN/target/`, and is not one of ours. Any other path fails, such as `/proc/self/cwd/…` or `crates/p/src/../x.rs`.
+- A path without `..` that is relative, or that is below the copy, names a file of the copy. HEAD must have that path, letter by letter, because on macOS `mod proofs;` also loads a `Proofs.rs`. It may not end in `/proofs/mod.rs`. Every other path must be absolute, hold no `//` or `/./`, and be below `RUN/cargo/` or `RUN/target/` after each `NAME/..` is taken out. It is not one of ours. Any other path fails, also one of ours with `..`, such as `/proc/self/cwd/…` or `crates/p/src/../x.rs`.
 - A dependency file that names a file of the copy has no line that starts with `# env-dep:`. Such a line means that `env!` or `option_env!` read a variable, under whatever name, and variables differ between the two builds.
 
 These files never show that a file is shipped, because they also list what was only read as text.
