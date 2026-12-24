@@ -236,9 +236,15 @@ fn split_token(s: &str) -> Result<(&str, &str)> {
 }
 
 fn names_clippy(rest: &[Token]) -> bool {
+    let (open, close) = match rest.first().map(|t| t.text) {
+        Some("(") => ("(", ")"),
+        Some("[") => ("[", "]"),
+        Some("{") => ("{", "}"),
+        _ => return false,
+    };
     let mut depth = 0;
     let end = rest.iter().position(|t| {
-        depth += i32::from(t.text == "(") - i32::from(t.text == ")");
+        depth += i32::from(t.text == open) - i32::from(t.text == close);
         depth == 0
     });
     let group = rest.get(..end.unwrap_or(rest.len())).unwrap_or_default();
@@ -258,6 +264,7 @@ fn suppression(tokens: &[Token], prev: &str) -> Option<&'static str> {
         "allow" if lint => Some("allow"),
         "expect" if lint => Some("expect"),
         "cfg" | "cfg_attr" if call && names_clippy(rest) => Some("cfg-clippy"),
+        "cfg_select" if next == Some("!") && names_clippy(rest.get(1..)?) => Some("cfg-clippy"),
         "rustfmt_skip" => Some("rustfmt-skip"),
         "rustfmt" if skip => Some("rustfmt-skip"),
         "mutants" if skip => Some("mutants-skip"),
