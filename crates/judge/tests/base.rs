@@ -54,9 +54,31 @@ fn lose_a_commit(repo: &Path) -> Result<String> {
     )?;
     git(repo, &["branch", "lost-branch", &lost])?;
     git(repo, &["tag", "-a", "-m", "Lost", "lost-tag", &lost])?;
-    let (folder, file) = lost.split_at(2);
-    std::fs::remove_file(repo.join(".git/objects").join(folder).join(file))?;
+    remove_object(repo, &lost)?;
     Ok(lost)
+}
+
+fn remove_object(repo: &Path, object: &str) -> Result<()> {
+    let (folder, file) = object.split_at(2);
+    std::fs::remove_file(repo.join(".git/objects").join(folder).join(file))?;
+    Ok(())
+}
+
+fn unlistable_range(name: &str) -> Result<(PathBuf, String)> {
+    let repo = repository(name)?;
+    std::fs::create_dir_all(repo.join(".github"))?;
+    std::fs::write(repo.join(".github/CODEOWNERS"), "/protected/ @owner\n")?;
+    std::fs::write(repo.join("Cargo.toml"), "[broken\n")?;
+    git(&repo, &["add", "-A"])?;
+    git(&repo, &["commit", "-q", "-m", "Base", "-m", "Why: a base."])?;
+    let base = git(&repo, &["rev-parse", "HEAD"])?;
+    std::fs::write(repo.join("other.txt"), "other\n")?;
+    git(&repo, &["add", "-A"])?;
+    git(
+        &repo,
+        &["commit", "-q", "-m", "Next", "-m", "Why: a range."],
+    )?;
+    Ok((repo, base))
 }
 
 fn audit(repo: &Path, base: &str) -> Result<(Option<i32>, String)> {
@@ -96,5 +118,37 @@ fn unknown_name_and_name_of_a_file_or_tree_are_a_wrong_base() -> Result<()> {
         );
         assert!(!stderr.contains("git failed:"), "{base}: {stderr}");
     }
+    Ok(())
+}
+
+#[test]
+fn revision_with_a_missing_file_object_is_a_git_failure() -> Result<()> {
+    let (repo, base) = unlistable_range("missing-file")?;
+    let lost = git(&repo, &["rev-parse", "HEAD:file.txt"])?;
+    remove_object(&repo, &lost)?;
+    let missing = git(
+        &repo,
+        &["rev-list", "--objects", "--all", "--missing=print"],
+    )?;
+    let missing: Vec<&str> = missing
+        .lines()
+        .filter(|line| line.starts_with('?'))
+        .collect();
+    assert_eq!(missing, [format!("?{lost}")]);
+    let (code, stderr) = audit(&repo, &base)?;
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(stderr.contains(&base), "{stderr}");
+    assert!(stderr.contains("git failed: "), "{stderr}");
+    assert!(!stderr.contains("git failed: -"), "{stderr}");
+    Ok(())
+}
+
+#[test]
+fn revision_with_every_file_object_reaches_the_listing() -> Result<()> {
+    let (repo, base) = unlistable_range("every-file")?;
+    let (code, stderr) = audit(&repo, &base)?;
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(stderr.contains("test-list-failed"), "{stderr}");
+    assert!(!stderr.contains("git failed:"), "{stderr}");
     Ok(())
 }

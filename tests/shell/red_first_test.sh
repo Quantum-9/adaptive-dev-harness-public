@@ -1418,7 +1418,40 @@ fi
 rf_expect_stderr 'failing rev-parse' "git failed: rev-parse $rf_base"
 rf_finish
 
+rf_start missing_file_object_is_a_git_failure
+rf_repo missing_object ''
+rf_commit 'T all pkg::suite unmarked run' 'Add a test without a marker
+
+Why: the marker is missing.'
+rf_run "$rf_base"
+rf_expect_violation 'control with every object'
+rf_expect_stderr 'control with every object' 'pkg::suite unmarked'
+for rf_revision in "$rf_last" "$rf_base"; do
+	rf_lost=$(git -C "$rf_dir" rev-parse "$rf_revision:fake.cfg")
+	rf_rest=${rf_lost#??}
+	rf_object=${rf_dir:?}/.git/objects/${rf_lost%"$rf_rest"}/$rf_rest
+	mv "$rf_object" "$rf_tmp/object"
+	git -C "$rf_dir" rev-list --objects --all --missing=print >"$rf_tmp/objects"
+	rf_missing=$(sed -n 's/^?//p' "$rf_tmp/objects")
+	if [ "$rf_missing" != "$rf_lost" ]; then
+		rf_note "missing objects are '$rf_missing', expected '$rf_lost'"
+	fi
+	rf_run "$rf_base"
+	if [ "$rf_status" -ne 2 ]; then
+		rf_note "without a file of $rf_revision: exit $rf_status, expected 2"
+	fi
+	rf_expect_stderr "without a file of $rf_revision" 'git failed: '
+	if grep -Fq -e 'git failed: -' "$rf_tmp/err"; then
+		rf_note "without a file of $rf_revision: an option is named as the Git operation"
+	fi
+	mv "$rf_tmp/object" "$rf_object"
+done
+rf_run "$rf_base"
+rf_expect_violation 'control with the object back'
+rf_finish
+
 rf_start git_failure_while_listing_exits_2
+
 rf_repo git_failure ''
 rf_commit 'T all pkg::suite listed_case run
 F all pkg::suite listed_case' 'Add a red test

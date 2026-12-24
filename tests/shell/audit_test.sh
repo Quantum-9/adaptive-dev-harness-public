@@ -2138,9 +2138,64 @@ git_failure_is_not_named_as_a_wrong_base() {
 	no_text "$c/all" 'expected one base revision'
 }
 
+want_missing() {
+	git -C "$r" rev-list --objects --all --missing=print >"$c/objects"
+	grep '^?' "$c/objects" >"$c/missing" || fail_case 'no object is missing'
+	grep -Fxq "?$1" "$c/missing" || fail_case "the object $1 is not missing"
+}
+
+want_git_failure_while_listing() {
+	want_exit2_naming "$1" "$2"
+	has_text "$c/err" 'git failed: '
+	no_text "$c/all" 'pass audit'
+	no_text "$c/all" 'FAIL audit'
+	no_text "$c/err" 'git failed: -'
+}
+
+dropped_test() {
+	fresh
+	put listing/tests.txt 'harness::smoke kept no match' 'harness::smoke dropped no match'
+	seed
+	put listing/tests.txt 'harness::smoke kept no match'
+	commit 'Drop a test' 'Why: the removal is not declared'
+	audit "$base"
+	want_fail 1
+	no_text "$c/all" 'git failed:'
+}
+
+missing_file_object_is_a_git_failure() {
+	dropped_test
+	for revision in "$base" "$head"; do
+		lost=$(git -C "$r" rev-parse "$revision:listing/tests.txt")
+		rest=${lost#??}
+		object="$r/.git/objects/${lost%"$rest"}/$rest"
+		mv "$object" "$c/object"
+		want_missing "$lost"
+		count=$(grep -c '^?' "$c/missing")
+		[ "$count" -eq 1 ] || fail_case "$count objects are missing, want 1"
+		audit "$base"
+		want_git_failure_while_listing 'a missing file' "$revision"
+		mv "$c/object" "$object"
+	done
+	audit "$base"
+	want_fail 1
+}
+
+partial_clone_without_the_files_of_a_revision_is_a_git_failure() {
+	dropped_test
+	git -C "$r" config uploadpack.allowFilter true
+	git clone -q --no-local --filter=blob:none "$r" "$c/partial"
+	lost=$(git -C "$r" rev-parse "$base:listing/tests.txt")
+	r="$c/partial"
+	want_missing "$lost"
+	audit "$base"
+	want_git_failure_while_listing 'a partial clone' "$base"
+}
+
 passed=0
 failed=0
 skipped=0
+
 for name in \
 	invisible_mark_inside_a_suppression_hides_nothing \
 	comment_after_quoted_text_over_several_lines_is_reported \
@@ -2164,6 +2219,8 @@ for name in \
 	non_utf8_codeowners_is_rejected \
 	invalid_bytes_in_test_source_are_logged_as_replacement_characters \
 	git_failure_is_not_named_as_a_wrong_base \
+	missing_file_object_is_a_git_failure \
+	partial_clone_without_the_files_of_a_revision_is_a_git_failure \
 	clean_diff_passes \
 	declarations_are_one_per_finding_in_the_introducing_commit \
 	protected_paths_include_markdown_modes_and_both_sides_of_renames \
