@@ -60,16 +60,16 @@ Each finding has a kind. A file is a **test file** when a directory component of
 
 | kind | where | matches | example that is reported | example that is not |
 |---|---|---|---|---|
-| `allow` | `*.rs` | the word `allow` directly followed by optional spaces and `(`, not preceded by a letter, digit, `_`, `.` or `:` | `#[allow(clippy::unwrap_used)]`, `#![allow(dead_code)]`, `#[cfg_attr(test, allow(clippy::panic))]`, a line `    allow(clippy::panic, reason = "x")` inside a multi-line `cfg_attr` | `perms.allow(x)`, `Policy::allow(x)`, `allowed(x)` |
+| `allow` | `*.rs` | the word `allow` or `warn` directly followed by optional spaces and `(`, not preceded by a letter, digit, `_`, `.` or `:`. Also the word `automatically_derived` anywhere | `#[allow(clippy::unwrap_used)]`, `#![allow(dead_code)]`, `#[cfg_attr(test, allow(clippy::panic))]`, a line `    allow(clippy::panic, reason = "x")` inside a multi-line `cfg_attr`, `#![warn(warnings)]`, `#[automatically_derived]` | `perms.allow(x)`, `Policy::allow(x)`, `allowed(x)`, `warn!(x)` |
 | `expect` | `*.rs` | the same rule for the word `expect` | `#[expect(clippy::too_many_lines, reason = "x")]`, `#![expect(unused)]`, `#[cfg_attr(test, expect(dead_code))]` | `value.expect("msg")`, `Option::expect(v, "m")` |
 | `rustfmt-skip` | `*.rs` | `rustfmt::skip` or `rustfmt_skip` anywhere | `#[rustfmt::skip]`, `#![rustfmt::skip]`, `#[rustfmt::skip::macros(vec)]` | `skip_whitespace()` |
 | `mutants-skip` | `*.rs` | `mutants::skip` anywhere | `#[mutants::skip]`, `#[cfg_attr(test, mutants::skip)]` | |
-| `cfg-clippy` | `*.rs` | the word `clippy` inside balanced `cfg` or `cfg_attr` parentheses or the group after `cfg_select!` unless the next token is `::` | `#[cfg(not(clippy))]`, `#[cfg_attr(clippy, allow(x))]` (also `allow`) | `#[cfg(test)]`, `#[cfg_attr(test, allow(clippy::x))]` (only `allow`) |
+| `cfg-clippy` | `*.rs` | each word `clippy`, whatever stands around it, unless it starts a lint name in a list: `::`, one name, then `,` or `)` | `#[cfg(not(clippy))]`, `#[cfg_attr(clippy, allow(x))]` (also `allow`), `m!(not(clippy))`, `#[clippy::msrv = "1.0.0"]` | `#[cfg(test)]`, `#[deny(clippy::panic)]`, `#[cfg_attr(test, allow(clippy::x))]` (only `allow`) |
 | `lint-level` | any `Cargo.toml` | a new `allow` level or a lost `deny` or `forbid` in member or workspace lint tables, including inline `level` entries | added `unwrap_used = "allow"`, added `pedantic = { level = "allow", priority = -1 }`, removed `todo = "deny"` | added `todo = "deny"`, removed `x = "allow"` |
-| `shellcheck-directive` | shell files | a `#` that counts (see [below](#comments-outside-g8)) and is followed by `shellcheck` after optional spaces | `# shellcheck disable=SC2086`, `  #shellcheck source=pins.sh` | `printf '%s\n' "# shellcheck"` (the `#` follows a quote) |
+| `shellcheck-directive` | shell files | a `#` that counts (see [below](#comments-outside-g8)) and is followed by `shellcheck`, with no visible ASCII character between them | `# shellcheck disable=SC2086`, `  #shellcheck source=pins.sh` | `printf '%s\n' "# shellcheck"` (the `#` follows a quote) |
 | `shellcheck-rc` | any path | a changed path whose last component is `.shellcheckrc` or `shellcheckrc` | added `tests/.shellcheckrc` | |
 
-[Findings on unchanged lines](#findings-on-unchanged-lines) says when a suppression counts. Scan complete Rust attributes (inner and outer), including nested `cfg_attr`. Treat whitespace, line breaks and intervening comments as token separators. Whitespace is what rustc reads as whitespace (Unicode `Pattern_White_Space`), so U+0085, U+200E, U+200F, U+2028 and U+2029 separate tokens and hide nothing. Outside literals and comments, every other character beyond ASCII is part of a name, also a combining mark such as U+0301. A raw name counts as the plain one, because rustc and rustfmt obey `#[r#allow(x)]` and `#[rustfmt::r#skip]`. Match split names and punctuation such as `allow` followed on the next line by `(x)`, or `clippy :: x`. Report each suppression once, at its first token. One attribute can yield several kinds. Count newly ignored tests through the listing below.
+[Findings on unchanged lines](#findings-on-unchanged-lines) says when a suppression counts. In Rust these words count wherever they stand outside literals and comments, in an attribute or not. `warn` is among them because `warn(warnings)` undoes the gate's `-D warnings`, and `automatically_derived` because it silences lints such as `unused_variables`. Treat whitespace, line breaks and intervening comments as token separators. Whitespace is what rustc reads as whitespace (Unicode `Pattern_White_Space`), so U+0085, U+200E, U+200F, U+2028 and U+2029 separate tokens and hide nothing. Outside literals and comments, every other character beyond ASCII is part of a name, also a combining mark such as U+0301. A raw name counts as the plain one, because rustc and rustfmt obey `#[r#allow(x)]` and `#[rustfmt::r#skip]`. Match split names and punctuation such as `allow` followed on the next line by `(x)`, or `clippy :: x`. Report each suppression once, at its first token. One attribute can yield several kinds. Count newly ignored tests through the listing below.
 
 In a member's `[lints]` table only the key `workspace` may be a boolean. Cargo itself rejects `workspace = false` and a table under that key, so the audit need not. Support Cargo lint levels as quoted strings, inline tables and dotted or nested `level` keys. Compare old and new levels by lint, including deletions. The finding names the line that holds the lint's own key in its table, at P for a removed level and at C otherwise, wherever else the name appears. Reject unsupported lint syntax explicitly. Reviewers check macro expansion, generated code and other indirect changes outside these source forms.
 
@@ -100,7 +100,7 @@ A change of the file's mode alone counts as a change. A deleted file gives no fi
 The audit checks these file types, a closed list:
 - Rust (`*.rs`): recognise `//` or `/*` even when attached to a token, as in `x();//note` or `x/*note*/`. `///` and `//!` doc comments count as comments.
 - `#` files: shell (`*.sh` and every file under `.githooks/`), TOML (`*.toml`), YAML (`*.yml`, `*.yaml`), `justfile`, `.gitattributes`, `.gitignore` and `*.txt` under `.config/`. [CODEOWNERS](#codeowners-patterns) allows no comments, so it is not scanned for them. A `#` counts by the characters around it alone:
-  - in a shell file, when it is the first character of a line, or when the character directly before it is whitespace, one of `;`, `|`, `&`, `(`, `)`, `<` and `>`, or a backquote. So `true;#note` counts, and `a#b`, `${#list}`, `$#` and `"# shellcheck"` do not;
+  - in a shell file, unless the character directly before it on the line is a visible ASCII character (U+0021 to U+007E) other than `;`, `|`, `&`, `(`, `)`, `<`, `>` and a backquote. So it counts at the start of a line, in `true;#note`, and after a byte order mark or any other character beyond ASCII, because ShellCheck skips some of those. `a#b`, `${#list}`, `$#` and `"# shellcheck"` do not;
   - in every other `#` file, always.
 
   Quotes, here-documents, block scalars and recipes make no difference: a `#` that counts is a finding even in quoted text. A line gives at most one finding of each kind.
@@ -127,6 +127,7 @@ Every other comment is kind `comment`. Examples:
 | `# pinned 2026-12-01` | `.config/pins.txt` | `comment` |
 | `// SAFETY: ` and U+200E, or `// SAFETY: …` | `src/a.rs` | `comment` |
 | `echo "a # b"` | `scripts/a.sh` | `comment`, a false alarm to declare |
+| `echo é#note` | `scripts/a.sh` | `comment`, a false alarm to declare |
 | `x=" # EXTERNAL: https://example.com" # note` | `scripts/a.sh` | `comment` |
 | `name: "a # b"` or `color: "#fff"` | `.github/workflows/a.yml` | `comment`, a false alarm to declare |
 | `x := 'a'#note` | `justfile` | `comment` |
@@ -206,7 +207,7 @@ impl<'a> Review<'a> {
 }
 ```
 
-- `hits` picks the rules from the path and returns all comment and suppression findings that a commit gets for a changed file, in any order. `text` is the file at C and `added` holds the line numbers that the diff added. So it covers the rules for [unchanged lines](#findings-on-unchanged-lines) as well: for a Rust file `added` makes no difference. A suppression has the line number of its own word (`allow`, `expect`, `cfg`, `cfg_attr`, `rustfmt`, `rustfmt_skip`, `mutants`), and a comment that of its first line. An unchecked file type gives no hits. Only `lint-level`, which compares two versions, is not covered.
+- `hits` picks the rules from the path and returns all comment and suppression findings that a commit gets for a changed file, in any order. `text` is the file at C and `added` holds the line numbers that the diff added. So it covers the rules for [unchanged lines](#findings-on-unchanged-lines) as well: for a Rust file `added` makes no difference. A suppression has the line number of its own word (`allow`, `warn`, `automatically_derived`, `expect`, `clippy`, `rustfmt`, `rustfmt_skip`, `mutants`), and a comment that of its first line. An unchecked file type gives no hits. Only `lint-level`, which compares two versions, is not covered.
 - `lint_levels` maps `member.GROUP.NAME` and `workspace.GROUP.NAME` to the level. It fails on unsupported lint syntax and unknown levels.
 - `Finding` derives `Debug`, `Eq`, `PartialEq`, `Ord` and `PartialOrd`. A finding without a line has `line: 0`. `pair` is set only for `test-ignored` and `test-removed`, whose `path` is the declared path or empty.
 - `adrs` holds the valid `ADR-NNNN` tokens. `report` adds one finding and uses up at most one matching declaration. `path` adds the findings that depend on the path alone, where `status` is Git's `A`, `M`, `D` or `T`. `tests` adds the findings of the two listings, where `paths` maps each changed path to its status.
@@ -299,6 +300,17 @@ impl<'a> Review<'a> {
 | `a.yml` | `k:⏎  \|⏎  x: "one⏎# note⏎y: "two"` | `comment` on line 4 |
 | `a.yml` | `k: {a: "x⏎  y", b: c - "d⏎  # note⏎  , e: "f"}` | `comment` on line 3 |
 | `a.rs` | `m!('ér"\"");⏎#[allow(dead_code)]⏎fn f() {}`, with `é` as `e` and U+0301 | `allow` on line 2, a control |
+| `a.sh` | U+FEFF, then `# shellcheck disable=all` | directive on line 1 |
+| `a.sh` | U+200B, then `# shellcheck disable=all` | directive on line 1 |
+| `a.sh` | `#`, U+200B, then `shellcheck disable=all` | directive on line 1. It was a `comment` |
+| `a.sh` | `echo a#b "${#list}" "$#" '# shellcheck'` | none, a control |
+| `a.rs` | `use std::cfg_select as pick;⏎pick! { clippy => {} _ => {} }` | `cfg-clippy` on line 2 |
+| `a.rs` | `m!(not(clippy));` | `cfg-clippy` on line 1 |
+| `a.rs` | `#[cfg(any(⏎clippy, not(clippy)))]` | two `cfg-clippy` on line 2. It was one on line 1 |
+| `a.rs` | `#[clippy::cognitive_complexity = "9999"]⏎#![clippy::msrv = "1.0.0"]⏎#[cfg_attr(all(), clippy::msrv = "1.0.0")]` | `cfg-clippy` on lines 1, 2 and 3 |
+| `a.rs` | `#[deny(clippy::panic, clippy::todo)]⏎fn f() { g("clippy"); }` | none, a control |
+| `a.rs` | `#![warn(warnings)]⏎#[automatically_derived]⏎impl Drop for S { fn drop(&mut self) {} }` | `allow` on lines 1 and 2 |
+| `a.rs` | `log.warn(x); log::warn(x); warn!(x); warned(x);` | none, a control |
 
 - These Rust inputs change only the lines named here. Each is a case for the whole command, and each reports `allow`:
   - `let P { a } = two();` is added between `#[allow(unused_variables)]` and `let P { a } = one();`
