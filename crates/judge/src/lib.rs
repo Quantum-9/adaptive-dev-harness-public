@@ -1,5 +1,4 @@
 pub mod audit;
-mod cover;
 pub mod events;
 mod hash;
 pub mod history;
