@@ -829,6 +829,24 @@ fn rust_safety_note_without_text_after_it_is_reported() -> Result<()> {
 }
 
 #[test]
+fn rust_safety_note_without_an_ascii_letter_or_digit_is_reported() -> Result<()> {
+    for reason in ["\u{200e}", "\u{2026}", "-", "\u{e9}", "\u{661}"] {
+        check_rust(&format!("// SAFETY: {reason}\n"), &[(1, "comment")])?;
+        check_rust(&format!("/* SAFETY: {reason} */\n"), &[(1, "comment")])?;
+    }
+    Ok(())
+}
+
+#[test]
+fn rust_safety_note_with_an_ascii_letter_or_digit_is_not_reported() -> Result<()> {
+    for reason in ["a", "Z", "7", "\u{2026} x", "\u{200e}0"] {
+        check_rust(&format!("// SAFETY: {reason}\n"), &[])?;
+        check_rust(&format!("/* SAFETY: {reason} */\n"), &[])?;
+    }
+    Ok(())
+}
+
+#[test]
 fn safety_exemption_is_for_rust_files_only() -> Result<()> {
     check(
         "scripts/a.sh",
