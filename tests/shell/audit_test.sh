@@ -677,13 +677,15 @@ safety_and_external_comments_are_not_reported() {
 	want comment .githooks/post-merge 2 undeclared
 	fresh
 	put src/n.rs '// SAFETY: ' 'fn n() {}'
+	put src/o.rs '// SAFETY: …' 'fn o() {}'
 	put bin/b.sh '#!/bin/sh' true
 	put bin/c.sh '# EXTERNAL: http://example.com/x plain http' true
 	put .config/pins.txt '# pinned 2026-12-01'
 	commit 'Near misses' 'Why: comment near misses'
 	audit "$base"
-	want_fail 5
+	want_fail 6
 	want comment src/n.rs 1 undeclared
+	want comment src/o.rs 1 undeclared
 	want comment bin/b.sh 1 undeclared
 	want comment bin/c.sh 1 undeclared
 	want comment .config/pins.txt 1 undeclared
