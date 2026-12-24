@@ -161,8 +161,7 @@ pub struct Transition<'a> {
 impl Transition<'_> {
     #[must_use]
     pub(crate) fn existing(&self, pair: &str) -> bool {
-        let prior = previous(self.names, pair);
-        self.old.compiled.contains_key(prior) && self.old.runnable.contains(prior)
+        self.old.runnable.contains(previous(self.names, pair))
     }
 
     pub fn classify(
