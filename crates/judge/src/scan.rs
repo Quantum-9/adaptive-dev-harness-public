@@ -1,56 +1,30 @@
 use crate::{
-    Result,
-    cover::{self, group},
-    hash,
+    Result, hash,
     history::{blob, patch},
 };
 use std::collections::{BTreeMap, BTreeSet};
-use std::ops::Range;
 use toml::de::DeTable;
 
 pub type Hits = Vec<(usize, &'static str)>;
 pub(crate) type SourceHits = Vec<(usize, &'static str, String)>;
-type Spans<'a> = Vec<(usize, usize, &'static str, Place<'a>, Extent<'a>)>;
 
-#[derive(Clone, Default, Eq, Ord, PartialEq, PartialOrd)]
-struct Place<'a> {
-    column: usize,
-    tokens: Vec<&'a str>,
-    head: Vec<&'a str>,
-    conditions: Vec<&'a str>,
-}
-
-#[derive(Default)]
-struct Extent<'a> {
-    item: Vec<&'a str>,
-    copies: usize,
-}
-
-fn hunk_range(field: Option<&str>, sign: char) -> Result<Range<usize>> {
-    let range = field.and_then(|s| s.strip_prefix(sign)).ok_or("bad hunk")?;
-    let (first, len) = range.split_once(',').unwrap_or((range, "1"));
-    let len = len.parse::<usize>()?;
-    let start = first.parse::<usize>()? + usize::from(len == 0);
-    Ok(start..start.checked_add(len).ok_or("invalid hunk length")?)
-}
-
-fn changed_lines(
-    p: &str,
-    c: &str,
-    path: &str,
-) -> Result<(BTreeSet<usize>, BTreeMap<usize, usize>)> {
+fn added_lines(p: &str, c: &str, path: &str) -> Result<BTreeSet<usize>> {
     let bytes = patch(&["-U0"], p, c, &format!(":(literal){path}"))?;
     let diff = String::from_utf8_lossy(&bytes);
     let mut added = BTreeSet::new();
-    let mut unchanged_from = BTreeMap::from([(1, 1)]);
     for hunk in diff.lines().filter(|s| s.starts_with("@@ ")) {
-        let mut fields = hunk.split_whitespace().skip(1);
-        let old = hunk_range(fields.next(), '-')?;
-        let new = hunk_range(fields.next(), '+')?;
-        unchanged_from.insert(new.end, old.end);
-        added.extend(new);
+        let range = hunk.split_whitespace().nth(2);
+        let range = range.and_then(|s| s.strip_prefix('+')).ok_or("bad hunk")?;
+        let (first, len) = range.split_once(',').unwrap_or((range, "1"));
+        let first = first.parse::<usize>()?;
+        added.extend(
+            first
+                ..first
+                    .checked_add(len.parse()?)
+                    .ok_or("invalid hunk length")?,
+        );
     }
-    Ok((added, unchanged_from))
+    Ok(added)
 }
 
 fn lint_lines(manifest: &str) -> Result<BTreeMap<String, (String, usize)>> {
@@ -160,11 +134,9 @@ fn raw_or_plain_name_len(s: &str) -> usize {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct Token<'a> {
-    pub(crate) text: &'a str,
+struct Token<'a> {
+    text: &'a str,
     line: usize,
-    column: usize,
 }
 
 fn literal_len(s: &str) -> Option<usize> {
@@ -252,120 +224,69 @@ fn split_token(s: &str) -> Result<(&str, &str)> {
         .ok_or("invalid token boundary")?)
 }
 
-fn suppression(tokens: &[Token], prev: &str) -> Option<(&'static str, usize)> {
-    let word = tokens.first()?;
-    let rest = tokens.get(1..)?;
-    let next = rest.first().map(|t| t.text);
-    let call = || group(rest, "(", ")");
-    let kind =
-        match word.text {
-            "allow" | "expect" if next == Some("(") && !matches!(prev, "." | ":" | "::") => {
-                return Some((
-                    if word.text == "allow" {
-                        "allow"
-                    } else {
-                        "expect"
-                    },
-                    call().len() + 1,
-                ));
-            }
-            "cfg" | "cfg_attr" if next == Some("(") => {
-                let body = call();
-                if body.iter().enumerate().any(|(i, t)| {
-                    t.text == "clippy" && body.get(i + 1).is_none_or(|n| n.text != "::")
-                }) {
-                    return Some(("cfg-clippy", body.len() + 1));
-                }
-                return None;
-            }
-            "rustfmt_skip" => return Some(("rustfmt-skip", 1)),
-            "rustfmt" => "rustfmt-skip",
-            "mutants" => "mutants-skip",
-            _ => return None,
-        };
-    (next == Some("::") && rest.get(1)?.text == "skip").then_some((kind, 3))
+fn names_clippy(rest: &[Token]) -> bool {
+    let mut depth = 0;
+    let end = rest.iter().position(|t| {
+        depth += i32::from(t.text == "(") - i32::from(t.text == ")");
+        depth == 0
+    });
+    let group = rest.get(..end.unwrap_or(rest.len())).unwrap_or_default();
+    group
+        .iter()
+        .enumerate()
+        .any(|(i, t)| t.text == "clippy" && group.get(i + 1).is_none_or(|next| next.text != "::"))
 }
 
-fn suppressions<'a>(tokens: &[Token<'a>], hits: &mut Spans<'a>) {
-    let texts = |range: Range<usize>| -> Vec<&'a str> {
-        let tokens = tokens.get(range).unwrap_or_default();
-        tokens.iter().map(|t| t.text).collect()
-    };
-    let runs = cover::runs(tokens);
-    let mut prev = "";
-    for (i, token) in tokens.iter().enumerate() {
-        let found = suppression(tokens.get(i..).unwrap_or_default(), prev);
-        prev = token.text;
-        let Some((kind, len)) = found else { continue };
-        let own = runs.iter().find_map(|run| {
-            let scope = run.attributes.iter().find(|range| range.contains(&i))?;
-            Some((scope.clone(), run))
-        });
-        let (scope, head, reach) = own.map_or((i..i + len, 0..0, 0..0), |(scope, run)| {
-            (scope, run.head.clone(), run.reach.clone())
-        });
-        let line = |index: usize| tokens.get(index).map_or(token.line, |t| t.line);
-        let item = texts(head.start..reach.end);
-        let head = texts(head);
-        let copies = tokens
-            .windows(head.len().max(1))
-            .filter(|w| w.iter().map(|t| t.text).eq(head.iter().copied()))
-            .count();
-        let place = Place {
-            column: token.column,
-            tokens: texts(scope),
-            head,
-            conditions: cover::conditions(tokens, &runs, i),
-        };
-        let end = line(i + len - 1);
-        hits.push((token.line, end, kind, place, Extent { item, copies }));
+fn suppression(tokens: &[Token], prev: &str) -> Option<&'static str> {
+    let (word, rest) = tokens.split_first()?;
+    let next = rest.first().map(|t| t.text);
+    let call = next == Some("(");
+    let lint = call && !matches!(prev, "." | ":" | "::");
+    let skip = next == Some("::") && rest.get(1).is_some_and(|t| t.text == "skip");
+    match word.text {
+        "allow" if lint => Some("allow"),
+        "expect" if lint => Some("expect"),
+        "cfg" | "cfg_attr" if call && names_clippy(rest) => Some("cfg-clippy"),
+        "rustfmt_skip" => Some("rustfmt-skip"),
+        "rustfmt" if skip => Some("rustfmt-skip"),
+        "mutants" if skip => Some("mutants-skip"),
+        _ => None,
     }
 }
 
-fn rust_hits(text: &str) -> Result<Spans<'_>> {
-    let mut hits = Spans::new();
+fn rust_hits(text: &str) -> Result<Hits> {
+    let mut hits = Hits::new();
     let mut tokens = Vec::new();
     let mut line = 1;
-    let mut column = 0;
     let mut tail = text.strip_prefix('\u{FEFF}').unwrap_or(text);
     if let Some(rest) = tail.strip_prefix("#!")
         && !opens_attribute(rest)?
     {
-        hits.push((1, 1, "comment", Place::default(), Extent::default()));
+        hits.push((1, "comment"));
         tail = tail.trim_start_matches(|c| c != '\n');
     }
     while !tail.is_empty() {
         let (word, rest) = split_token(tail)?;
         if let Some(body) = word.strip_prefix("//").or_else(|| word.strip_prefix("/*")) {
             let first = body.lines().next().unwrap_or_default();
-            if let Some(kind) = comment(first, true, false) {
-                hits.push((line, line, kind, Place::default(), Extent::default()));
-            }
+            hits.extend(comment(first, true, false).map(|kind| (line, kind)));
         } else if !word.chars().all(blank) {
             let raw = word.strip_prefix("r#").filter(|s| name_len(s) > 0);
             tokens.push(Token {
                 text: raw.unwrap_or(word),
                 line,
-                column,
             });
         }
         line += word.matches('\n').count();
-        column = word
-            .rfind('\n')
-            .map_or(column + word.len(), |i| word.len() - i - 1);
         tail = rest;
     }
-    suppressions(&tokens, &mut hits);
+    let mut prev = "";
+    for (i, token) in tokens.iter().enumerate() {
+        let found = suppression(tokens.get(i..).unwrap_or_default(), prev);
+        hits.extend(found.map(|kind| (token.line, kind)));
+        prev = token.text;
+    }
     Ok(hits)
-}
-
-fn hash_hits(text: &str, hook: bool, syntax: hash::Syntax) -> Spans<'_> {
-    let exempt = hook && text.lines().next() == Some("#!/bin/sh");
-    hash::hits(text, syntax)
-        .into_iter()
-        .filter(|(line, _)| !(exempt && *line == 1))
-        .map(|(line, kind)| (line, line, kind, Place::default(), Extent::default()))
-        .collect()
 }
 
 enum Syntax {
@@ -394,20 +315,19 @@ fn syntax(path: &str) -> Option<Syntax> {
     })
 }
 
-fn spans<'a>(path: &str, text: &'a str) -> Result<Spans<'a>> {
-    match syntax(path) {
-        None => Ok(Spans::new()),
-        Some(Syntax::Rust) => rust_hits(text),
-        Some(Syntax::Hash(syntax)) => Ok(hash_hits(text, path.starts_with(".githooks/"), syntax)),
-    }
-}
-
 pub fn hits(path: &str, text: &str, added: &BTreeSet<usize>) -> Result<Hits> {
-    Ok(spans(path, text)?
+    let syntax = match syntax(path) {
+        None => return Ok(Hits::new()),
+        Some(Syntax::Rust) => return rust_hits(text),
+        Some(Syntax::Hash(syntax)) => syntax,
+    };
+    let exempt = path.starts_with(".githooks/") && text.lines().next() == Some("#!/bin/sh");
+    let (mut counted, older): (Hits, Hits) = hash::hits(text, syntax)
         .into_iter()
-        .filter(|(line, end, ..)| added.range(line..=end).next().is_some())
-        .map(|(line, _, kind, ..)| (line, kind))
-        .collect())
+        .filter(|(line, _)| !(exempt && *line == 1))
+        .partition(|(line, kind)| *kind != "comment" || added.contains(line));
+    counted.extend(older.first());
+    Ok(counted)
 }
 
 fn text_of(sha: &str, path: &str) -> Result<String> {
@@ -419,31 +339,12 @@ pub(crate) fn content(parent: &str, sha: &str, path: &str, status: &str) -> Resu
     if syntax(path).is_none() {
         return Ok(sourced);
     }
-    let (added, unchanged_from) = changed_lines(parent, sha, path)?;
     let text = if status == "D" {
         String::new()
     } else {
         text_of(sha, path)?
     };
-    let (mut counted, unchanged): (Spans, Spans) = spans(path, &text)?
-        .into_iter()
-        .partition(|(line, end, ..)| added.range(line..=end).next().is_some());
-    if !unchanged.is_empty() {
-        let parent_text = text_of(parent, path)?;
-        let before: BTreeMap<_, _> = spans(path, &parent_text)?
-            .into_iter()
-            .map(|(line, _, kind, place, extent)| ((line, kind, place), extent))
-            .collect();
-        let paired = |line: usize| {
-            let (new, old) = unchanged_from.range(..=line).next_back()?;
-            (!added.contains(&line)).then_some(old + (line - new))
-        };
-        counted.extend(unchanged.into_iter().filter(|(line, _, kind, place, now)| {
-            let was = paired(*line).and_then(|old| before.get(&(old, *kind, place.clone())));
-            was.is_none_or(|was| now.copies.max(was.copies) > 1 && now.item != was.item)
-        }));
-    }
-    for (line, _, kind, ..) in counted {
+    for (line, kind) in hits(path, &text, &added_lines(parent, sha, path)?)? {
         let source = text.lines().nth(line - 1).ok_or("missing finding line")?;
         sourced.push((line, kind, source.to_owned()));
     }
