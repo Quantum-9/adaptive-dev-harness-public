@@ -36,7 +36,7 @@ Build the Judge under supervision, then the smallest walking skeleton. A previou
 | --- | --- |
 | M0 | CLI, one fresh worker in an isolated worktree, headless adapters for Claude Code and Codex, controller-run tests and gate, SQLite records, process supervision, timeouts, structured logs and recovery. No auto-merge, routing budget or provisioning of machines or accounts. Each Engine has one exact pinned version. |
 | M1 | Enforce role isolation for users, reverify M0, protect secrets and untrusted inputs, and exercise integrity checking and restore. |
-| M2 | Inventory-aware routing, budgets, additional native adapters, the generic ACP adapter, Engines that the user adds ([not confirmed yet](#engines-in-m0-and-m2-2026-12-21)), replay controls, management of version pins, and compatibility canaries. |
+| M2 | Inventory-aware routing, budgets, additional native adapters, the generic ACP adapter, Engines that the user adds, replay controls, management of version pins, and compatibility canaries. |
 | M3 | Parallel task DAG, tracer-to-wide delivery, merge queue and performance regression checks. |
 | M4 | First representative working Product and guarded Product optimization. |
 | M5 | Harness improvement against benchmarks, anomaly controls, backlog and feature flags. |
@@ -108,9 +108,9 @@ Decision A: separate disposable sandboxes for Testers and implementers while bui
 The owner decided:
 
 - M0 has two real adapters, Claude Code and Codex. This supersedes the round 40 plan that names Claude Code only, and every later note that defers the Claude adapter to M2 or M3.
-- Automatic routing stays in M2. _Not confirmed by the owner yet:_ the user picks the Engine for each run.
-- The generic ACP adapter moves from M6 to M2. OpenCode and Antigravity also come in M2. _Not confirmed by the owner yet:_ Engines that the user adds come in M2 too. This supersedes the M6 plan for that part. ACP clients that drive the Harness, such as T3 and Zed, stay in M6.
-- _Not confirmed by the owner yet:_ a real agent runs only in a throwaway sandbox, and CI uses recorded or fake output and never a login.
+- Automatic routing stays in M2. The user picks the Engine for each run.
+- The generic ACP adapter moves from M6 to M2. OpenCode and Antigravity also come in M2. Engines that the user adds come in M2 too. This supersedes the M6 plan for that part. ACP clients that drive the Harness, such as T3 and Zed, stay in M6.
+- A real agent runs only in a throwaway sandbox, and CI uses recorded or fake output and never a login.
 
 [ADR-0020](../adr/0020-engine-adapters.md) holds the interface and what M2 still has to decide about it.
 
