@@ -1,7 +1,7 @@
 # 27. Let only the Harness create user namespaces on Ubuntu
 
 Date: 2026-12-22
-Status: Accepted. The owner approved the approach on 2026-12-22, and an independent reviewer has confirmed the cause on the hosted runner. Whether `bwrap` replaces the profile is open
+Status: Superseded on 2026-12-23 by [ADR-0031](0031-system-bubblewrap-is-the-linux-sandbox.md) System bubblewrap is the Linux sandbox. Accepted by the owner on 2026-12-22, never built
 Extends: ADR-0002 The second supervised Judge session
 
 ## Context
