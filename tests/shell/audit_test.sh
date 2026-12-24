@@ -1241,77 +1241,119 @@ deleting_an_identical_suppression_does_not_hide_a_new_one() {
 	want_only src/below.rs "$head" undeclared allow:2
 }
 
-comments_before() {
-	put "$1" "${2}a$3" '# one' "${2}b$3" "${2}c$3" '# two' "${2}d$3" ${4:+"$4"}
+marked_rust() {
+	put src/marks.rs "$@"
 }
 
-comments_after() {
-	put "$1" "${2}n$3" "${2}a$3" '# one' "${2}m$3" '# new' "${2}o$3" "${2}b$3" '# two' "${2}d$3" ${4:+"$4"}
+edit_marked_rust() {
+	case $1 in
+	body) marked_rust '#[allow(dead_code)]' 'fn a() {' 'one();' 'two();' '}' '#[expect(unused)]' '#[rustfmt::skip]' '#[mutants::skip]' '#[cfg(not(clippy))]' 'fn b() {}' '// note' 'fn c() {}' ;;
+	above) marked_rust '' '#[allow(dead_code)]' 'fn a() {' 'one();' '}' '#[expect(unused)]' '#[rustfmt::skip]' '#[mutants::skip]' '#[cfg(not(clippy))]' 'fn b() {}' '// note' 'fn c() {}' ;;
+	end) marked_rust '#[allow(dead_code)]' 'fn a() {' 'one();' '}' '#[expect(unused)]' '#[rustfmt::skip]' '#[mutants::skip]' '#[cfg(not(clippy))]' 'fn b() {}' '// note' 'fn c() {}' 'fn d() {}' ;;
+	deleted) marked_rust '#[allow(dead_code)]' 'fn a() {' '}' '#[expect(unused)]' '#[rustfmt::skip]' '#[mutants::skip]' '#[cfg(not(clippy))]' 'fn b() {}' '// note' 'fn c() {}' ;;
+	mode)
+		chmod +x "$r/src/marks.rs"
+		git -C "$r" update-index --chmod=+x src/marks.rs
+		;;
+	esac
 }
 
-each_comment_file() {
-	"$1" cfg/m.toml '' ' = 1'
-	"$1" ci/m.yml '' ': 1'
-	"$1" ci/m.yaml '' ': 1'
-	"$1" justfile '' ' := "1"'
-	"$1" .gitattributes '*.' ' text'
-	"$1" .gitignore /ignored- '' /target
-	"$1" .config/m.txt 'tool-' ' 1'
-}
-
-moved_lines_are_not_reported_again() {
-	fresh
-	put src/m.rs 'fn h0() {}' '#[allow(dead_code)]' '#[expect(unused)]' 'fn h1() {}' '// before delete' 'fn gone_a() {}' 'fn gone_b() {}' '#[rustfmt::skip]' 'fn h2() {}' '#[cfg_attr(any(), mutants::skip)]' 'fn old_one() {}' '/* after grow */' 'fn h3() {}' '#[cfg(not(clippy))]' 'fn old_a() {}' 'fn old_b() {}' 'fn old_c() {}' '#[allow(unused)]' 'fn h4() {}'
-	put lib/m.sh 'echo h0' '# shellcheck disable=SC2086' '# keep one' 'echo h1' '# keep two' 'echo gone_a' 'echo gone_b' '# shellcheck disable=SC2034' 'echo h2' '# shellcheck disable=SC2154' 'echo old_one' '# keep three' 'echo h3' '# keep four' 'echo old_a' 'echo old_b' 'echo old_c' '# shellcheck disable=SC2155' 'echo h4'
-	put .githooks/pre-commit '#!/bin/sh' '# shellcheck disable=SC2086' 'echo one' '# hook note' 'echo two'
-	each_comment_file comments_before
-	seed
-	put src/m.rs 'fn h0() {}' 'fn add_a() {}' 'fn add_b() {}' '// added note' '#[allow(dead_code)]' '#[expect(unused)]' 'fn h1() {}' '// before delete' '#[rustfmt::skip]' 'fn h2() {}' '#[cfg_attr(any(), mutants::skip)]' 'fn new_a() {}' '#[expect(dead_code)]' 'fn new_b() {}' '/* after grow */' 'fn h3() {}' '#[cfg(not(clippy))]' 'fn new_c() {}' '#[allow(unused)]' 'fn h4() {}'
-	put lib/m.sh 'echo h0' '# shellcheck disable=SC2086' 'echo add_a' '# added note' 'echo add_b' '# keep one' 'echo h1' '# keep two' '# shellcheck disable=SC2034' 'echo h2' '# shellcheck disable=SC2154' 'echo new_a' '# shellcheck disable=SC2016' 'echo new_b' '# keep three' 'echo h3' '# keep four' 'echo new_c' '# shellcheck disable=SC2155' 'echo h4'
-	put .githooks/pre-commit '#!/bin/sh' 'echo add' '# shellcheck disable=SC2086' 'echo one' 'echo three' '# hook added' 'echo four' '# hook note' 'echo two'
-	each_comment_file comments_after
-	commit 'Move findings' 'Why: lines move'
-	audit "$base"
-	want_fail 16
-	want_only src/m.rs "$head" undeclared comment:4 mutants-skip:11 expect:13 cfg-clippy:17
-	want_only lib/m.sh "$head" undeclared comment:4 shellcheck-directive:13
-	want_only .githooks/pre-commit "$head" undeclared comment:6 shadow-config
-	for path in cfg/m.toml ci/m.yml ci/m.yaml justfile .gitattributes .gitignore; do
-		want_only "$path" "$head" undeclared comment:5
+any_edit_of_a_rust_file_reports_each_of_its_suppressions() {
+	for edit in body above end deleted mode; do
+		fresh
+		marked_rust '#[allow(dead_code)]' 'fn a() {' 'one();' '}' '#[expect(unused)]' '#[rustfmt::skip]' '#[mutants::skip]' '#[cfg(not(clippy))]' 'fn b() {}' '// note' 'fn c() {}'
+		seed
+		edit_marked_rust "$edit"
+		reports_after 6
+		case $edit in
+		body) set -- allow:1 expect:6 rustfmt-skip:7 mutants-skip:8 cfg-clippy:9 comment:11 ;;
+		above) set -- allow:2 expect:6 rustfmt-skip:7 mutants-skip:8 cfg-clippy:9 comment:11 ;;
+		deleted) set -- allow:1 expect:4 rustfmt-skip:5 mutants-skip:6 cfg-clippy:7 comment:9 ;;
+		*) set -- allow:1 expect:5 rustfmt-skip:6 mutants-skip:7 cfg-clippy:8 comment:10 ;;
+		esac
+		want_only src/marks.rs "$head" undeclared "$@"
 	done
-	want_only .config/m.txt "$head" undeclared comment:5 shadow-config
 }
 
-suppression_already_active_at_the_parent_is_not_reported_again() {
+two_suppressions_need_two_declarations_after_an_edit_elsewhere() {
 	fresh
-	put src/k.rs '#[allow(unused)]' 'fn a() {}' 'fn b() {}' '#[expect(dead_code)]' 'fn c() {}'
-	put lib/k.sh '# shellcheck disable=SC2086' 'echo a' 'echo b' '# shellcheck disable=SC2034' 'echo c'
+	put src/two.rs '#[allow(x)]' 'fn a() {}' '#[allow(x)]' 'fn b() {}'
 	seed
-	put src/k.rs '#[allow(unused)]' 'fn a() {}' '/*' 'fn b() {}' '*/' '#[expect(dead_code)]' 'fn c() {}'
-	put lib/k.sh '# shellcheck disable=SC2086' 'echo a' ": <<'X'" 'echo b' X '# shellcheck disable=SC2034' 'echo c'
-	commit 'Comment out b' 'Why: comment around other lines'
-	added=$head
-	put src/k.rs '#[allow(unused)]' 'fn a() {}' 'fn b() {}' '#[expect(dead_code)]' 'fn c() {}'
-	put lib/k.sh '# shellcheck disable=SC2086' 'echo a' 'echo b' '# shellcheck disable=SC2034' 'echo c'
-	commit 'Restore b' 'Why: comment removed'
-	put src/k.rs '#[allow(unused)]' 'fn a() {}' 'pub const S: &str = "' 'fn b() {}' '";' '#[expect(dead_code)]' 'fn c() {}'
-	put lib/k.sh '# shellcheck disable=SC2086' 'echo a' "x='" 'echo b' "'" '# shellcheck disable=SC2034' 'echo c'
-	commit 'Quote b' 'Why: string around other lines'
-	put src/k.rs '#[allow(unused)]' 'fn a() {}' 'fn b() {}' '#[expect(dead_code)]' 'fn c() {}'
-	put lib/k.sh '# shellcheck disable=SC2086' 'echo a' 'echo b' '# shellcheck disable=SC2034' 'echo c'
-	commit 'Unquote b' 'Why: string removed'
+	put src/two.rs '#[allow(x)]' 'fn a() {}' '#[allow(x)]' 'fn b() {}' ''
+	commit 'Add a blank line' 'Audit: allow src/two.rs — first' 'Why: one declaration'
 	audit "$base"
 	want_fail 1
-	want_only src/k.rs "$added" undeclared comment:3
-	want_only lib/k.sh "$head" undeclared
+	want_n 1 allow src/two.rs 1
+	want_n 1 allow src/two.rs 3
+	want_n 1 allow src/two.rs declared
+	want_n 1 allow src/two.rs undeclared
+	git -C "$r" reset -q --soft HEAD~1
+	commit 'Add a blank line' 'Audit: allow src/two.rs — first' 'Audit: allow src/two.rs — second' 'Why: two declarations'
+	audit "$base"
+	want_pass
+	want_only src/two.rs "$head" declared allow:1 allow:3
+}
+
+older_marks() {
+	put lib/o.sh 'set -eu' '# one' true '# two' '# shellcheck disable=SC2086' true '# shellcheck disable=SC2034' "echo $1"
+	put justfile 'x := "1"' '# one' 'y := "1"' '# two' "z := \"$1\""
+	put cfg/o.toml 'x = 1' '# one' 'y = 1' '# two' "z = $1"
+	put ci/o.yml 'x: 1' '# one' 'y: 1' '# two' "z: $1"
+}
+
+older_marks_of_a_hash_file_give_one_finding_per_kind() {
 	fresh
-	put src/w.rs 'fn a() {}' '#[allow(unused)]' 'fn b() {}'
+	older_marks 1
 	seed
-	put src/w.rs 'fn a() {}' '/*' '#[allow(unused)]' '*/' 'fn b() {}'
-	commit 'Comment out the allow' 'Why: suppression becomes inactive'
+	older_marks 2
+	reports_after 6
+	want_only lib/o.sh "$head" undeclared comment:2 shellcheck-directive:5 shellcheck-directive:7
+	for path in justfile cfg/o.toml ci/o.yml; do
+		want_only "$path" "$head" undeclared comment:2
+	done
+	git -C "$r" reset -q --soft HEAD~1
+	commit 'Change other lines' 'Audit: comment lib/o.sh — older' 'Audit: comment justfile — older' 'Audit: comment cfg/o.toml — older' 'Audit: comment ci/o.yml — older' 'Audit: shellcheck-directive lib/o.sh — older' 'Why: one directive is not declared'
 	audit "$base"
 	want_fail 1
-	want_only src/w.rs "$head" undeclared comment:2
+	want_n 1 lib/o.sh shellcheck-directive declared
+	want_n 1 lib/o.sh shellcheck-directive undeclared
+	want_n 1 lib/o.sh comment declared
+	git -C "$r" reset -q --soft HEAD~1
+	commit 'Change other lines' 'Audit: comment lib/o.sh — older' 'Audit: comment justfile — older' 'Audit: comment cfg/o.toml — older' 'Audit: comment ci/o.yml — older' 'Audit: shellcheck-directive lib/o.sh — older' 'Audit: shellcheck-directive lib/o.sh — older' 'Why: all declared'
+	audit "$base"
+	want_pass
+}
+
+unchanged_file_is_not_reported_again() {
+	fresh
+	put src/kept.rs '#[allow(x)]' 'fn a() {}'
+	put lib/kept.sh true '# one'
+	seed
+	put src/other.rs 'fn b() {}'
+	commit 'Add another file' 'Why: the marked files stay as they are'
+	audit "$base"
+	want_pass
+	want_only src/kept.rs "$head" undeclared
+	want_only lib/kept.sh "$head" undeclared
+}
+
+added_mark_is_reported_beside_older_ones() {
+	fresh
+	put lib/o.sh true '# one' true '# two'
+	seed
+	put lib/o.sh true '# one' true '# two' '# new'
+	commit 'Add a comment' 'Audit: comment lib/o.sh — older' 'Why: the new line is not declared'
+	audit "$base"
+	want_fail 1
+	want_n 1 comment lib/o.sh 2
+	want_n 1 comment lib/o.sh 5
+	want_n 1 comment lib/o.sh declared
+	want_n 1 comment lib/o.sh undeclared
+	git -C "$r" reset -q --soft HEAD~1
+	commit 'Add a comment' 'Audit: comment lib/o.sh — older' 'Audit: comment lib/o.sh — new' 'Why: both declared'
+	audit "$base"
+	want_pass
+	want_only lib/o.sh "$head" declared comment:2 comment:5
 }
 
 reports_after() {
@@ -1389,23 +1431,6 @@ adding_a_name_to_a_rustfmt_skip_list_is_reported() {
 	reports_after 2
 	want_only src/list.rs "$head" undeclared rustfmt-skip:1
 	want_only src/wrapped.rs "$head" undeclared rustfmt-skip:3
-}
-
-deleting_a_comment_inside_an_allow_is_not_reported() {
-	fresh
-	put src/row.rs '#![allow(' '    dead_code,' '    /* EXTERNAL: https://example.com/x */' ')]'
-	put src/around.rs '#[cfg_attr(' '    // EXTERNAL: https://example.com/x' '    all(),' '    /* EXTERNAL: https://example.com/y' '    */' '    allow(dead_code)' '    // EXTERNAL: https://example.com/z' ')]' 'fn f() {}'
-	put src/head.rs '#[' '// EXTERNAL: https://example.com/x' 'expect(dead_code)' ']' 'fn f() {}'
-	seed
-	put src/row.rs '#![allow(' '    dead_code,' ')]'
-	put src/around.rs '#[cfg_attr(' '    all(),' '    allow(dead_code)' ')]' 'fn f() {}'
-	put src/head.rs '#[' 'expect(dead_code)' ']' 'fn f() {}'
-	commit 'Delete comments' 'Why: comments removed'
-	audit "$base"
-	want_pass
-	for path in src/row.rs src/around.rs src/head.rs; do
-		want_only "$path" "$head" undeclared
-	done
 }
 
 finding_of_another_kind_on_the_paired_line_hides_nothing() {
@@ -1514,22 +1539,22 @@ ignore_submodule() {
 hunks_and_a_submodule() {
 	fresh
 	"$@"
-	put src/hunk.rs 'fn a() {}' '#[allow(dead_code)]' 'fn b() {}'
-	put src/algo.rs '#[allow(dead_code)] fn u() {}' 'const _: () = ();' 'const _: () = ();' 'const _: () = ();'
+	put lib/hunk.sh '# top' true 'echo a' '# keep' 'echo b'
+	put lib/algo.sh '# top' '# move' true true true
 	git -C "$r" update-index --add --cacheinfo "160000,$base,scripts/sub"
 	mkdir "$r/scripts/sub"
 	seed
-	put src/hunk.rs 'fn first() {}' '#[allow(dead_code)]' '#[allow(unused)]' 'fn b() {}'
-	put src/algo.rs 'const _: () = ();' 'const _: () = ();' 'const _: () = ();' '#[allow(dead_code)] fn u() {}'
+	put lib/hunk.sh '# top' true 'echo first' '# keep' '# added' 'echo b'
+	put lib/algo.sh '# top' true true true '# move'
 	git -C "$r" update-index --cacheinfo "160000,$base,scripts/sub"
 	commit 'Change hunks' 'Why: two hunks and a submodule'
 }
 
 want_hunk_findings() {
-	want_fail 3
+	want_fail 5
 	want_only scripts/sub "$head" undeclared protected-path
-	want_only src/hunk.rs "$head" undeclared allow:3
-	want_only src/algo.rs "$head" undeclared allow:4
+	want_only lib/hunk.sh "$head" undeclared comment:1 comment:5
+	want_only lib/algo.sh "$head" undeclared comment:1 comment:5
 }
 
 git_settings_do_not_change_the_findings() {
@@ -1718,18 +1743,6 @@ message_that_is_not_utf8_is_still_read() {
 	grep -Fxq 'audit: 1 declared, 1 undeclared' "$c/all" || fail_case "no 'audit: 1 declared, 1 undeclared' line"
 }
 
-suppression_on_the_first_line_that_moved_down_is_not_reported() {
-	fresh
-	put src/top.rs '#[allow(x)]' 'fn f() {}'
-	commit 'Add an allow' 'Why: first line'
-	first=$head
-	put src/top.rs '' '#[allow(x)]' 'fn f() {}'
-	commit 'Add a blank line' 'Why: line moves'
-	audit "$base"
-	want_fail 1
-	want_only src/top.rs "$first" undeclared allow:1
-}
-
 changing_the_outer_attribute_around_an_inner_one_is_reported() {
 	fresh
 	put src/outer.rs '#[doc = concat!(' '    "a",' '    stringify!(#[allow(x)])' ')]' 'fn f() {}'
@@ -1746,33 +1759,6 @@ changing_a_token_after_a_nested_bracket_pair_is_reported() {
 	put src/nested.rs '#[cfg_attr(' '    any(),' '    foo([1]),' '    allow(x),' '    doc = "b"' ')]' 'fn f() {}'
 	reports_after 1
 	want_only src/nested.rs "$head" undeclared allow:4
-}
-
-changing_a_neighbour_of_an_allow_outside_attributes_is_not_reported() {
-	fresh
-	put src/call.rs '#[doc = "a"]' 'fn f() {}' 'const S: &str = stringify! {' '    allow(x)' '    before' '};'
-	commit 'Add a macro call' 'Why: allow outside attributes'
-	first=$head
-	put src/call.rs '#[doc = "b"]' 'fn f() {}' 'const S: &str = stringify! {' '    allow(x)' '    after' '};'
-	commit 'Change the neighbours' 'Why: other tokens change'
-	audit "$base"
-	want_fail 1
-	want_only src/call.rs "$first" undeclared allow:4
-}
-
-suppression_that_keeps_its_column_is_not_reported() {
-	fresh
-	put src/comment.rs '/* EXTERNAL: https://example.com/x' '*/ #[allow(x)]' 'fn f() {}'
-	put src/string.rs 'const S: &str = stringify! {' '    r#"one' '    two"# allow(x)' '};'
-	commit 'Add allows' 'Why: lines that start inside a token'
-	first=$head
-	put src/comment.rs '/* EXTERNAL: https://example.com/longer' '*/ #[allow(x)]' 'fn f() {}'
-	put src/string.rs 'const S: &str = stringify! {' '    "one' '    two"# allow(x)' '};'
-	commit 'Change the first lines' 'Why: earlier lines change'
-	audit "$base"
-	want_fail 2
-	want_only src/comment.rs "$first" undeclared allow:2
-	want_only src/string.rs "$first" undeclared allow:3
 }
 
 invisible_mark_inside_a_suppression_hides_nothing() {
@@ -1898,19 +1884,6 @@ test_or_bench_conditions_are_part_of_the_suppression() {
 	done
 }
 
-change_that_leaves_the_covered_item_is_not_reported() {
-	fresh
-	put src/item.rs '#[allow(dead_code)]' 'impl X {' '    fn f() -> u8 { 1 }' '}' '#[cfg(any())]' 'fn neighbor() {}'
-	seed
-	put src/item.rs '#[allow(dead_code)]' 'impl X {' '    fn f() -> u8 { 2 }' '}' '#[cfg(any())]' 'fn neighbor() {}'
-	commit 'Edit the body of the only matching implementation' 'Why: the head and conditions stay equal'
-	put src/item.rs '#[allow(dead_code)]' 'impl X {' '    fn f() -> u8 { 2 }' '}' 'impl X {' '    fn other() {}' '}' '#[cfg(all())]' 'fn neighbor() {}'
-	commit 'Change neighboring items' 'Why: the same complete implementation remains covered'
-	audit "$base"
-	want_pass
-	has_text "$c/all" 'audit: 0 declared, 0 undeclared'
-}
-
 swapping_two_items_with_equal_heads_reports_the_retargeted_allow() {
 	fresh
 	put src/item.rs '#[allow(dead_code)]' 'impl X {' '    fn first() {}' '}' 'impl X {' '    fn second() {}' '}'
@@ -1929,27 +1902,31 @@ body_edit_of_an_item_with_a_duplicate_head_reports_its_allow() {
 	want_only src/item.rs "$head" undeclared allow:1
 }
 
-unchanged_allow_and_expect_keep_covering_the_same_items() {
+unchanged_allow_is_reported_after_each_reviewed_change() {
 	fresh
-	for kind in allow expect; do
-		put "src/$kind.rs" 'const ABOVE: u8 = 0;' "#[$kind(dead_code)]" 'fn kept() -> u8 {' '    0' '}' 'fn another() {}'
-	done
+	put src/let.rs 'fn h() {' '#[allow(unused_variables)]' 'let P { a } = one();' '}'
+	put src/guard.rs 'fn h(p: P) {' 'match p {' '#[allow(unused)]' 'P { a } if x => (),' '_ => (),' '}' '}'
+	put src/arm.rs 'fn h(p: P) {' 'match p {' '#[cfg(any())]' 'P { a: 1 } => {' '#[allow(dead_code)]' 'fn g() {}' '}' '_ => (),' '}' '}'
+	put src/else.rs 'fn h() {' '#[cfg(any())]' 'if x {} else {' '#[allow(dead_code)]' 'fn g() {}' '}' '}'
+	put src/inner.rs '#[allow(dead_code)]' 'mod m {' '#![cfg(any())]' 'fn f() {}' '}'
+	put src/module.rs 'mod a {' '#![allow(dead_code)]' 'fn f() {}' '}'
+	put src/where.rs '#[allow(dead_code)]' 'fn g<T>(x: T) -> u8' 'where T: Copy,' '{' 1 '}'
+	put src/condition.rs 'fn h() {' '#[cfg(x)]' 'if y == 1 {}' '}' '#[allow(dead_code)]' 'fn g() {}'
+	put src/next.rs 'fn h(n: u8) {' 'match n {' '#[allow(unused)]' 'n if n < 3 => (),' '_ => (),' '}' '}'
 	seed
-	for kind in allow expect; do
-		put "src/$kind.rs" 'const ABOVE: u8 = 1;' "#[$kind(dead_code)]" 'fn kept() -> u8 {' '    0' '}' 'fn another() {}'
+	put src/let.rs 'fn h() {' '#[allow(unused_variables)]' 'let P { a } = two();' 'let P { a } = one();' '}'
+	put src/guard.rs 'fn h(p: P) {' 'match p {' '#[allow(unused)]' 'P { a } if y => (),' 'P { a } if x => (),' '_ => (),' '}' '}'
+	put src/arm.rs 'fn h(p: P) {' 'match p {' 'P { a: 1 } => {' '#[allow(dead_code)]' 'fn g() {}' '}' '_ => (),' '}' '}'
+	put src/else.rs 'fn h() {' 'if x {} else {' '#[allow(dead_code)]' 'fn g() {}' '}' '}'
+	put src/inner.rs '#[allow(dead_code)]' 'mod m {' 'fn f() {}' '}'
+	put src/module.rs 'mod b {' '#![allow(dead_code)]' 'fn g() {}' '}' 'mod a {' 'fn f() {}' '}'
+	put src/where.rs '#[allow(dead_code)]' 'fn g<T>(x: T) -> u8' 'where T: Copy,' '{' 2 '}'
+	put src/condition.rs 'fn h() {' '#[cfg(z)]' 'if y == 1 {}' '}' '#[allow(dead_code)]' 'fn g() {}'
+	put src/next.rs 'fn h(n: u8) {' 'match n {' '#[allow(unused)]' 'n if n < 3 => (),' '_ => f(),' '}' '}'
+	reports_after 9
+	for item in let:2 guard:3 arm:4 else:3 inner:1 module:2 where:1 condition:5 next:3; do
+		want_only "src/${item%:*}.rs" "$head" undeclared "allow:${item#*:}"
 	done
-	commit 'Edit above the attribute' 'Why: the suppressed item is unchanged'
-	for kind in allow expect; do
-		put "src/$kind.rs" 'const ABOVE: u8 = 1;' "#[$kind(dead_code)]" 'fn kept() -> u8 {' '    1' '}' 'fn another() {}'
-	done
-	commit 'Edit the item body' 'Why: the attribute still covers the same item'
-	for kind in allow expect; do
-		put "src/$kind.rs" 'const ABOVE: u8 = 1;' 'fn another() {}' "#[$kind(dead_code)]" 'fn kept() -> u8 {' '    1' '}'
-	done
-	commit 'Move the suppressed item after its neighbor' 'Why: the attribute moves with the item'
-	audit "$base"
-	want_pass
-	has_text "$c/all" 'audit: 0 declared, 0 undeclared'
 }
 
 raw_name_in_a_tool_attribute_is_reported() {
@@ -2129,10 +2106,8 @@ for name in \
 	item_inserted_under_an_unchanged_allow_is_reported \
 	item_enabled_by_a_deleted_line_above_an_unchanged_allow_is_reported \
 	test_or_bench_conditions_are_part_of_the_suppression \
-	change_that_leaves_the_covered_item_is_not_reported \
 	swapping_two_items_with_equal_heads_reports_the_retargeted_allow \
 	body_edit_of_an_item_with_a_duplicate_head_reports_its_allow \
-	unchanged_allow_and_expect_keep_covering_the_same_items \
 	raw_name_in_a_tool_attribute_is_reported \
 	file_named_tests_is_shown_like_any_other_file \
 	deleted_file_inside_tests_is_still_private \
@@ -2185,14 +2160,16 @@ for name in \
 	unquoting_a_shellcheck_directive_is_reported \
 	closing_a_string_that_held_an_allow_is_reported \
 	deleting_an_identical_suppression_does_not_hide_a_new_one \
-	moved_lines_are_not_reported_again \
-	suppression_already_active_at_the_parent_is_not_reported_again \
+	any_edit_of_a_rust_file_reports_each_of_its_suppressions \
+	two_suppressions_need_two_declarations_after_an_edit_elsewhere \
+	older_marks_of_a_hash_file_give_one_finding_per_kind \
+	unchanged_file_is_not_reported_again \
+	added_mark_is_reported_beside_older_ones \
 	uncommenting_a_lint_in_an_active_allow_is_reported \
 	changing_the_attribute_around_a_suppression_is_reported \
 	deleting_a_lint_line_from_an_allow_is_reported \
 	swapping_two_suppressions_on_one_line_is_reported \
 	adding_a_name_to_a_rustfmt_skip_list_is_reported \
-	deleting_a_comment_inside_an_allow_is_not_reported \
 	finding_of_another_kind_on_the_paired_line_hides_nothing \
 	hook_interpreter_line_that_moved_down_is_reported \
 	git_settings_do_not_change_the_findings \
@@ -2200,11 +2177,9 @@ for name in \
 	git_settings_do_not_change_the_message_read \
 	git_settings_do_not_change_the_scratch_clone \
 	message_that_is_not_utf8_is_still_read \
-	suppression_on_the_first_line_that_moved_down_is_not_reported \
 	changing_the_outer_attribute_around_an_inner_one_is_reported \
 	changing_a_token_after_a_nested_bracket_pair_is_reported \
-	changing_a_neighbour_of_an_allow_outside_attributes_is_not_reported \
-	suppression_that_keeps_its_column_is_not_reported; do
+	unchanged_allow_is_reported_after_each_reviewed_change; do
 	c="$tmp/$name"
 	mkdir "$c"
 	n=0
