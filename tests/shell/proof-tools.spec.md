@@ -44,16 +44,57 @@ On success print nothing and exit 0. Every failure exits 1 with its message on s
 
 ### Proofs and planted bugs
 
-- Proofs are in files named `proofs.rs`, which the code declares with exactly the two lines `#[cfg(kani)]` and `mod proofs;`. The first line of such a file is `#![cfg(kani)]`. So no way of loading it can bring code from it into the shipped program.
-- That declaration is the only use of the word `kani`, of `mod proofs` and of `proofs.rs` in any other `.rs` file or any `Cargo.toml` under `crates/`. So the code cannot behave differently under Kani. One line in `crates/judge/src/mutants.rs` is allowed besides, because the Judge has to know the first line of a `proofs.rs`: `const PROOFS_ONLY: &[u8] = b"#![cfg(kani)]";`, with nothing else on it but space before it. The word `stub` may not occur in a `proofs.rs`, because a stub replaces the real code.
-- A proof is a function without parameters in such a file. The line `#[kani::proof]` stands above its line `fn NAME() {`, with nothing but other attributes of one line each between them. Its name is unique in the workspace. The letters `proof` occur nowhere else in the file, not even inside a longer word such as `proof_for_contract`, except in text that starts with `"proof: `. So the script can list all proofs without asking Kani, and a proof that a feature or another `cfg` switches off cannot go missing unseen.
+A **word** is bounded by anything that is not a letter, a digit or `_`. Words count in comments and texts too.
+
+- Proofs are in files named `proofs.rs`. The file that declares one starts with exactly the two lines `#[cfg(kani)]` and `mod proofs;`. Nothing can stand above them, such as a `#[path]` that loads another file, on which the next rule would not hold. The first line of a `proofs.rs` is `#![cfg(kani)]`. So no way of loading it can bring code from it into the shipped program.
+- A `proofs.rs` may not change what the shipped code means. So these do not occur in it:
+  - The words `mod` and `include`, which could load a shipped file a second time, with another meaning.
+  - The words `impl` and `macro_rules`. A method or a macro from there can win over the one that the shipped code uses.
+  - The character `#`, except in the first line and in lines with only `#[kani::proof]` or `#[kani::unwind(N)]`, N a whole number. Other attributes can replace code (`kani::stub`), start a program of ours (`kani::solver`) or give a function the name of one from a library (`no_mangle`). A text can hold `\x23` instead.
+- A proof is a function without parameters in such a file. The line `#[kani::proof]` stands above its line `fn NAME() {`, with nothing but `#[kani::unwind(N)]` between them. Its name is unique in the workspace. So the script can list all proofs without asking Kani, and none can go missing unseen.
 - Each of its assertions about the rule has a message that starts with `proof: ` and says the rule.
 - It has at least one `kani::cover!`. Kani must be able to reach every one of them. This shows that the assumptions still allow the case that the proof is about.
-- Its planted bug is `tests/kani/PACKAGE/NAME.patch`: a patch in Git's format, with paths from the repository root, that breaks the rule in the code of PACKAGE. It changes only files `crates/PACKAGE/src/**/*.rs` that are **shipped**: the compiler reads them in a normal build of HEAD, without Kani. So it cannot change a `proofs.rs`, nor a helper that only the proofs load, whatever way they load it. It renames and copies no file. A proof that does not call the real code therefore cannot notice its planted bug.
+- Its planted bug is `tests/kani/PACKAGE/NAME.patch`: a patch in Git's format, with paths from the repository root, that breaks the rule in the code of PACKAGE. It changes only files `crates/PACKAGE/src/**/*.rs` that HEAD has and that are [**shipped**](#shipped-files). It renames and copies no file.
 - Above its first `diff --git` line the patch has exactly one of each of these lines:
   - `Rule: TEXT`: the rule, word for word from the source. Line breaks and repeated spaces don't count.
   - `Source: PATH`: the document that says it, a `docs/**/*.md` or `tests/**/*.spec.md` file.
   - `Limits: TEXT`: the sizes that the proof covers and what it leaves out.
+
+### The same code in both builds
+
+Under Kani the compiler must see the same code as in a normal build, and besides it only the `proofs.rs` files. **The code** is
+
+- every `.rs` file in `crates/*/src/`, except each `proofs.rs`,
+- every file of HEAD named `Cargo.toml`, in any letter case, and
+- every other file of the copy that Kani's compiler reads, whatever its name, such as `x.txt` after `#[path = "x.txt"]`. A `proofs.rs` outside `crates/` is one of these too.
+
+These rules hold for it:
+
+- **`kani` and `proofs`.** These words occur only in the declaration of a `proofs.rs`, the first two lines of a file. Another module called `proofs` would mean the proofs under Kani. Two lines are allowed besides, with nothing else on them but space before the text:
+  - in `crates/judge/src/mutants.rs`, because the Judge has to know the first line of a `proofs.rs`: `const PROOFS_ONLY: &[u8] = b"#![cfg(kani)]";`
+  - in the root `Cargo.toml`: `unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }`. Any other use there could give Kani [settings of its own](https://model-checking.github.io/kani/usage.html#configuration-in-cargotoml).
+- **Conditions.** Outside these places the word `cfg` occurs only as `cfg(CONDITION)` or `cfg!(CONDITION)`, complete on one line and without a space before the bracket. CONDITION is made only of `windows`, `unix`, `test`, `target_os = "NAME"`, `not(…)`, `any(…)` and `all(…)`. These have the same value in both builds. Others need not: Kani builds with `panic = "abort"`, and a normal build does not.
+- **Other words.** `cfg_attr`, `cfg_select`, `macro_rules`, `include`, `debug_assert`, `debug_assert_eq` and `debug_assert_ne` do not occur, except in a `Cargo.toml`. Code in a macro that only a proof calls is never compiled in a normal build. `use std::include as load;` would give a `proofs.rs` the macro without the word. What a `debug_assert!` runs is missing in a release build.
+- **Escapes.** A `Cargo.toml` holds no `\`, because an escape could hide a word.
+
+In a `.rs` file a text in double quotes that is made of nothing but letters, `_` and `-`, such as `"kani"` or `"cfg_attr"`, does not count. Take the allowed conditions out of a line first, because they hold such texts too.
+
+The compiler itself says what it read. Kani's compiler writes a dependency file (`*.d`) for each crate, in any folder below `RUN/target`. There each source file has a line of its own that ends in `:`, with nothing after it. A space in a path is written as `\ `. After each run of Kani, in the files that this run wrote:
+
+- A path without `..` that is relative, or that is below the copy, names a file of the copy. HEAD must have that path, letter by letter, because on macOS `mod proofs;` also loads a `Proofs.rs`. It may not end in `/proofs/mod.rs`. Every other path must be absolute, below `RUN/cargo/` or `RUN/target/`, and is not one of ours. Any other path fails, such as `/proc/self/cwd/…` or `crates/p/src/../x.rs`.
+- A dependency file that names a file of the copy has no line that starts with `# env-dep:`. Such a line means that `env!` or `option_env!` read a variable, under whatever name, and variables differ between the two builds.
+
+These files never show that a file is shipped, because they also list what was only read as text.
+
+### Shipped files
+
+A file is **shipped** when the compiler compiles it as code in a normal build of HEAD, without Kani. Only the compiler can say that, so the script asks it with a **marker**. The command is `cargo check --locked --workspace --message-format json`, in a copy of HEAD without a planted bug, with `CARGO_TARGET_DIR` and `CARGO_BUILD_BUILD_DIR` both `RUN/build`.
+
+1. Once, before the first run of Kani, run it without a marker. It must exit 0. So the later errors come from the markers alone, and shipped code cannot need a `proofs.rs`.
+2. For each file that a planted bug changes, add a line break and the line `compile_error!("MARKER");` at its end and run it again. MARKER is 16 new bytes from `/dev/urandom` as 32 hexadecimal digits. It is in no path, variable or committed file, so no code can print it on purpose.
+3. The file is shipped when the output holds `"level":"error","message":"MARKER"`. Any other result means that it is not.
+
+Mark only one file at a time, and take the marker out again before the next one, because an error in one crate can keep Cargo from compiling another.
 
 ### What it runs
 
@@ -67,24 +108,39 @@ Everything runs on HEAD, not on the working tree, and outside the checkout, so t
 - A **copy** is the output of `git archive HEAD`, unpacked in a new folder under RUN. An attribute such as `export-ignore` or `export-subst` can leave files out of an archive or change them. So the first copy must hold every file of HEAD with exactly the bytes of its blob. No setting of Git's `tar.umask` takes the execute bit from a file.
 - `scripts/kani.sh` does only this. It must itself have the bytes that HEAD has for it. All the rest is done by `scripts/kani-proofs.sh RUN FOLDER` **of the first copy**, with the pins and the other scripts of that copy. FOLDER is `target/proof-tools` of the checkout.
 
-In its root `Cargo.toml` the single line `rust-version = "A.B.C"` becomes `rust-version = "A.B"`. When there is not exactly one such line, fail with `cannot find rust-version`. Fetch the locked dependencies first (`cargo fetch --locked` in the first copy). Everything after that runs with `CARGO_NET_OFFLINE=true`.
+In its root `Cargo.toml` the single line `rust-version = "A.B.C"` becomes `rust-version = "A.B"`. When there is not exactly one such line, fail with `cannot find rust-version`. Every `cargo fetch`, `cargo metadata` and `cargo check` runs with `RUSTUP_TOOLCHAIN=A.B.C`, so that a committed `rust-toolchain.toml` cannot name another program as Cargo. Fetch the locked dependencies first (`cargo fetch --locked` in the first copy). Every call of Cargo and Kani after that has `CARGO_NET_OFFLINE=true`.
 
-For the shipped files, run `cargo check --locked --workspace` in the first copy, with `CARGO_TARGET_DIR` and `CARGO_BUILD_BUILD_DIR` both `RUN/build`. rustc writes a dependency file (`*.d`) for each crate, in any folder below that. In these files each source file has a line of its own that ends in `:`, with nothing after it. A space in a path is written as `\ `. The path is relative to the copy or absolute. The shipped files are the ones in `crates/` that end in `.rs`.
+**No code of ours runs during a build.** A build script or a procedural macro can do everything that the user can. It could change the copy, the logs or the tools, so no other rule here would hold. Before the first build, run these two in the first copy:
 
-Code that runs during this build could write a dependency file of its own, and so name a file that is not shipped. So before the build, `cargo metadata --locked --no-deps --format-version 1` in the first copy may show no target of the kind `custom-build` or `proc-macro`. This covers the packages of the workspace. Dependencies may have both: `Cargo.lock` pins them.
+- `cargo metadata --locked --no-deps --format-version 1` lists our own packages. None may have a target of the kind `custom-build` or `proc-macro`.
+- `cargo metadata --locked --format-version 1` lists all packages. The `id` of each must be the `id` of one of our own packages or start with `registry+https://github.com/rust-lang/crates.io-index#`. So a path package that the workspace excludes, one outside the repository, one that `[patch]` brings in, and a package from Git or another registry are refused.
 
-What this check trusts: it is started from the checkout, so whatever `justfile` and `scripts/kani.sh` do before the comparison with HEAD counts. It takes the list of proofs from HEAD, so it cannot see that a proof was deleted together with its planted bug, or that a proof no longer says its rule. All these files are [protected paths](audit.spec.md#codeowners-patterns), as are every `proofs.rs` and the root folder `target`: a reviewer sees each change. For `tla.sh` that is the only guard of its tools. That the Judge knows proof files by the right first line is tested in the `mutants` suite.
+The order is: the rules for the first copy, `cargo fetch`, `cargo metadata`, `cargo check` without a marker, then the three steps below. Where no order is given, any fitting reason is right, and a test plants one fault.
+
+**What this check does not see:**
+
+- It is started from the checkout, so whatever `justfile` and `scripts/kani.sh` do before the comparison with HEAD counts, and so do the programs on `PATH`.
+- It takes the list of proofs from HEAD, so it cannot see that a proof was deleted together with its planted bug, or that a proof no longer says its rule.
+- A macro from a crates.io package can expand differently under Kani's nightly compiler, such as `#[rustversion::nightly]` above a function in a shipped file.
+- Shipped code is compiled, but the program need not call it, or not with the arguments or the state that a proof gives it.
+- A proof can notice something other than the rule, such as a line number or the text of a file, leave out the bad input with `kani::assume`, or call a function of its own that hides an imported one.
+- Code can notice while it runs that Kani stops at a panic instead of unwinding.
+- Kani has its own versions of some macros, such as `panic!`.
+- The standard library of Kani's nightly compiler can differ a little from that of the pinned one.
+- A normal build is the dev build here, so a setting for release builds in the root `Cargo.toml` is not checked.
+
+What a proof says is for the [Reviewer of the proofs](../../docs/adr/0026-kani-and-tla-in-ci.md#decision). `justfile`, the scripts, every `proofs.rs`, `/tests/kani/`, the root folder `target` and every `Cargo.toml`, without which no package can be added, are [protected paths](audit.spec.md#codeowners-patterns), so a reviewer sees each change. For `tla.sh` that is the only guard of its tools. That the Judge knows proof files by the right first line is tested in the `mutants` suite.
 
 Each Kani call may take 600 seconds. `scripts/proof-limit.sh COMMAND ARG...` sees to that with `timeout -s KILL 600`, or, where there is no `timeout` command, as on macOS, with a `perl` program that holds `alarm 600`. At that moment the call and its process group are killed with `KILL`, because a process can ignore `TERM`. After that, no process of that group may still run. A process that leaves the group is not reached. The pinned tools start none, and the check fails after a limit in any case.
 
-1. **All proofs.** List the proofs in the `proofs.rs` files of the first copy, then run Kani for the whole workspace there. It must exit 0. Every proof must be successful with all its cover properties satisfied, and there must be at least one proof. Kani must have run every proof in the list. The number of proofs read from the log must equal the total in the last line of the log that starts with `Complete - `: `Complete - N successfully verified harnesses, 0 failures, N total.`
+1. **All proofs.** List the proofs in the `proofs.rs` files of the first copy, then run Kani for the whole workspace there. It must exit 0. Every proof must be successful with all its cover properties satisfied, and there must be at least one proof. Kani must have run every proof in the list. Then check what Kani's compiler [read](#the-same-code-in-both-builds), with the rules for the code. The number of proofs read from the log must equal the total in the last line of the log that starts with `Complete - `: `Complete - N successfully verified harnesses, 0 failures, N total.`
 2. **One planted bug per proof.** The names of the proofs and of the patches must match one to one, whatever the package. Check the three lines of each patch.
-3. **Each planted bug.** Apply the patch to a new copy and run only that proof, by its full name, in PACKAGE. Kani must exit 1, report exactly that one proof as failed (`Verification failed for - PROOF`, and one failure in the last `Complete - ` line), and name at least one failed check whose text starts with `proof: `. A compile error, a timeout, an unwinding limit or another failed check alone is not a caught bug.
+3. **Each planted bug.** Show that each file that the patch changes is shipped. Apply the patch to a new copy, check the rules for `proofs.rs` files and for the code there, and run only that proof, by its full name, in PACKAGE. Afterwards check what Kani's compiler read, as in step 1. A patch could otherwise put another file in place of the `proofs.rs`. Kani must exit 1, report exactly that one proof as failed (`Verification failed for - PROOF`, and one failure in the last `Complete - ` line), and name at least one failed check whose text starts with `proof: `. A compile error, a timeout, an unwinding limit or another failed check alone is not a caught bug.
 
 ### Output
 
 - Success: one line `NAME: RULE [SOURCE] Limits: LIMITS` per proof, then `pass kani: N proofs, N planted bugs caught`, exit 0.
-- Failure: `FAIL kani: REASON` on stderr and exit 1. The reasons are below. When the reason comes from a call of Kani, `cargo fetch`, `cargo metadata` or `cargo check`, the last 40 lines of its log follow, after `last 40 lines of LOG:`.
+- Failure: `FAIL kani: REASON` on stderr and exit 1. The reasons are below. For a reason with a star, `last 40 lines of LOG:` and those lines of the log of that call follow.
 
 | Reason | When |
 |---|---|
@@ -93,30 +149,33 @@ Each Kani call may take 600 seconds. `scripts/proof-limit.sh COMMAND ARG...` see
 | `PATH is not an ordinary file` | HEAD holds a link or a submodule. PATH is the first one |
 | `the copy differs from HEAD` | a file is missing from the first copy, or has other bytes than its blob |
 | `cannot find rust-version` | see above |
-| `PATH:LINE uses kani outside a proofs module` | in the first copy, or in a copy with a planted bug |
-| `PATH replaces code` | a `proofs.rs` with the word `stub`, in the same copies |
+| `PATH:LINE uses kani outside a proofs module` | the rule about `kani` and `proofs`, in the first copy or in a copy with a planted bug. In one file it comes before the next one |
+| `PATH:LINE: FORM is not allowed here` | the first line that breaks another rule for the code, or that has a refused word in a `proofs.rs`, in the same copies. FORM is that word, `cfg` for any other condition, or `\` |
 | `PATH does not start with #![cfg(kani)]` | a `proofs.rs`, in the same copies |
-| `PATH:LINE is not a readable proof` | a `proofs.rs` with the letters `proof` anywhere else, or without a line `fn NAME() {` after the attributes, in the same copies. LINE is the first line that breaks the form |
-| `could not fetch dependencies` | `cargo fetch` failed |
-| `could not read the packages` | `cargo metadata` failed |
+| `PATH:LINE is not a readable proof` | a `proofs.rs` with a `#` anywhere else, or without a line `fn NAME() {` after the attributes, in the same copies. It comes before a refused word in the same file. LINE is the first line that breaks the form |
+| `could not fetch dependencies` * | `cargo fetch` failed |
+| `could not read the packages` * | `cargo metadata` failed |
 | `a package of ours runs code during the build` | a target of the kind `custom-build` or `proc-macro` |
-| `could not build the shipped code` | `cargo check` failed |
-| `cannot read what the build compiled` | no shipped file was found |
-| `the proofs did not pass (exit S)` | step 1's exit status S is not 0 |
-| `no proofs` | step 1 ran none |
-| `NAME did not run` | step 1: a proof in the list that Kani does not report as successful |
-| `cannot read Kani's report` | step 1's summary line is missing or disagrees |
-| `NAME proves nothing: no cover property, or one that cannot happen` | step 1 |
-| `two proofs are named NAME` | step 1 |
+| `ID is neither ours nor from crates.io` | any other package. ID is its `id`, the first one in the order of the output |
+| `could not build the shipped code` * | `cargo check` without a marker failed |
+| `Kani compiled PATH, which is not allowed` | a dependency file of Kani's compiler names another path than the allowed ones. PATH is as written there |
+| `the code reads NAME during a build` | an `# env-dep:NAME` line, with or without `=VALUE` after the name |
+| `cannot read what Kani compiled` | after a run of Kani its dependency files name no `.rs` file under `crates/` |
+| `the proofs did not pass (exit S)` * | step 1's exit status S is not 0 |
+| `no proofs` * | step 1 ran none |
+| `NAME did not run` * | step 1: a proof in the list that Kani does not report as successful |
+| `cannot read Kani's report` * | step 1's summary line is missing or disagrees |
+| `NAME proves nothing: no cover property, or one that cannot happen` * | step 1 |
+| `two proofs are named NAME` * | step 1 |
 | `NAME has no planted bug` | step 2 |
 | `tests/kani/PACKAGE/NAME.patch has no proof` | step 2 |
 | `two planted bugs for NAME` | step 2 |
 | `tests/kani/PACKAGE/NAME.patch needs one FIELD line` | step 2: `Rule`, `Limits` or `Source` is missing, empty or there twice |
 | `the rule of NAME is not in SOURCE` | step 2. Also for a source that is missing or not allowed |
 | `NAME.patch renames or copies a file` | step 3 |
-| `NAME.patch changes PATH, not the code` | step 3 |
+| `NAME.patch changes PATH, not the code` | step 3: another path, a new file, or a file that is not shipped. Only the last one has a star |
 | `cannot plant tests/kani/PACKAGE/NAME.patch` | the patch does not apply |
-| `NAME did not catch its planted bug` | step 3 |
+| `NAME did not catch its planted bug` * | step 3 |
 
 ## `scripts/tla.sh`
 
@@ -181,6 +240,15 @@ In the messages below a file of `tests/tla/` stands as its name without the fold
 
 - The runner is `tests/shell/proof_tools_test.sh`, run as `just shell-case proof_tools` in the `kani` job. The cases with a fake platform and the `tla.sh` cases run on every system. Only the `kani.sh` cases are left out on Windows. The runner follows the shell rules of [gate.spec.md](gate.spec.md)'s test conventions.
 - Put fake `curl`, `rustup`, `cargo`, `uname`, `sha256sum` and `shasum` first on PATH, and build small fake archives whose `cargo-kani` or `java` prints a chosen log and exits with a chosen status. Each case has a fresh temporary repository. No case uses the network, and none needs a tool that [setup](setup.spec.md) does not ask for, such as `zip`.
+- Whether a file is shipped, and which packages there are, comes from the real Cargo on a small workspace without outside dependencies. The fake `cargo` hands `metadata` and `check` to it, and writes a chosen output only in cases about a failing or odd command. The fake `cargo-kani` also writes a dependency file below `CARGO_TARGET_DIR`. The calls after `cargo fetch` must fail in the fakes when `CARGO_NET_OFFLINE` is not `true`, also `metadata`.
+- Required named cases for planted bugs. Each of the first group first passes in the same workspace with a patch for a shipped file, so that no other fault explains the refusal.
+  - Refused with `NAME.patch changes PATH, not the code`: `file_that_no_mod_line_loads_is_not_shipped`, `file_that_is_only_read_as_text_is_not_shipped` (`include_str!`), `file_behind_a_test_module_is_not_shipped`, `file_of_a_package_outside_the_build_is_not_shipped`, `file_named_only_in_a_dependency_file_is_not_shipped` (the fake `check` also writes a `*.d` file that names it), `patch_that_adds_the_mod_line_for_a_helper_fails`, `patch_that_adds_a_file_fails`, `other_error_does_not_make_a_file_shipped` (the fake `check` fails with MARKER as a warning, as part of a longer message, and only in `rendered`)
+  - Refused with `PATH:LINE: FORM is not allowed here`: `forbidden_word_in_the_code_fails` (each FORM, in a comment, in a planted copy, `r#cfg`, `cfg (windows)`, a condition over two lines, `panic = "abort"`, `feature = "x"`, `debug_assertions`), `forbidden_word_in_a_proofs_file_fails` (each of the four), `escape_in_a_manifest_fails`, `condition_in_a_manifest_fails` (`[target.'cfg(panic = "abort")'.dependencies]`)
+  - Refused with `PATH:LINE is not a readable proof`: `other_attribute_in_a_proofs_file_fails` (`#[path = "x.rs"]`, `#[kani::stub(a, b)]`, `#[kani::stub_verified(a)]`, `#[kani::solver(bin = "x")]`, `#[kani::should_panic]`, `#[unsafe(no_mangle)]`)
+  - Refused with `PATH:LINE uses kani outside a proofs module`: `kani_settings_in_the_root_manifest_fail` (also in `cargo.toml`), `other_module_named_proofs_fails`, `kani_inside_a_cfg_attr_fails`, `file_that_only_kani_reads_is_checked` (a `.txt` file and a file outside `crates/`), `text_above_a_declaration_fails` (in HEAD and in a planted copy: `#[path = "x.rs"]` directly above, above a blank line, to a file that another module ships, and before a comment over two lines, also `#![allow(dead_code)]`)
+  - Each with its own reason from the table: `code_that_only_builds_under_kani_fails`, `path_that_is_not_allowed_fails` (`/proc/self/cwd/…`, `..`, `limit/proofs/mod.rs`, and `limit/proofs.rs` where HEAD has `limit/Proofs.rs`), `variable_read_during_a_build_fails` (with and without a value), `package_that_is_not_ours_fails` (excluded in and outside `crates/`, through `[patch]`, from Git), `build_script_and_procedural_macro_of_ours_fail`, `missing_dependency_files_of_kani_fail`
+  - `committed_toolchain_file_does_not_choose_cargo` (the fakes record `RUSTUP_TOOLCHAIN`)
+  - Controls that pass: `allowed_conditions_and_quoted_words_pass` (each condition, `cfg!(target_os = "macos")`, `"kani"`, `"cfg-clippy"`, `cfg_value`, the two allowed lines, and the word `kani` in `crates/*/tests/`), `shipped_files_in_every_place_pass` (`src/lib.rs`, `src/main.rs`, `src/bin/x.rs`, a nested module, `#[path = "NAME.rs"]`), `variables_and_paths_of_other_packages_pass`, `patch_that_changes_two_shipped_files_passes`
 - A test of the time limit starts a process that ignores `TERM`. It puts a `timeout` first on PATH that hands its arguments to the real one with 1 in place of `600`. Where there is no `timeout`, it does the same with `perl` and `alarm 1` in place of `alarm 600`.
 - Kani 0.68.0's log for one proof is as follows. A planted bug adds a line `Failed Checks: "proof: …"`, prints `VERIFICATION:- FAILED` and ends with the lines `Verification failed for - identity::proofs::red_is_needed` and `Complete - 0 successfully verified harnesses, 1 failures, 1 total.`
 
