@@ -26,4 +26,5 @@ On a runner where the test was already compiled and runnable before the commit, 
 ## Consequences
 
 - One runner alone can no longer reject a control on a test that is new nowhere. The combined check, which is required, does.
+- **For the reviewer to check:** one commit can change an existing test so that it covers a bug, fix that bug, turn the test on for one more system and declare a control. Linux and Windows then report `existing`, macOS reports `pass`, and nothing asks for the missing `Red:` line. So when a commit declares such a control, check that it changes neither the test nor the code that the test covers.
 - An ignored or filtered test that becomes runnable still needs an availability declaration.
