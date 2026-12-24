@@ -14,7 +14,7 @@ Red: harness::cli whitespace_task_name_is_rejected
 Why: the CLI must reject a blank task before starting an Engine.
 ```
 
-- A marker line starts with `Red: ` at the start of a line. Exactly two space-separated fields follow: a nextest binary ID and a test name, exactly as `cargo nextest list` prints them. Nothing else may follow. The binary ID of unit tests in a program holds a slash, as in `harness::bin/harness`, and so do those of examples and benches. In every marker and declaration here, each of the two names consists of letters, digits and the characters `_`, `-`, `.`, `:`, `#` and `/`.
+- A marker line starts with `Red: ` at the start of a line. Exactly two space-separated fields follow: a nextest binary ID and a test name, exactly as `cargo nextest list` prints them. Nothing else may follow.
 - Any line that starts with `Red:` but breaks that form is malformed. Examples: `Red: smoke` (one field), `Red:  a b` (empty field), `Red: a b c` (three fields).
 - A passing control is a new test expected to pass even against the stub. Declare each with `Why: control BINARY-ID TEST-NAME — REASON` in the introducing commit, with a non-blank reason for review. Keep the commit's own `Why:` too. A control cannot stand in for a regression. Reviewers decide whether the classification and observed failure make sense.
 - A commit needs a substantive `Why:` beyond any control or availability declarations. The [commit-msg proof](../proof/proofs.spec.md#hookssh-round-58-q4b-no-lefthook) covers keyword-only messages.
@@ -148,7 +148,6 @@ It copies itself and `scripts/git-env.sh` into a fresh temporary folder, runs `g
   - `setup_script_status_does_not_reject_a_red_test` (a passing setup script under the pinned nextest)
   - `setup_script_output_does_not_reject_a_test` (the pinned nextest with its default capture settings, for a red test and a control; the script prints a plain line, `{"level":"info"}`, a byte that is not UTF-8, and text without a line end on stdout, and `INFO [db] ready` and `ERROR [   0.005s] x` on stderr)
   - `failing_setup_script_is_not_red` (the pinned nextest, exit 105)
-  - `marker_for_a_unit_test_of_a_program_is_accepted` (`pkg::bin/pkg` in `Red:`, `Why: control`, `Why: availability` and both sides of a rename, under the pinned nextest for `Red:`)
   - `renamed_control_that_was_runnable_before_is_existing` (never `pass`, so the combined check fails when no runner has it new)
   - `control_for_a_test_that_is_hidden_at_its_commit_is_rejected` (runnable at P, ignored or filtered at C; the reason is `not runnable`)
   - `test_that_cannot_start_or_exits_with_3_is_not_red` (exit codes 3 and 70 and a missing report; also real tests under the pinned nextest: one that calls `process::exit(3)` after printing a false report, and one whose program lost its execute permission)

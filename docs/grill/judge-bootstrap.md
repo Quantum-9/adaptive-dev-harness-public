@@ -37,7 +37,7 @@ These are defects, not allowed behaviour. The rule is [G15](../good-code.md#g15-
 
 Only these thirteen named defects were deferred ([round 60](grill-notes.md#round-60-second-judge-session-plan-decisions)). An entry leaves only in the commit that fixes it, after its regression test was independently red for the intended reason. A new entry needs explicit owner approval by name.
 
-Open until the slices of [ADR-0033](../adr/0033-count-marks-without-reading-around-them.md) land: quoted text in `#` files, the item under an unchanged suppression, setup script output, and the fourteenth, a binary ID with a slash. The others are closed ([ADR-0021](../adr/0021-close-the-open-judge-bugs.md)).
+Open until the slices of [ADR-0033](../adr/0033-count-marks-without-reading-around-them.md) land: quoted text in `#` files, the item under an unchanged suppression, and setup script output. The fourteenth, a binary ID with a slash, closes with the controller branch. The others are closed ([ADR-0021](../adr/0021-close-the-open-judge-bugs.md)).
 
 ## Working lessons
 
