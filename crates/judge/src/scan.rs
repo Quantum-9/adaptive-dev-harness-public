@@ -1,12 +1,14 @@
 use crate::{
-    Result, hash,
+    Result,
     history::{blob, patch},
+    shell,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use toml::de::DeTable;
 
 pub type Hits = Vec<(usize, &'static str)>;
 pub(crate) type SourceHits = Vec<(usize, &'static str, String)>;
+pub(crate) type Marks = BTreeSet<(usize, &'static str)>;
 
 fn added_lines(p: &str, c: &str, path: &str) -> Result<BTreeSet<usize>> {
     let bytes = patch(&["-U0"], p, c, &format!(":(literal){path}"))?;
@@ -107,6 +109,17 @@ pub(crate) fn comment(text: &str, rust: bool, shell: bool) -> Option<&'static st
     } else {
         Some("comment")
     }
+}
+
+pub(crate) fn marks(line: &str, shell: bool) -> impl Iterator<Item = &'static str> {
+    let starts_word = |before: &str| {
+        let last = before.chars().next_back();
+        last.is_none_or(|c| c.is_whitespace() || ";|&()<>`".contains(c))
+    };
+    line.match_indices('#')
+        .filter_map(|(i, _)| line.split_at_checked(i))
+        .filter(move |(before, _)| !shell || starts_word(before))
+        .filter_map(move |(_, mark)| comment(mark.get(1..)?, false, shell))
 }
 
 fn blank(c: char) -> bool {
@@ -291,7 +304,8 @@ fn rust_hits(text: &str) -> Result<Hits> {
 
 enum Syntax {
     Rust,
-    Hash(hash::Syntax),
+    Shell,
+    Other,
 }
 
 fn syntax(path: &str) -> Option<Syntax> {
@@ -300,29 +314,32 @@ fn syntax(path: &str) -> Option<Syntax> {
         .and_then(|s| s.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
-    Some(match extension.as_str() {
-        "rs" => Syntax::Rust,
-        _ if path.starts_with(".githooks/") => Syntax::Hash(hash::Syntax::Shell),
-        "sh" => Syntax::Hash(hash::Syntax::Shell),
-        "toml" => Syntax::Hash(hash::Syntax::Toml),
-        "yml" | "yaml" => Syntax::Hash(hash::Syntax::Yaml),
-        "txt" if path.starts_with(".config/") => Syntax::Hash(hash::Syntax::Other),
-        _ => match path {
-            "justfile" => Syntax::Hash(hash::Syntax::Justfile),
-            ".gitattributes" | ".gitignore" => Syntax::Hash(hash::Syntax::Other),
-            _ => return None,
-        },
-    })
+    match extension.as_str() {
+        "rs" => Some(Syntax::Rust),
+        "sh" => Some(Syntax::Shell),
+        _ if path.starts_with(".githooks/") => Some(Syntax::Shell),
+        "toml" | "yml" | "yaml" => Some(Syntax::Other),
+        "txt" if path.starts_with(".config/") => Some(Syntax::Other),
+        _ => matches!(path, "justfile" | ".gitattributes" | ".gitignore").then_some(Syntax::Other),
+    }
 }
 
 pub fn hits(path: &str, text: &str, added: &BTreeSet<usize>) -> Result<Hits> {
-    let syntax = match syntax(path) {
+    let shell = match syntax(path) {
         None => return Ok(Hits::new()),
         Some(Syntax::Rust) => return rust_hits(text),
-        Some(Syntax::Hash(syntax)) => syntax,
+        Some(Syntax::Shell) => true,
+        Some(Syntax::Other) => false,
     };
+    let text = &text.replace('\0', "").replace("\r\n", "\n");
     let exempt = path.starts_with(".githooks/") && text.lines().next() == Some("#!/bin/sh");
-    let (mut counted, older): (Hits, Hits) = hash::hits(text, syntax)
+    let mut found = Marks::new();
+    if !shell || !shell::scan(text, 1, &mut found) {
+        for (i, line) in text.lines().enumerate() {
+            found.extend(marks(line, shell).map(|kind| (i + 1, kind)));
+        }
+    }
+    let (mut counted, older): (Hits, Hits) = found
         .into_iter()
         .filter(|(line, _)| !(exempt && *line == 1))
         .partition(|(line, kind)| *kind != "comment" || added.contains(line));
