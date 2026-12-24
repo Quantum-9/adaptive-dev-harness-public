@@ -98,7 +98,7 @@ pub(crate) fn comment(text: &str, rust: bool, shell: bool) -> Option<&'static st
         || rust
             && body
                 .strip_prefix("SAFETY: ")
-                .is_some_and(|s| !s.trim().is_empty())
+                .is_some_and(|s| s.contains(|c: char| c.is_ascii_alphanumeric()))
     {
         return None;
     }
