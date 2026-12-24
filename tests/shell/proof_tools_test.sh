@@ -255,7 +255,7 @@ deps=$CARGO_TARGET_DIR/kani/fixture/debug/deps
 mkdir -p "$deps"
 for crate in identity other; do
 	if [ -f "$FX/dep-$run-$crate" ]; then
-		sed "s|@COPY@|$PWD|g; s|@RUN@|$run_dir|g" "$FX/dep-$run-$crate" >"$deps/$crate.d"
+		sed "s|@COPY@|$PWD|g; s|@RUN@|$run_dir|g; s|@NAME@|${PWD##*/}|g" "$FX/dep-$run-$crate" >"$deps/$crate.d"
 	fi
 done
 cat "$FX/$run.log"
@@ -874,7 +874,8 @@ kani_case() {
 	diagnostic=
 	log=
 	log_mode=
-	link_path=
+	head_path=
+	head_mode=120000
 	marked_file=$code
 	case $1 in
 	head)
@@ -960,18 +961,18 @@ FIXTURE
 		diagnostic='the copy differs from HEAD'
 		;;
 	link-proof)
-		link_path=crates/identity/src/unused/proofs.rs
-		link_target=../proofs.rs
-		mkdir -p "${link_path%/*}"
+		head_path=crates/identity/src/unused/proofs.rs
+		head_text=../proofs.rs
+		mkdir -p "${head_path%/*}"
 		printf '%s\n' '#[cfg(kani)]' 'mod proofs;' >crates/identity/src/unused/mod.rs
 		printf '\n#[cfg(test)]\nmod unused;\n' >>"$code"
 		plant "$code"
-		diagnostic="$link_path is not an ordinary file"
+		diagnostic="$head_path is not an ordinary file"
 		;;
 	link-elsewhere)
-		link_path=docs/link.md
-		link_target=rules.md
-		diagnostic="$link_path is not an ordinary file"
+		head_path=docs/link.md
+		head_text=rules.md
+		diagnostic="$head_path is not an ordinary file"
 		;;
 	inherited-git | replaced-git) ;;
 	proof-header)
@@ -1138,7 +1139,12 @@ FIXTURE
 		;;
 	build-variable)
 		printf '\n%s\n' "$3" >>"$FX/dep-$2-identity"
-		diagnostic='the code reads SHOWN during a build'
+		variable=${3##*env-dep:}
+		diagnostic="the code reads ${variable%%=*} during a build"
+		;;
+	package-version)
+		compiled_by_kani ''
+		compiled_by_kani '# env-dep:CARGO_PKG_VERSION=1.0.0'
 		;;
 	other-packages-dependency-file)
 		for compiled_run in baseline planted; do
@@ -1152,6 +1158,21 @@ FIXTURE
 # env-dep:SHOWN
 FIXTURE
 		done
+		;;
+	other-package-with-two-dots)
+		for compiled_run in baseline planted; do
+			printf '%s:\n' '@RUN@/cargo/registry/src/fixture/other-1.0.0/src/../examples/x.rs' '@RUN@/cargo/registry/src/fixture/other-1.0.0/src/a/../../examples/y.rs' >"$FX/dep-$compiled_run-other"
+		done
+		;;
+	unlisted-proof)
+		{
+			write_kani_log "$full_proof" SUCCESSFUL 1
+			write_kani_log identity::proofs::hidden_case SUCCESSFUL 1
+			printf 'Manual Harness Summary:\nComplete - 2 successfully verified harnesses, 0 failures, 2 total.\n'
+		} >"$FX/baseline.log"
+		printf '%s\n' 'hidden_case has no planted bug' >"$FX/fitting-reasons"
+		diagnostic="cannot read Kani's report"
+		log=$FX/baseline.log
 		;;
 	no-dependency-file)
 		rm "$FX/dep-$2-identity"
@@ -1339,6 +1360,59 @@ version = "0.1.0"
 		log=$FX/unshipped.log
 		printf '"reason":"build-finished"\n' >"$log"
 		;;
+	patch-moves-another-file | patch-reads-another-file)
+		printf '%s\n' "$proof.patch renames or copies a file" "$proof.patch changes docs/hidden.txt, not the code" >"$FX/fitting-reasons"
+		if [ "$1" = patch-moves-another-file ]; then
+			sed 's/^    true$/    false/' "$code" >docs/hidden.txt
+			rm "$code"
+			write_patch "$patch" "$code"
+			printf '%s\n' "diff --git a/docs/hidden.txt b/$code" 'similarity index 100%' 'rename old docs/hidden.txt' "rename new $code" >>"$patch"
+			printf '%s\n' "$proof.patch changes $code, not the code" >>"$FX/fitting-reasons"
+		else
+			cp "$code" docs/hidden.txt
+			sed "s|a/$code|a/docs/hidden.txt|; /^index /d" "$patch" >"$FX/changed"
+			cp "$FX/changed" "$patch"
+		fi
+		diagnostic="$proof.patch renames or copies a file"
+		;;
+	patch-deletes-a-file | patch-puts-a-link | patch-changes-a-mode)
+		helper=crates/identity/src/helper.rs
+		printf 'pub fn helper() {}\n' >"$helper"
+		printf '\nmod helper;\n' >>"$code"
+		git add -- "$helper"
+		plant "$code"
+		tree_before=$(git write-tree)
+		case $1 in
+		patch-deletes-a-file) git update-index --force-remove -- "$helper" ;;
+		patch-puts-a-link)
+			printf '../../../docs/rules.md' >"$FX/head-text"
+			head_blob=$(git hash-object -w "$FX/head-text")
+			git update-index --cacheinfo "120000,$head_blob,$helper"
+			;;
+		patch-changes-a-mode) git update-index --chmod=+x -- "$helper" ;;
+		esac
+		tree_after=$(git write-tree)
+		git diff "$tree_before" "$tree_after" >>"$patch"
+		git read-tree "$tree_before"
+		diagnostic="$proof.patch changes $helper, not the code"
+		;;
+	patch-changes-a-name-with-a-blank)
+		helper=crates/identity/src/helper.rs
+		head_path="$helper "
+		head_mode=100644
+		head_text='pub fn helper() -> bool {
+    true
+}
+'
+		printf '%s' "$head_text" >"$helper"
+		printf '\nmod helper;\n' >>"$code"
+		git add -- "$helper"
+		plant "$code"
+		plant "$helper"
+		sed "s|$helper|$head_path|g; s|^\([-+][-+][-+] .*\)\$|\1	|" "$patch" >"$FX/changed"
+		cp "$FX/changed" "$patch"
+		diagnostic="$proof.patch changes $head_path, not the code"
+		;;
 	patch-edits-another-path)
 		other_file=crates/identity/tests/shown.rs
 		mkdir -p "${other_file%/*}"
@@ -1372,10 +1446,10 @@ version = "0.1.0"
 	esac
 	if [ "$1" != head ]; then
 		git add -A
-		if [ -n "$link_path" ]; then
-			printf '%s' "$link_target" >"$FX/link-target"
-			link_blob=$(git hash-object -w "$FX/link-target")
-			git update-index --add --cacheinfo "120000,$link_blob,$link_path"
+		if [ -n "$head_path" ]; then
+			printf '%s' "$head_text" >"$FX/head-text"
+			head_blob=$(git hash-object -w "$FX/head-text")
+			git update-index --add --cacheinfo "$head_mode,$head_blob,$head_path"
 		fi
 		git commit -qm fixture
 	fi
@@ -1456,18 +1530,26 @@ version = "0.1.0"
 		package_id
 		diagnostic="$id${diagnostic#ID}"
 		;;
-	*@RUN@* | *@COPY@*)
+	*@RUN@* | *@COPY@* | *@NAME@*)
 		[ -f "$FX/copy-dir" ] || complain 'Kani never ran'
 		IFS= read -r run_dir <"$FX/run-dir"
 		IFS= read -r copy_dir <"$FX/copy-dir"
 		printf '%s\n' "$diagnostic" >"$FX/diagnostic"
-		sed "s|@RUN@|$run_dir|g; s|@COPY@|$copy_dir|g" "$FX/diagnostic" >"$FX/changed"
+		sed "s|@RUN@|$run_dir|g; s|@COPY@|$copy_dir|g; s|@NAME@|${copy_dir##*/}|g" "$FX/diagnostic" >"$FX/changed"
 		IFS= read -r diagnostic <"$FX/changed"
 		;;
 	esac
 	if [ "$1" = timeout ]; then
 		timeout_failure 'FAIL kani: the proofs did not pass'
 	elif [ -n "$diagnostic" ]; then
+		if [ -f "$FX/fitting-reasons" ]; then
+			expect_status 1
+			IFS= read -r actual_reason <"$FX/stderr" || complain 'missing diagnostic'
+			if grep -Fxq -e "${actual_reason#FAIL kani: }" "$FX/fitting-reasons"; then
+				diagnostic=${actual_reason#FAIL kani: }
+				log=
+			fi
+		fi
 		failure "FAIL kani: $diagnostic" "$log" "$log_mode"
 		case $1 in
 		head-target-dir)
@@ -1948,6 +2030,13 @@ fn hidden_case() {
 	run_case kani_checks_the_quoted_rule kani_case different-rule
 	run_case kani_refuses_a_patch_that_edits_the_proof kani_case patch-edits-proof
 	run_case patch_that_changes_another_path_fails kani_case patch-edits-another-path
+	run_case patch_that_renames_a_file_to_a_shipped_one_fails kani_case patch-moves-another-file
+	run_case patch_that_reads_another_file_for_a_shipped_one_fails kani_case patch-reads-another-file
+	run_case patch_that_deletes_a_shipped_file_fails kani_case patch-deletes-a-file
+	run_case patch_that_puts_a_link_in_place_of_a_shipped_file_fails kani_case patch-puts-a-link
+	run_case patch_that_changes_the_mode_of_a_shipped_file_fails kani_case patch-changes-a-mode
+	run_case patch_that_changes_a_file_name_with_a_blank_at_the_end_fails kani_case patch-changes-a-name-with-a-blank
+	run_case kani_refuses_a_reported_proof_that_is_not_in_the_list kani_case unlisted-proof
 	run_case kani_rejects_a_patch_that_does_not_apply kani_case patch-does-not-apply
 	run_case kani_does_not_count_a_compile_error kani_case compile-error
 	run_case kani_does_not_count_an_unrelated_check kani_case other-check
@@ -2031,6 +2120,8 @@ CASES
 	run_case condition_in_a_manifest_fails kani_case refused-text crates/identity/Cargo.toml 5 ': cfg is not allowed here' "[target.'cfg(panic = \"abort\")'.dependencies]"
 	run_case kani_settings_in_the_root_manifest_fail kani_case refused-text Cargo.toml 7 "$used_outside" '[workspace.metadata.kani]
 flags = { default-unwind = 1 }'
+	run_case kani_settings_in_the_root_manifest_fail_in_quotes kani_case refused-text Cargo.toml 7 "$used_outside" '[workspace.metadata."kani"]
+flags = { default-unwind = 1 }'
 	run_case kani_settings_in_the_root_manifest_fail_in_another_letter_case kani_case other-manifest
 	run_case kani_settings_in_the_root_manifest_fail_after_the_allowed_text kani_case refused-text Cargo.toml 8 "$used_outside" '[workspace.lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] } # shown'
@@ -2065,6 +2156,11 @@ over two lines */'
 	run_case path_that_is_not_allowed_fails_with_two_dots kani_case refused-path baseline crates/identity/src/../src/lib.rs
 	run_case path_that_is_not_allowed_fails_with_two_dots_below_the_copy kani_case refused-path baseline @COPY@/crates/identity/src/../src/lib.rs
 	run_case path_that_is_not_allowed_fails_in_a_proofs_folder kani_case refused-path baseline crates/identity/src/limit/proofs/mod.rs crates/identity/src/limit/proofs/mod.rs
+	run_case path_that_is_not_allowed_fails_in_a_proofs_folder_at_the_root kani_case refused-path baseline proofs/mod.rs proofs/mod.rs
+	run_case path_that_is_not_allowed_fails_with_a_dot_folder kani_case refused-path baseline @RUN@/cargo/registry/./src/x.rs
+	run_case path_that_is_not_allowed_fails_with_two_slashes kani_case refused-path baseline @RUN@/cargo/registry//src/x.rs
+	run_case path_that_is_not_allowed_fails_to_our_code_through_the_cargo_folder kani_case refused-path baseline "@RUN@/cargo/../@NAME@/$code"
+	run_case paths_of_other_packages_with_two_dots_pass kani_case other-package-with-two-dots
 	run_case path_that_is_not_allowed_fails_in_another_letter_case kani_case refused-path baseline crates/identity/src/limit/proofs.rs crates/identity/src/limit/Proofs.rs
 	run_case path_that_is_not_allowed_fails_outside_the_copy kani_case refused-path baseline /outside/shown.rs
 	run_case path_that_is_not_allowed_fails_beside_the_cargo_folder kani_case refused-path baseline @RUN@/cargo-other/shown.rs
@@ -2073,6 +2169,13 @@ over two lines */'
 	run_case variable_read_during_a_build_fails_with_a_value kani_case build-variable baseline '# env-dep:SHOWN=1'
 	run_case variable_read_during_a_build_fails_without_a_value kani_case build-variable baseline '# env-dep:SHOWN'
 	run_case variable_read_during_a_build_fails_after_a_planted_bug kani_case build-variable planted '# env-dep:SHOWN=1'
+	run_case variable_read_during_a_build_fails_as_a_version_without_a_value kani_case build-variable baseline '# env-dep:CARGO_PKG_VERSION'
+	run_case variable_read_during_a_build_fails_as_a_rust_version kani_case build-variable baseline '# env-dep:CARGO_PKG_RUST_VERSION=1.100'
+	run_case variable_read_during_a_build_fails_as_a_part_of_the_version kani_case build-variable baseline '# env-dep:CARGO_PKG_VERSION_MAJOR=1'
+	run_case variable_read_during_a_build_fails_in_another_letter_case kani_case build-variable baseline '# env-dep:cargo_pkg_version=1.0.0'
+	run_case variable_read_during_a_build_fails_after_the_allowed_line kani_case build-variable baseline '# env-dep:CARGO_PKG_VERSION=1.0.0
+# env-dep:SHOWN=1'
+	run_case package_version_read_during_a_build_passes kani_case package-version
 	run_case package_that_is_not_ours_fails_when_excluded_in_crates kani_case other-package excluded crates/outside
 	run_case package_that_is_not_ours_fails_when_excluded_outside_crates kani_case other-package excluded tools/outside
 	run_case package_that_is_not_ours_fails_outside_the_repository kani_case other-package outside-repository
