@@ -7,7 +7,6 @@ pub mod mutants;
 pub mod owners;
 pub mod red;
 pub mod scan;
-mod shell;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
