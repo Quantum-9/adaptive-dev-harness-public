@@ -24,6 +24,9 @@ rule='Red keeps the signal visible.'
 limits='One signal with no concurrent writers.'
 code=crates/identity/src/lib.rs
 patch=tests/kani/identity/$proof.patch
+proof_file=crates/identity/src/proofs.rs
+used_outside=' uses kani outside a proofs module'
+unreadable=' is not a readable proof'
 GIT_CONFIG_GLOBAL=$scratch/gitconfig
 GIT_CONFIG_NOSYSTEM=1
 export GIT_CONFIG_GLOBAL GIT_CONFIG_NOSYSTEM
@@ -118,84 +121,95 @@ FAKE
 	cat >"$FX/bin/cargo" <<'FAKE'
 #!/bin/sh
 set -eu
+if [ "${1-}" = kani ]; then
+	shift
+	exec cargo-kani "$@"
+fi
+case $PWD in
+"$TMPDIR"/kani.*/*) run_dir=${PWD%/*} ;;
+*) exit 96 ;;
+esac
+[ "${CARGO_HOME-}" = "$run_dir/cargo" ]
+printf '%s\n' "$run_dir" >"$FX/run-dir"
+printf '%s %s\n' "${1-}" "${RUSTUP_TOOLCHAIN-unset}" >>"$FX/toolchains"
 case ${1-} in
 fetch)
 	[ "$*" = 'fetch --locked' ]
-	case $PWD in
-	"$TMPDIR"/kani.*/*) run_dir=${PWD%/*} ;;
-	*) exit 96 ;;
-	esac
-	[ "${CARGO_HOME-}" = "$run_dir/cargo" ]
 	grep -qx 'rust-version = "1.100"' Cargo.toml
 	[ -f Cargo.lock ]
-	printf '%s\n' "$run_dir" >"$FX/run-dir"
 	env >"$FX/env-fetch"
 	printf 'fetch\n' >>"$FX/kani-calls"
 	if [ -f "$FX/fetch-fails" ]; then
 		cat "$FX/fetch.log" >&2
 		exit 19
 	fi
+	[ -f "$FX/real-fetch" ] || exit 0
 	;;
 metadata)
-	printf '%s\n' "$@" >"$FX/metadata-args"
-	[ "$#" -eq 5 ]
-	[ "$2" = --locked ] && [ "$3" = --no-deps ] && [ "$4" = --format-version ] && [ "$5" = 1 ] || exit 99
-	case $PWD in
-	"$TMPDIR"/kani.*/*) run_dir=${PWD%/*} ;;
-	*) exit 96 ;;
+	[ "${CARGO_NET_OFFLINE-}" = true ]
+	case "$*" in
+	'metadata --locked --no-deps --format-version 1') packages=own ;;
+	'metadata --locked --format-version 1') packages=all ;;
+	*) exit 99 ;;
 	esac
-	[ "${CARGO_HOME-}" = "$run_dir/cargo" ]
-	if [ -f "$FX/metadata-fails" ]; then
+	env >"$FX/env-metadata-$packages"
+	printf 'metadata\n' >>"$FX/kani-calls"
+	if [ -f "$FX/metadata-$packages-fails" ]; then
 		cat "$FX/metadata.log" >&2
 		exit 21
 	fi
-	target_kind=lib
-	if [ -f "$FX/target-kind" ]; then
-		IFS= read -r target_kind <"$FX/target-kind"
+	if [ "$packages" = all ]; then
+		RUSTC=$FIXTURE_RUSTC "$FIXTURE_CARGO" "$@" >"$FX/packages.json"
+		if [ -f "$FX/extra-package" ]; then
+			IFS= read -r extra_package <"$FX/extra-package"
+			sed "s|\"packages\":\[|&$extra_package,|" "$FX/packages.json" >"$FX/more-packages.json"
+			cp "$FX/more-packages.json" "$FX/packages.json"
+		fi
+		cat "$FX/packages.json"
+		exit 0
 	fi
-	package_id=path+file:///workspace/crates/identity#0.1.0
-	printf '{"packages":[{"name":"identity","version":"0.1.0","id":"%s",' "$package_id"
-	printf '"license":null,"license_file":null,"description":null,"source":null,"dependencies":[],"targets":['
-	printf '{"kind":["bin"],"crate_types":["bin"],"name":"identity","src_path":"/workspace/crates/identity/src/main.rs","edition":"2021","doc":true,"doctest":false,"test":true},'
-	if [ "$target_kind" = custom-build ]; then
-		printf '{"kind":["custom-build"],"crate_types":["bin"],"name":"build-script-build","src_path":"/workspace/crates/identity/build.rs","edition":"2021","doc":false,"doctest":false,"test":false},'
-		target_kind=lib
-	fi
-	printf '{"kind":["%s"],"crate_types":["%s"],"name":"identity","src_path":"/workspace/crates/identity/src/lib.rs","edition":"2021","doc":true,"doctest":true,"test":true}' "$target_kind" "$target_kind"
-	printf '],"features":{},"manifest_path":"/workspace/crates/identity/Cargo.toml","metadata":null,"publish":null,'
-	printf '"authors":[],"categories":[],"keywords":[],"readme":null,"repository":null,"homepage":null,"documentation":null,'
-	printf '"edition":"2021","links":null,"default_run":null,"rust_version":null}],"workspace_members":["%s"],' "$package_id"
-	printf '"workspace_default_members":["%s"],"resolve":null,"target_directory":"/workspace/target","build_directory":"/workspace/target","version":1,"workspace_root":"/workspace","metadata":null}\n' "$package_id"
 	;;
 check)
 	: >"$FX/check-started"
-	[ "$*" = 'check --locked --workspace' ]
+	[ "$*" = 'check --locked --workspace --message-format json' ]
 	[ "${CARGO_NET_OFFLINE-}" = true ]
-	case $PWD in
-	"$TMPDIR"/kani.*/*) run_dir=${PWD%/*} ;;
-	*) exit 96 ;;
-	esac
-	[ "${CARGO_HOME-}" = "$run_dir/cargo" ]
 	[ "${CARGO_TARGET_DIR-}" = "$run_dir/build" ]
 	[ "${CARGO_BUILD_BUILD_DIR-}" = "$run_dir/build" ]
 	grep -qx 'rust-version = "1.100"' Cargo.toml
 	[ -f Cargo.lock ]
-	printf '%s\n' "$run_dir" >"$FX/run-dir"
-	env >"$FX/env-check"
-	printf 'check\n' >>"$FX/kani-calls"
-	if [ -f "$FX/check-fails" ]; then
-		cat "$FX/check.log" >&2
-		exit 23
+	if grep -rFxq '    false' crates; then
+		printf 'fake cargo: check ran in a copy with a planted bug\n' >&2
+		exit 94
 	fi
-	mkdir -p "$CARGO_TARGET_DIR/debug/deps"
-	sed "s|@COPY@|$PWD|g" "$FX/dep-template" >"$CARGO_TARGET_DIR/debug/deps/identity.d"
-	;;
-kani)
-	shift
-	exec cargo-kani "$@"
+	if [ -f "$FX/named-by-check" ]; then
+		mkdir -p "$CARGO_TARGET_DIR/debug/deps"
+		cp "$FX/named-by-check" "$CARGO_TARGET_DIR/debug/deps/named.d"
+	fi
+	if grep -rlx 'compile_error!("[0-9a-f]\{32\}");' crates >"$FX/marked-now"; then
+		env >"$FX/env-marked"
+		printf 'marked\n' >>"$FX/kani-calls"
+		cat "$FX/marked-now" >>"$FX/marked"
+		IFS= read -r marked_file <"$FX/marked-now"
+		sed -n 's/^compile_error!("\([0-9a-f]*\)");$/\1/p' "$marked_file" >"$FX/marker"
+		cat "$FX/marker" >>"$FX/markers"
+		if [ -f "$FX/marker-output" ]; then
+			IFS= read -r marker <"$FX/marker"
+			sed "s|@MARKER@|$marker|g" "$FX/marker-output" >"$FX/marked.log"
+			cat "$FX/marked.log"
+			exit 101
+		fi
+	else
+		env >"$FX/env-check"
+		printf 'check\n' >>"$FX/kani-calls"
+		if [ -f "$FX/check-fails" ]; then
+			cat "$FX/check.log" >&2
+			exit 23
+		fi
+	fi
 	;;
 *) exit 99 ;;
 esac
+RUSTC=$FIXTURE_RUSTC exec "$FIXTURE_CARGO" "$@"
 FAKE
 	cat >"$FX/rustup-home/toolchains/nightly-fixture/bin/rustc" <<'FAKE'
 #!/bin/sh
@@ -213,11 +227,11 @@ case $PWD in
 *) exit 96 ;;
 esac
 [ "${CARGO_HOME-}" = "$run_dir/cargo" ]
+[ "${CARGO_TARGET_DIR-}" = "$run_dir/target" ]
 printf '%s\n' "$run_dir" >"$FX/run-dir"
+printf '%s\n' "$PWD" >"$FX/copy-dir"
 grep -qx 'rust-version = "1.100"' Cargo.toml
-if grep -Fxq '    false' crates/identity/src/lib.rs ||
-	{ [ -f crates/identity/src/sub/shipped.rs ] && grep -Fxq '    false' crates/identity/src/sub/shipped.rs; } ||
-	{ [ -f 'crates/identity/src/sub/shipped file.rs' ] && grep -Fxq '    false' 'crates/identity/src/sub/shipped file.rs'; }; then
+if grep -rFxq '    false' crates; then
 	harness=
 	package=
 	for arg in "$@"; do
@@ -237,6 +251,13 @@ env >"$FX/env-$run"
 if [ -x "$FX/hang" ]; then
 	exec "$FX/hang"
 fi
+deps=$CARGO_TARGET_DIR/kani/fixture/debug/deps
+mkdir -p "$deps"
+for crate in identity other; do
+	if [ -f "$FX/dep-$run-$crate" ]; then
+		sed "s|@COPY@|$PWD|g; s|@RUN@|$run_dir|g" "$FX/dep-$run-$crate" >"$deps/$crate.d"
+	fi
+done
 cat "$FX/$run.log"
 IFS= read -r status <"$FX/$run.status"
 exit "$status"
@@ -533,6 +554,12 @@ failure() {
 		if [ "${3-}" = marker ]; then
 			grep -Fxq -f "$log" "$log_path" || complain 'the log did not confirm that both processes survived TERM'
 			log=$log_path
+		elif [ "${3-}" = contains ]; then
+			if ! grep -Fq -f "$log" "$log_path"; then
+				cat "$log"
+				complain "the text above is not in the reported log $log_path"
+			fi
+			log=$log_path
 		else
 			equal_file "$log_path" "$log"
 		fi
@@ -659,19 +686,55 @@ timeout_failure() {
 
 write_patch() {
 	destination=$1
-	changed_file=$2
+	shift
 	mkdir -p "$(dirname "$destination")"
 	printf 'Rule: %s\nSource: %s\nLimits: %s\n\n' "$rule" "$source_file" "$limits" >"$destination"
-	git diff -- "$changed_file" >>"$destination"
-	git checkout -- "$changed_file"
+	git diff -- "$@" >>"$destination"
+	git checkout -- "$@"
+}
+
+break_rule() {
+	sed 's/^    true$/    false/' "$1" >"$FX/changed"
+	cp "$FX/changed" "$1"
+}
+
+plant() {
+	git add -- "$1"
+	break_rule "$1"
+	write_patch "$patch" "$1"
+}
+
+put_above() {
+	printf '%s\n' "$1" >"$FX/changed"
+	cat "$code" >>"$FX/changed"
+	cp "$FX/changed" "$code"
+}
+
+write_workspace() {
+	printf '[workspace]\n%s\nresolver = "2"\n\n[workspace.package]\nrust-version = "1.100.1"\n' "$1" >Cargo.toml
+}
+
+write_package() {
+	mkdir -p "$1/src"
+	printf '[package]\nname = "%s"\nversion = "0.1.0"\nedition = "2021"\n' "$2" >"$1/Cargo.toml"
+}
+
+write_lock() {
+	printf 'version = 4\n\n[[package]]\nname = "identity"\nversion = "0.1.0"\n%s' "$1" >Cargo.lock
+}
+
+compiled_by_kani() {
+	for compiled_run in baseline planted; do
+		printf '%s\n' "$1" >>"$FX/dep-$compiled_run-identity"
+	done
 }
 
 kani_fixture() {
 	kani_archive
-	mkdir -p crates/identity/src tests/kani/identity docs
-	printf '[workspace]\nmembers = ["crates/identity"]\n\n[workspace.package]\nrust-version = "1.100.1"\n' >Cargo.toml
-	printf 'version = 4\n' >Cargo.lock
-	printf '[package]\nname = "identity"\nversion = "0.1.0"\nedition = "2021"\n' >crates/identity/Cargo.toml
+	write_package crates/identity identity
+	mkdir -p tests/kani/identity docs
+	write_workspace 'members = ["crates/identity"]'
+	write_lock ''
 	cat >"$code" <<'FIXTURE'
 #[cfg(kani)]
 mod proofs;
@@ -689,11 +752,12 @@ fn red_is_needed() {
 }
 FIXTURE
 	printf '%s\n' "$rule" >"$source_file"
-	printf 'crates/identity/src/lib.rs:\n' >"$FX/dep-template"
+	compiled_by_kani "@RUN@/target/kani/fixture/debug/deps/identity.d: $code crates/identity/src/proofs.rs"
+	compiled_by_kani ''
+	compiled_by_kani "$code:"
+	compiled_by_kani 'crates/identity/src/proofs.rs:'
 	git add Cargo.toml Cargo.lock crates docs
-	sed 's/^    true$/    false/' "$code" >"$FX/changed"
-	cp "$FX/changed" "$code"
-	write_patch "$patch" "$code"
+	plant "$code"
 	write_kani_log "$full_proof" SUCCESSFUL 1 >"$FX/baseline.log"
 	printf 'Manual Harness Summary:\nComplete - 1 successfully verified harnesses, 0 failures, 1 total.\n' >>"$FX/baseline.log"
 	write_kani_log "$full_proof" FAILED 0 "proof: $rule" >"$FX/planted.log"
@@ -702,12 +766,116 @@ FIXTURE
 	printf '1\n' >"$FX/planted.status"
 }
 
+kani_passed() {
+	success "$proof: $rule [$source_file] Limits: $limits" 'pass kani: 1 proofs, 1 planted bugs caught'
+}
+
+package_id() {
+	[ -f "$FX/packages.json" ] || complain 'cargo metadata never listed all packages'
+	tr '{,' '[\n*]' <"$FX/packages.json" >"$FX/package-lines"
+	while IFS= read -r line; do
+		case $line in
+		'"id":"'*outside[#@]0.1.0\")
+			id=${line#'"id":"'}
+			id=${id%\"}
+			return
+			;;
+		esac
+	done <"$FX/package-lines"
+	complain 'Cargo lists no package outside'
+}
+
+unshipped_case() {
+	kani_fixture
+	subject=crates/identity/src/helper.rs
+	log_mode=contains
+	log=$FX/unshipped.log
+	printf '"reason":"build-finished"\n' >"$log"
+	printf 'pub fn helper() -> bool {\n    true\n}\n' >"$subject"
+	case $1 in
+	read-as-text)
+		printf '\npub const TEXT: &str = include_str!("helper.rs");\n' >>"$code"
+		compiled_by_kani "$subject:"
+		;;
+	test-module) printf '\n#[cfg(test)]\nmod helper;\n' >>"$code" ;;
+	other-package)
+		rm "$subject"
+		subject=crates/outside/src/lib.rs
+		write_workspace 'members = ["crates/identity"]
+exclude = ["crates/outside"]'
+		write_package crates/outside outside
+		printf 'pub fn helper() -> bool {\n    true\n}\n' >"$subject"
+		;;
+	adds-file) rm "$subject" ;;
+	esac
+	plant "$code"
+	git add -A
+	git commit -qm fixture
+	run kani
+	kani_passed
+	rm "$patch"
+	case $1 in
+	other-package) patch=tests/kani/outside/$proof.patch ;;
+	named-in-a-dependency-file) printf '%s:\n' "$subject" >"$FX/named-by-check" ;;
+	other-error)
+		printf '%s\n' "$2" >"$FX/marker-output"
+		log_mode=
+		log=$FX/marked.log
+		;;
+	esac
+	case $1 in
+	adds-mod-line)
+		break_rule "$subject"
+		printf '\nmod helper;\n' >>"$code"
+		write_patch "$patch" "$subject" "$code"
+		;;
+	adds-file)
+		printf 'pub fn helper() -> bool {\n    false\n}\n' >"$subject"
+		printf '\nmod helper;\n' >>"$code"
+		git add -N -- "$subject"
+		write_patch "$patch" "$subject" "$code"
+		git reset -q -- "$subject"
+		rm "$subject"
+		log=
+		;;
+	*) plant "$subject" ;;
+	esac
+	git add -- crates tests
+	git commit -qm 'other planted bug'
+	run kani
+	failure "FAIL kani: $proof.patch changes $subject, not the code" "$log" "$log_mode"
+}
+
+two_different_markers() {
+	[ -f "$FX/markers" ] || complain 'cargo check never ran with a marker'
+	{
+		IFS= read -r first_marker
+		IFS= read -r second_marker
+	} <"$FX/markers" || complain 'cargo check did not run with a marker twice'
+	[ "$first_marker" != "$second_marker" ] || complain "the marker $first_marker was used twice"
+}
+
+new_marker_case() {
+	kani_fixture
+	git add -A
+	git commit -qm fixture
+	run kani
+	kani_passed
+	run kani
+	kani_passed
+	two_different_markers
+	if grep -Fq "$second_marker" "$FX/env-marked"; then
+		complain 'the marker is in a variable'
+	fi
+}
+
 kani_case() {
 	kani_fixture
 	diagnostic=
 	log=
+	log_mode=
 	link_path=
-	proof_file=crates/identity/src/proofs.rs
+	marked_file=$code
 	case $1 in
 	head)
 		git add -A
@@ -771,25 +939,9 @@ FIXTURE
 		printf 'const PROOFS_ONLY: &[u8] = b"#![cfg(kani)]";\n' >crates/identity/src/extra.rs
 		diagnostic='crates/identity/src/extra.rs:1 uses kani outside a proofs module'
 		;;
-	stub)
-		printf '\nfn stub() {}\n' >>crates/identity/src/proofs.rs
-		diagnostic='crates/identity/src/proofs.rs replaces code'
-		;;
 	hidden-proof)
-		if [ "$2" = undeclared ]; then
-			mkdir -p crates/identity/src/unused
-			proof_file=crates/identity/src/unused/proofs.rs
-			printf '%s\n' '#![cfg(kani)]' >"$proof_file"
-		fi
-		printf '%s\n' '#[kani::proof]' >>"$proof_file"
-		case $2 in
-		feature)
-			printf '\n[features]\noptional = []\n' >>crates/identity/Cargo.toml
-			printf '%s\n' '#[cfg(feature = "optional")]' >>"$proof_file"
-			;;
-		cfg) printf '%s\n' '#[cfg(any())]' >>"$proof_file" ;;
-		esac
-		printf '%s\n' 'fn hidden_case() {' '    kani::cover!(true);' '}' >>"$proof_file"
+		mkdir -p "$2"
+		printf '%s\n' '#![cfg(kani)]' '#[kani::proof]' 'fn hidden_case() {' '    kani::cover!(true);' '}' >"$2/proofs.rs"
 		diagnostic='hidden_case did not run'
 		log=$FX/baseline.log
 		;;
@@ -812,11 +964,8 @@ FIXTURE
 		link_target=../proofs.rs
 		mkdir -p "${link_path%/*}"
 		printf '%s\n' '#[cfg(kani)]' 'mod proofs;' >crates/identity/src/unused/mod.rs
-		{
-			printf '%s\n' '#[cfg(any())]' 'mod unused;' ''
-			cat "$code"
-		} >"$FX/changed"
-		cp "$FX/changed" "$code"
+		printf '\n#[cfg(test)]\nmod unused;\n' >>"$code"
+		plant "$code"
 		diagnostic="$link_path is not an ordinary file"
 		;;
 	link-elsewhere)
@@ -840,7 +989,7 @@ FIXTURE
 		diagnostic="$proof_file:2 is not a readable proof"
 		;;
 	contract-hidden)
-		printf '%s\n' '#[kani::proof_for_contract(super::visible)]' '#[cfg(any())]' 'fn hidden_case() {' '    kani::cover!(true);' '}' >>"$proof_file"
+		printf '%s\n' '#[kani::proof_for_contract(super::visible)]' 'fn hidden_case() {' '    kani::cover!(true);' '}' >>"$proof_file"
 		diagnostic="$proof_file:7 is not a readable proof"
 		;;
 	proof-parameters)
@@ -851,29 +1000,10 @@ FIXTURE
 	proof-attributes)
 		{
 			sed -n '1,2p' "$proof_file"
-			printf '%s\n' '#[cfg(all())]' '#[cfg(not(any()))]'
+			printf '%s\n' '#[kani::unwind(3)]'
 			sed '1,2d' "$proof_file"
 		} >"$FX/changed"
 		cp "$FX/changed" "$proof_file"
-		;;
-	proof-only-helper)
-		helper=crates/identity/src/helper.rs
-		printf 'pub fn helper() -> bool {\n    true\n}\n' >"$helper"
-		git add -- "$helper"
-		sed 's/^    true$/    false/' "$helper" >"$FX/changed"
-		cp "$FX/changed" "$helper"
-		write_patch "$patch" "$helper"
-		diagnostic="$proof.patch changes $helper, not the code"
-		;;
-	shipped-subfolder)
-		sub_file=$2
-		mkdir -p "${sub_file%/*}"
-		printf 'pub fn shipped() -> bool {\n    true\n}\n' >"$sub_file"
-		git add -- "$sub_file"
-		sed 's/^    true$/    false/' "$sub_file" >"$FX/changed"
-		cp "$FX/changed" "$sub_file"
-		write_patch "$patch" "$sub_file"
-		printf '%s\n' "$3" >"$FX/dep-template"
 		;;
 	rename | copy)
 		from=docs/transfer.rs
@@ -899,12 +1029,217 @@ FIXTURE
 		log=$FX/fetch.log
 		printf '%s\n' 'fake Cargo could not fetch the locked dependencies' >"$log"
 		;;
-	metadata-kind)
-		printf '%s\n' "$2" >"$FX/target-kind"
-		diagnostic='a package of ours runs code during the build'
+	refused-text)
+		mkdir -p "$(dirname "$2")"
+		printf 'pub fn x() {}\n' >crates/identity/src/x.rs
+		printf '%s\n' "$5" >>"$2"
+		plant "$code"
+		diagnostic="$2:$3$4"
 		;;
+	planted-text)
+		break_rule "$code"
+		printf '%s\n' "$4" >>"$code"
+		write_patch "$patch" "$code"
+		diagnostic="$code:$2$3"
+		;;
+	text-above-head | text-above-planted)
+		printf 'pub fn x() {}\n' >crates/identity/src/x.rs
+		printf 'pub fn shown() {}\n' >crates/identity/src/shown.rs
+		printf '\nmod shown;\n' >>"$code"
+		plant "$code"
+		if [ "$1" = text-above-head ]; then
+			put_above "$3"
+		else
+			break_rule "$code"
+			put_above "$3"
+			write_patch "$patch" "$code"
+		fi
+		diagnostic="$code:$2$used_outside"
+		;;
+	allowed-words)
+		cat >crates/identity/src/extra.rs <<'FIXTURE'
+#[cfg(windows)]
+pub const SYSTEM: &str = "windows";
+#[cfg(unix)]
+pub const SYSTEM: &str = "unix";
+#[cfg(test)]
+pub fn only_in_tests() {}
+#[cfg(target_os = "linux")]
+pub fn linux() {}
+#[cfg(not(windows))]
+pub fn not_windows() {}
+#[cfg(any(windows, unix))]
+pub fn any_system() {}
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn nested() {}
+pub fn cfg_value() -> bool {
+    cfg!(target_os = "macos") || cfg!(not(any(windows, test)))
+}
+pub const WORDS: [&str; 5] = ["kani", "proofs", "cfg-clippy", "cfg_attr", "include"];
+FIXTURE
+		printf '\nmod extra;\n' >>"$code"
+		printf '\n[workspace.lints.rust]\nunexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }\n' >>Cargo.toml
+		printf 'include = ["src/**/*.rs"]\n\n[target.%s.dependencies]\n' "'cfg(windows)'" >>crates/identity/Cargo.toml
+		mkdir -p crates/judge/src crates/identity/tests
+		printf '    const PROOFS_ONLY: &[u8] = b"#![cfg(kani)]";\n' >crates/judge/src/mutants.rs
+		printf '// kani\n' >crates/identity/tests/words.rs
+		plant "$code"
+		;;
+	allowed-proof-text)
+		sed 's/the signal visible\./the signal \\x23 visible./' "$proof_file" >"$FX/changed"
+		printf '%s\n' '// proof' >>"$FX/changed"
+		cp "$FX/changed" "$proof_file"
+		;;
+	shipped)
+		mkdir -p "$(dirname "$2")"
+		printf '%b' "$4" >"$2"
+		if [ -n "$3" ]; then printf '\n%s\n' "$3" >>"$code"; fi
+		plant "$code"
+		plant "$2"
+		compiled_by_kani "$5"
+		marked_file=$2
+		;;
+	two-shipped-files | two-markers)
+		helper=crates/identity/src/helper.rs
+		printf 'pub fn helper() -> bool {\n    true\n}\n' >"$helper"
+		printf '\nmod helper;\n' >>"$code"
+		git add -- "$helper" "$code"
+		break_rule "$helper"
+		break_rule "$code"
+		write_patch "$patch" "$helper" "$code"
+		compiled_by_kani "$helper:"
+		;;
+	read-by-kani)
+		mkdir -p "$(dirname "$3")"
+		printf 'first line\n%s\n' "$5" >"$3"
+		if [ "$2" != none ]; then
+			printf '%s:\n' "$3" >>"$FX/dep-$2-identity"
+			diagnostic="$3:2$4"
+		fi
+		;;
+	other-manifest)
+		manifest=cargo.toml
+		if [ -e "$manifest" ]; then manifest=docs/cargo.toml; fi
+		printf '[workspace.metadata.kani]\nflags = { default-unwind = 1 }\n' >"$manifest"
+		diagnostic="$manifest:1$used_outside"
+		;;
+	unlisted-proofs-file)
+		printf '%s\n' '#![cfg(kani)]' >docs/proofs.rs
+		compiled_by_kani 'docs/proofs.rs:'
+		diagnostic="docs/proofs.rs:1$used_outside"
+		;;
+	refused-path)
+		if [ "$#" -eq 4 ]; then
+			mkdir -p "$(dirname "$4")"
+			printf 'pub fn shown() {}\n' >"$4"
+		fi
+		printf '%s:\n' "$3" >>"$FX/dep-$2-identity"
+		diagnostic="Kani compiled $3, which is not allowed"
+		;;
+	build-variable)
+		printf '\n%s\n' "$3" >>"$FX/dep-$2-identity"
+		diagnostic='the code reads SHOWN during a build'
+		;;
+	other-packages-dependency-file)
+		for compiled_run in baseline planted; do
+			cat >"$FX/dep-$compiled_run-other" <<'FIXTURE'
+@RUN@/target/kani/fixture/debug/deps/other.d: @RUN@/cargo/registry/src/fixture/other-1.0.0/src/lib.rs @RUN@/target/kani/fixture/debug/build/other/out/made\ file.rs
+
+@RUN@/cargo/registry/src/fixture/other-1.0.0/src/lib.rs:
+@RUN@/target/kani/fixture/debug/build/other/out/made\ file.rs:
+
+# env-dep:CARGO_PKG_VERSION=1.0.0
+# env-dep:SHOWN
+FIXTURE
+		done
+		;;
+	no-dependency-file)
+		rm "$FX/dep-$2-identity"
+		diagnostic='cannot read what Kani compiled'
+		;;
+	no-rust-file-of-ours)
+		printf '%s\n' '@RUN@/cargo/registry/src/fixture/other-1.0.0/src/lib.rs:' "$source_file:" >"$FX/dep-baseline-identity"
+		diagnostic='cannot read what Kani compiled'
+		;;
+	other-package)
+		printf '\n[dependencies]\n' >>crates/identity/Cargo.toml
+		package_source=
+		case $2 in
+		excluded)
+			write_workspace "members = [\"crates/identity\"]
+exclude = [\"$3\"]"
+			write_package "$3" outside
+			printf 'pub fn shown() {}\n' >"$3/src/lib.rs"
+			printf 'outside = { path = "../../%s" }\n' "$3" >>crates/identity/Cargo.toml
+			;;
+		outside-repository)
+			write_package "$FX/outside" outside
+			printf 'pub fn shown() {}\n' >"$FX/outside/src/lib.rs"
+			printf 'outside = { path = "%s" }\n' "$FX/outside" >>crates/identity/Cargo.toml
+			;;
+		patch)
+			write_workspace 'members = ["crates/identity"]
+exclude = ["tools/outside"]'
+			printf '\n[patch.crates-io]\noutside = { path = "tools/outside" }\n' >>Cargo.toml
+			write_package tools/outside outside
+			printf 'pub fn shown() {}\n' >tools/outside/src/lib.rs
+			printf 'outside = "0.1.0"\n' >>crates/identity/Cargo.toml
+			;;
+		git)
+			write_package "$FX/outside" outside
+			printf 'pub fn shown() {}\n' >"$FX/outside/src/lib.rs"
+			git -C "$FX/outside" init -q
+			git -C "$FX/outside" add -A
+			git -C "$FX/outside" commit -qm fixture
+			outside_commit=$(git -C "$FX/outside" rev-parse HEAD)
+			printf 'outside = { git = "file://%s" }\n' "$FX/outside" >>crates/identity/Cargo.toml
+			package_source="source = \"git+file://$FX/outside#$outside_commit\"
+"
+			: >"$FX/real-fetch"
+			;;
+		esac
+		write_lock "dependencies = [
+ \"outside\",
+]
+
+[[package]]
+name = \"outside\"
+version = \"0.1.0\"
+$package_source"
+		diagnostic='ID is neither ours nor from crates.io'
+		;;
+	registry-package)
+		printf '{"name":"outside","version":"0.1.0","id":"%s#outside@0.1.0","source":"%s","dependencies":[],"targets":[{"kind":["lib"],"crate_types":["lib"],"name":"outside","src_path":"/outside/src/lib.rs"},{"kind":["custom-build"],"crate_types":["bin"],"name":"build-script-build","src_path":"/outside/build.rs"}],"features":{},"manifest_path":"/outside/Cargo.toml"}\n' "$2" "$2" >"$FX/extra-package"
+		if [ "$3" = refused ]; then diagnostic='ID is neither ours nor from crates.io'; fi
+		;;
+	code-in-the-build)
+		diagnostic='a package of ours runs code during the build'
+		case $2 in
+		build-script) printf 'fn main() {}\n' >crates/identity/build.rs ;;
+		procedural-macro)
+			write_workspace 'members = ["crates/identity", "crates/made"]'
+			write_package crates/made made
+			printf '\n[lib]\nproc-macro = true\n' >>crates/made/Cargo.toml
+			printf 'pub fn shown() {}\n' >crates/made/src/lib.rs
+			write_lock '
+[[package]]
+name = "made"
+version = "0.1.0"
+'
+			;;
+		esac
+		;;
+	needs-kani)
+		printf '\npub fn other() {\n    only_in_a_proof();\n}\n' >>"$code"
+		plant "$code"
+		diagnostic='could not build the shipped code'
+		log_mode=contains
+		log=$FX/build-error.log
+		printf 'only_in_a_proof\n' >"$log"
+		;;
+	committed-toolchain) printf '[toolchain]\nchannel = "nightly-fixture"\n' >rust-toolchain.toml ;;
 	metadata-fails)
-		: >"$FX/metadata-fails"
+		: >"$FX/metadata-$2-fails"
 		diagnostic='could not read the packages'
 		log=$FX/metadata.log
 		n=1
@@ -913,16 +1248,18 @@ FIXTURE
 			n=$((n + 1))
 		done >"$log"
 		;;
-	metadata-ordinary) ;;
+	metadata-ordinary)
+		mkdir -p crates/identity/tests crates/identity/examples crates/identity/benches
+		printf 'fn main() {}\n' >crates/identity/src/main.rs
+		cp crates/identity/src/main.rs crates/identity/examples/shown.rs
+		cp crates/identity/src/main.rs crates/identity/benches/shown.rs
+		printf '#[test]\nfn shown() {}\n' >crates/identity/tests/shown.rs
+		;;
 	check-fails)
 		: >"$FX/check-fails"
 		diagnostic='could not build the shipped code'
 		log=$FX/check.log
 		printf '%s\n' 'fake Cargo could not check the shipped code' >"$log"
-		;;
-	empty-deps)
-		: >"$FX/dep-template"
-		diagnostic='cannot read what the build compiled'
 		;;
 	env-isolation) ;;
 	whole-fail)
@@ -995,10 +1332,19 @@ FIXTURE
 		diagnostic="the rule of $proof is not in $source_file"
 		;;
 	patch-edits-proof)
-		proof_file=crates/identity/src/proofs.rs
 		printf '\nfn unrelated() {}\n' >>"$proof_file"
 		write_patch "$patch" "$proof_file"
 		diagnostic="$proof.patch changes $proof_file, not the code"
+		log_mode=contains
+		log=$FX/unshipped.log
+		printf '"reason":"build-finished"\n' >"$log"
+		;;
+	patch-edits-another-path)
+		other_file=crates/identity/tests/shown.rs
+		mkdir -p "${other_file%/*}"
+		printf 'fn shown() -> bool {\n    true\n}\n' >"$other_file"
+		plant "$other_file"
+		diagnostic="$proof.patch changes $other_file, not the code"
 		;;
 	patch-does-not-apply)
 		sed 's/^    true$/    false == false/' "$code" >"$FX/changed"
@@ -1062,13 +1408,14 @@ FIXTURE
 		kani_sentinel=1
 		rustup_home=$FX/wrong-rustup
 		RUSTUP_HOME=$FX/rustup-home
+		RUSTUP_TOOLCHAIN=wrong-toolchain
 		CARGO_NET_OFFLINE=true
 		CARGO_HOME=$FX/wrong-cargo
 		CARGO_TARGET_DIR=$FX/wrong-target
 		CARGO_BUILD_BUILD_DIR=$FX/wrong-build
 		export GIT_SENTINEL CARGO_SENTINEL RUST_SENTINEL KANI_SENTINEL RUSTUP_SENTINEL \
 			git_sentinel cargo_sentinel rust_sentinel kani_sentinel rustup_home \
-			RUSTUP_HOME CARGO_NET_OFFLINE CARGO_HOME CARGO_TARGET_DIR CARGO_BUILD_BUILD_DIR
+			RUSTUP_HOME RUSTUP_TOOLCHAIN CARGO_NET_OFFLINE CARGO_HOME CARGO_TARGET_DIR CARGO_BUILD_BUILD_DIR
 		;;
 	inherited-git)
 		git init -q "$FX/other-repo"
@@ -1098,22 +1445,34 @@ FIXTURE
 	head-cargo-dir)
 		[ ! -e "$FX/archived-kani-proofs-ran" ] || complain "archived script ran with $2 in HEAD"
 		;;
-	metadata-kind | metadata-fails)
-		[ ! -e "$FX/check-started" ] ||
-			complain "cargo check ran despite expected refusal: $diagnostic${2:+ ($2)}"
+	code-in-the-build | other-package | registry-package | metadata-fails)
+		if [ -n "$diagnostic" ] && [ -e "$FX/check-started" ]; then
+			complain "cargo check ran despite expected refusal: $diagnostic ($2)"
+		fi
+		;;
+	esac
+	case $diagnostic in
+	"ID is "*)
+		package_id
+		diagnostic="$id${diagnostic#ID}"
+		;;
+	*@RUN@* | *@COPY@*)
+		[ -f "$FX/copy-dir" ] || complain 'Kani never ran'
+		IFS= read -r run_dir <"$FX/run-dir"
+		IFS= read -r copy_dir <"$FX/copy-dir"
+		printf '%s\n' "$diagnostic" >"$FX/diagnostic"
+		sed "s|@RUN@|$run_dir|g; s|@COPY@|$copy_dir|g" "$FX/diagnostic" >"$FX/changed"
+		IFS= read -r diagnostic <"$FX/changed"
 		;;
 	esac
 	if [ "$1" = timeout ]; then
 		timeout_failure 'FAIL kani: the proofs did not pass'
 	elif [ -n "$diagnostic" ]; then
-		failure "FAIL kani: $diagnostic" "$log"
+		failure "FAIL kani: $diagnostic" "$log" "$log_mode"
 		case $1 in
 		head-target-dir)
 			[ ! -e "$FX/archived-kani-proofs-ran" ] || complain "archived script ran with $2 in HEAD"
 			equal_file "$FX/kani-calls" /dev/null
-			;;
-		metadata-kind | metadata-fails)
-			lines "$FX/metadata-args" metadata --locked --no-deps --format-version 1
 			;;
 		dirty-kani-script)
 			equal_file "$FX/downloads" /dev/null
@@ -1132,8 +1491,22 @@ FIXTURE
 			;;
 		esac
 	else
-		success "$proof: $rule [$source_file] Limits: $limits" 'pass kani: 1 proofs, 1 planted bugs caught'
-		lines "$FX/kani-calls" fetch check baseline planted
+		kani_passed
+		if [ "$1" = two-markers ]; then
+			two_different_markers
+			return
+		fi
+		if [ "$1" = two-shipped-files ]; then
+			lines "$FX/kani-calls" fetch metadata metadata check baseline marked marked planted
+			sort "$FX/marked" >"$FX/marked-files"
+			lines "$FX/marked-files" "$helper" "$code"
+		else
+			lines "$FX/kani-calls" fetch metadata metadata check baseline marked planted
+			lines "$FX/marked" "$marked_file"
+		fi
+		if [ "$1" = committed-toolchain ]; then
+			lines "$FX/toolchains" 'fetch 1.100.1' 'metadata 1.100.1' 'metadata 1.100.1' 'check 1.100.1' 'check 1.100.1'
+		fi
 		[ ! -e "$FX/working-tree-marker" ] || complain 'working-tree script ran instead of HEAD'
 		IFS= read -r run_dir <"$FX/run-dir" || complain 'missing recorded RUN directory'
 		case $run_dir in
@@ -1141,7 +1514,7 @@ FIXTURE
 		esac
 		[ ! -e "$run_dir" ] || complain "RUN remains after success: $run_dir"
 		if [ "$1" = env-isolation ]; then
-			for env_file in "$FX/env-fetch" "$FX/env-check" "$FX/env-baseline" "$FX/env-planted" "$FX/env-rustup"; do
+			for env_file in "$FX/env-fetch" "$FX/env-metadata-own" "$FX/env-metadata-all" "$FX/env-check" "$FX/env-marked" "$FX/env-baseline" "$FX/env-planted" "$FX/env-rustup"; do
 				[ -f "$env_file" ] || complain "missing env snapshot: $env_file"
 				while IFS= read -r line; do
 					name=${line%%=*}
@@ -1152,6 +1525,9 @@ FIXTURE
 					esac
 				done <"$env_file"
 				grep -Fxq "RUSTUP_HOME=$FX/rustup-home" "$env_file" || complain "RUSTUP_HOME missing in ${env_file##*/}"
+				if grep -Fxq 'RUSTUP_TOOLCHAIN=wrong-toolchain' "$env_file"; then
+					complain "RUSTUP_TOOLCHAIN leaked into ${env_file##*/}"
+				fi
 			done
 			if grep -Fxq 'CARGO_NET_OFFLINE=true' "$FX/env-fetch"; then
 				complain 'CARGO_NET_OFFLINE=true leaked into fetch'
@@ -1482,6 +1858,9 @@ run_case kani_install_reuses_archive_and_checks_toolchain_again kani_install reu
 case $system in
 MINGW* | MSYS*) ;;
 *)
+	FIXTURE_CARGO=$(CDPATH='' cd "$repo" && RUSTUP_AUTO_INSTALL=0 rustup which cargo)
+	FIXTURE_RUSTC=$(CDPATH='' cd "$repo" && RUSTUP_AUTO_INSTALL=0 rustup which rustc)
+	export FIXTURE_CARGO FIXTURE_RUSTC
 	run_case kani_rejects_arguments usage_error kani 'expected no arguments' identity
 	run_case kani_checks_head_and_catches_the_planted_bug kani_case head
 	run_case kani_ignores_working_tree_pin_changes kani_case dirty-pins
@@ -1503,20 +1882,32 @@ MINGW* | MSYS*) ;;
 	run_case kani_allows_the_judge_mutants_proofs_line kani_case judge-mutants-allowed
 	run_case kani_refuses_extra_text_on_the_judge_mutants_proofs_line kani_case judge-mutants-extra
 	run_case kani_refuses_the_judge_mutants_proofs_line_in_another_file kani_case judge-mutants-wrong-file
-	run_case kani_refuses_a_patch_that_edits_a_proof_only_helper kani_case proof-only-helper
-	run_case kani_accepts_a_shipped_file_in_a_subfolder_relative kani_case shipped-subfolder crates/identity/src/sub/shipped.rs 'crates/identity/src/sub/shipped.rs:'
-	run_case kani_accepts_a_shipped_file_in_a_subfolder_absolute kani_case shipped-subfolder crates/identity/src/sub/shipped.rs '@COPY@/crates/identity/src/sub/shipped.rs:'
-	run_case kani_accepts_a_shipped_file_with_a_space_in_path kani_case shipped-subfolder 'crates/identity/src/sub/shipped file.rs' 'crates/identity/src/sub/shipped\ file.rs:'
+	shipped_text='pub fn shipped() -> bool {\n    true\n}\n'
+	sub=crates/identity/src/sub
+	run_case kani_accepts_a_shipped_file_in_a_subfolder_relative kani_case shipped $sub/shipped.rs '#[path = "sub/shipped.rs"]
+mod shipped;' "$shipped_text" "$sub/shipped.rs:"
+	run_case kani_accepts_a_shipped_file_in_a_subfolder_absolute kani_case shipped $sub/shipped.rs '#[path = "sub/shipped.rs"]
+mod shipped;' "$shipped_text" "@COPY@/$sub/shipped.rs:"
+	run_case kani_accepts_a_shipped_file_with_a_space_in_path kani_case shipped "$sub/shipped file.rs" '#[path = "sub/shipped file.rs"]
+mod shipped;' "$shipped_text" "$sub/shipped\ file.rs:"
 	run_case kani_strips_inherited_env_and_isolates_cargo kani_case env-isolation
 	run_case kani_refuses_a_planted_file_rename kani_case rename
 	run_case kani_refuses_a_planted_file_copy kani_case copy
 	run_case kani_accepts_a_wrapped_source_rule kani_case wrapped
 	run_case kani_requires_one_rust_version kani_case rust-version
 	run_case kani_refuses_conditional_code_outside_proofs kani_case kani-outside
-	run_case kani_refuses_stubs_in_proofs kani_case stub
-	run_case kani_requires_a_feature_gated_proof_to_run kani_case hidden-proof feature
-	run_case kani_requires_a_cfg_gated_proof_to_run kani_case hidden-proof cfg
-	run_case kani_requires_an_undeclared_proof_to_run kani_case hidden-proof undeclared
+	run_case kani_refuses_a_feature_gated_proof kani_case refused-text "$proof_file" 8 "$unreadable" '#[kani::proof]
+#[cfg(feature = "optional")]
+fn hidden_case() {
+    kani::cover!(true);
+}'
+	run_case kani_refuses_a_cfg_gated_proof kani_case refused-text "$proof_file" 8 "$unreadable" '#[kani::proof]
+#[cfg(windows)]
+fn hidden_case() {
+    kani::cover!(true);
+}'
+	run_case kani_requires_an_undeclared_proof_to_run kani_case hidden-proof crates/identity/src/unused
+	run_case kani_requires_a_proof_outside_crates_to_run kani_case hidden-proof docs
 	run_case kani_rejects_an_archive_that_omits_committed_files kani_case archive-ignore
 	run_case kani_rejects_an_archive_that_substitutes_blob_bytes kani_case archive-subst
 	run_case kani_refuses_a_cfg_disabled_proof_link kani_case link-proof
@@ -1528,10 +1919,9 @@ MINGW* | MSYS*) ;;
 	run_case kani_refuses_a_reported_contract_proof kani_case contract-shown
 	run_case kani_refuses_an_unreported_contract_proof kani_case contract-hidden
 	run_case kani_refuses_imported_proof_attribute kani_case proof-form '#[proof]'
-	run_case kani_refuses_macro_proof kani_case proof-form 'macro_rules! proof { () => {} }'
-	run_case kani_refuses_proof_in_a_comment kani_case proof-form '// proof'
+	run_case kani_allows_proof_and_an_escape_in_a_proofs_file kani_case allowed-proof-text
 	run_case kani_refuses_a_proof_with_parameters kani_case proof-parameters
-	run_case kani_accepts_several_one_line_proof_attributes kani_case proof-attributes
+	run_case kani_accepts_an_unwind_limit_on_a_proof kani_case proof-attributes
 	run_case kani_refuses_an_unguarded_proofs_declaration kani_case ordinary-reference 'mod proofs;'
 	run_case kani_refuses_a_proofs_path_attribute kani_case ordinary-reference '#[path = "proofs.rs"] mod hidden;'
 	run_case kani_refuses_a_proofs_include kani_case ordinary-reference 'include!("proofs.rs");'
@@ -1539,12 +1929,10 @@ MINGW* | MSYS*) ;;
 	run_case kani_refuses_a_planted_proofs_path_attribute kani_case planted-reference '#[path = "proofs.rs"] mod hidden;'
 	run_case kani_refuses_a_planted_proofs_include kani_case planted-reference 'include!("proofs.rs");'
 	run_case kani_refuses_failed_dependency_fetch kani_case fetch
-	run_case kani_refuses_workspace_custom_build_targets kani_case metadata-kind custom-build
-	run_case kani_refuses_workspace_proc_macro_targets kani_case metadata-kind proc-macro
 	run_case kani_allows_ordinary_workspace_targets kani_case metadata-ordinary
-	run_case kani_refuses_failed_metadata_and_reports_exact_log_tail kani_case metadata-fails
+	run_case kani_refuses_failed_metadata_and_reports_exact_log_tail kani_case metadata-fails own
+	run_case kani_refuses_failed_metadata_of_all_packages_and_reports_exact_log_tail kani_case metadata-fails all
 	run_case kani_refuses_failed_shipped_code_check kani_case check-fails
-	run_case kani_refuses_empty_dependency_report kani_case empty-deps
 	run_case kani_reports_whole_run_failure_and_exact_log_tail kani_case whole-fail
 	run_case kani_rejects_a_run_with_no_proofs kani_case no-proofs
 	run_case kani_rejects_inconsistent_summary kani_case bad-report
@@ -1559,10 +1947,160 @@ MINGW* | MSYS*) ;;
 	run_case kani_refuses_repeated_limits kani_case duplicate-limits
 	run_case kani_checks_the_quoted_rule kani_case different-rule
 	run_case kani_refuses_a_patch_that_edits_the_proof kani_case patch-edits-proof
+	run_case patch_that_changes_another_path_fails kani_case patch-edits-another-path
 	run_case kani_rejects_a_patch_that_does_not_apply kani_case patch-does-not-apply
 	run_case kani_does_not_count_a_compile_error kani_case compile-error
 	run_case kani_does_not_count_an_unrelated_check kani_case other-check
 	run_case kani_does_not_count_a_different_failed_proof kani_case wrong-proof
+	run_case file_that_no_mod_line_loads_is_not_shipped unshipped_case no-mod-line
+	run_case file_that_is_only_read_as_text_is_not_shipped unshipped_case read-as-text
+	run_case file_behind_a_test_module_is_not_shipped unshipped_case test-module
+	run_case file_of_a_package_outside_the_build_is_not_shipped unshipped_case other-package
+	run_case file_named_only_in_a_dependency_file_is_not_shipped unshipped_case named-in-a-dependency-file
+	run_case patch_that_adds_the_mod_line_for_a_helper_fails unshipped_case adds-mod-line
+	run_case patch_that_adds_a_file_fails unshipped_case adds-file
+	message='{"reason":"compiler-message","message":{"rendered":"'
+	run_case other_error_does_not_make_a_file_shipped_as_a_warning unshipped_case other-error \
+		"${message}warning: @MARKER@\",\"\$message_type\":\"diagnostic\",\"children\":[],\"level\":\"warning\",\"message\":\"@MARKER@\",\"spans\":[],\"code\":null}}"
+	run_case other_error_does_not_make_a_file_shipped_in_a_longer_message unshipped_case other-error \
+		"${message}error: @MARKER@ is not all\",\"\$message_type\":\"diagnostic\",\"children\":[],\"level\":\"error\",\"message\":\"@MARKER@ is not all\",\"spans\":[],\"code\":null}}"
+	run_case other_error_does_not_make_a_file_shipped_only_in_rendered unshipped_case other-error \
+		"${message}error: @MARKER@\",\"\$message_type\":\"diagnostic\",\"children\":[],\"level\":\"error\",\"message\":\"another error\",\"spans\":[],\"code\":null}}"
+	run_case marker_is_new_in_every_run_and_in_no_variable new_marker_case
+
+	other=crates/identity/src/extra.rs
+	while IFS='|' read -r suffix word text; do
+		run_case "forbidden_word_in_the_code_fails_$suffix" kani_case refused-text "$code" 7 ": $word is not allowed here" "$text" </dev/null
+	done <<'CASES'
+cfg_attr|cfg_attr|#[cfg_attr(windows, allow(dead_code))] pub fn shown() {}
+cfg_select|cfg_select|cfg_select! { windows => { pub fn shown() {} } _ => { pub fn shown() {} } }
+macro_rules|macro_rules|macro_rules! shown { () => {}; }
+include|include|include!("x.rs");
+include_import|include|use std::include as load;
+debug_assert|debug_assert|pub fn shown() { debug_assert!(true); }
+debug_assert_eq|debug_assert_eq|pub fn shown() { debug_assert_eq!(1, 1); }
+debug_assert_ne|debug_assert_ne|pub fn shown() { debug_assert_ne!(1, 2); }
+in_a_comment|include|// include
+in_a_longer_text|cfg_attr|pub const SHOWN: &str = "cfg_attr here";
+bare_cfg|cfg|// cfg
+raw_cfg|cfg|#[r#cfg(panic = "abort")] pub fn shown() {}
+cfg_with_a_space|cfg|#[cfg (windows)] pub fn shown() {}
+cfg_panic|cfg|#[cfg(panic = "abort")] pub fn shown() {}
+cfg_feature|cfg|#[cfg(feature = "x")] pub fn shown() {}
+cfg_debug_assertions|cfg|#[cfg(debug_assertions)] pub fn shown() {}
+cfg_target_arch|cfg|#[cfg(target_arch = "x86_64")] pub fn shown() {}
+cfg_nested|cfg|#[cfg(any(unix, not(panic = "abort")))] pub fn shown() {}
+cfg_empty_any|cfg|#[cfg(any())] pub fn shown() {}
+cfg_empty_all|cfg|#[cfg(all())] pub fn shown() {}
+cfg_macro|cfg|pub fn shown() -> bool { cfg!(debug_assertions) }
+CASES
+	run_case forbidden_word_in_the_code_fails_cfg_over_two_lines kani_case refused-text "$code" 7 ': cfg is not allowed here' '#[cfg(any(windows,
+    unix))]
+pub fn shown() {}'
+	run_case forbidden_word_in_the_code_fails_in_an_unloaded_file kani_case refused-text "$other" 1 ': include is not allowed here' '// include'
+	run_case forbidden_word_in_the_code_fails_in_a_planted_copy kani_case planted-text 7 ': include is not allowed here' '// include'
+	run_case forbidden_word_in_the_code_fails_as_a_planted_condition kani_case planted-text 7 ': cfg is not allowed here' '#[cfg(panic = "abort")] pub fn shown() {}'
+	while IFS='|' read -r suffix word text; do
+		run_case "forbidden_word_in_a_proofs_file_fails_$suffix" kani_case refused-text "$proof_file" 7 ": $word is not allowed here" "$text" </dev/null
+	done <<'CASES'
+mod|mod|mod shown {}
+include|include|use std::include as load;
+impl|impl|struct Shown; impl Shown { fn shown() {} }
+macro_rules|macro_rules|macro_rules! shown { () => {}; }
+in_a_comment|impl|// impl
+in_a_quoted_text|include|const SHOWN: &str = "include";
+CASES
+	while IFS='|' read -r suffix text; do
+		run_case "other_attribute_in_a_proofs_file_fails_$suffix" kani_case refused-text "$proof_file" 8 "$unreadable" "#[kani::proof]
+$text
+fn other_case() {
+    kani::cover!(true);
+}" </dev/null
+	done <<'CASES'
+path|#[path = "x.rs"]
+stub|#[kani::stub(a, b)]
+stub_verified|#[kani::stub_verified(a)]
+solver|#[kani::solver(bin = "x")]
+should_panic|#[kani::should_panic]
+no_mangle|#[unsafe(no_mangle)]
+unwind_without_a_number|#[kani::unwind(LIMIT)]
+CASES
+	run_case other_attribute_in_a_proofs_file_fails_as_a_character_in_a_text kani_case refused-text "$proof_file" 7 "$unreadable" 'const SHOWN: &str = "#";'
+	run_case escape_in_a_manifest_fails kani_case refused-text crates/identity/Cargo.toml 5 ': \ is not allowed here' 'description = "\u0061"'
+	run_case escape_in_a_manifest_fails_in_another_letter_case kani_case refused-text docs/cArGo.ToMl 1 ': \ is not allowed here' 'description = "\u0061"'
+	run_case condition_in_a_manifest_fails kani_case refused-text crates/identity/Cargo.toml 5 ': cfg is not allowed here' "[target.'cfg(panic = \"abort\")'.dependencies]"
+	run_case kani_settings_in_the_root_manifest_fail kani_case refused-text Cargo.toml 7 "$used_outside" '[workspace.metadata.kani]
+flags = { default-unwind = 1 }'
+	run_case kani_settings_in_the_root_manifest_fail_in_another_letter_case kani_case other-manifest
+	run_case kani_settings_in_the_root_manifest_fail_after_the_allowed_text kani_case refused-text Cargo.toml 8 "$used_outside" '[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] } # shown'
+	run_case kani_lint_line_in_the_manifest_of_a_package_fails kani_case refused-text crates/identity/Cargo.toml 6 "$used_outside" '[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }'
+	run_case other_module_named_proofs_fails kani_case refused-text "$code" 7 "$used_outside" 'mod proofs { pub fn shown() {} }'
+	run_case other_module_named_proofs_fails_in_another_file kani_case refused-text "$other" 1 "$used_outside" 'mod proofs { pub fn shown() {} }'
+	run_case kani_inside_a_cfg_attr_fails kani_case refused-text "$code" 7 "$used_outside" '#[cfg_attr(kani, path = "x.rs")] mod shown;'
+	run_case file_that_only_kani_reads_is_checked_as_a_text_file kani_case read-by-kani baseline crates/identity/src/shown.txt "$used_outside" '// kani'
+	run_case file_that_only_kani_reads_is_checked_outside_crates kani_case read-by-kani baseline docs/shown.rs "$used_outside" '// kani'
+	run_case file_that_only_kani_reads_is_checked_for_other_words kani_case read-by-kani baseline docs/shown.txt ': macro_rules is not allowed here' '// macro_rules'
+	run_case file_that_only_kani_reads_is_checked_after_a_planted_bug kani_case read-by-kani planted docs/shown.txt "$used_outside" '// kani'
+	run_case file_that_only_kani_reads_is_checked_as_a_proofs_file_outside_crates kani_case unlisted-proofs-file
+	run_case file_that_kani_does_not_read_may_name_it kani_case read-by-kani none docs/shown.txt '' '// kani'
+	for place in head planted; do
+		run_case "text_above_a_declaration_fails_directly_in_$place" kani_case "text-above-$place" 2 '#[path = "x.rs"]'
+		run_case "text_above_a_declaration_fails_before_a_blank_line_in_$place" kani_case "text-above-$place" 3 '#[path = "x.rs"]
+'
+		run_case "text_above_a_declaration_fails_to_a_shipped_file_in_$place" kani_case "text-above-$place" 2 '#[path = "shown.rs"]'
+		run_case "text_above_a_declaration_fails_before_a_long_comment_in_$place" kani_case "text-above-$place" 4 '#[path = "x.rs"]
+/* a comment
+over two lines */'
+		run_case "text_above_a_declaration_fails_as_an_inner_attribute_in_$place" kani_case "text-above-$place" 2 '#![allow(dead_code)]'
+	done
+
+	run_case kani_is_reported_before_an_earlier_forbidden_word kani_case refused-text "$code" 8 "$used_outside" '// include
+// kani'
+	run_case unreadable_proof_is_reported_before_an_earlier_forbidden_word kani_case refused-text "$proof_file" 8 "$unreadable" 'mod shown {}
+#[inline]'
+	run_case code_that_only_builds_under_kani_fails kani_case needs-kani
+	run_case path_that_is_not_allowed_fails_through_proc kani_case refused-path baseline "/proc/self/cwd/$code"
+	run_case path_that_is_not_allowed_fails_with_two_dots kani_case refused-path baseline crates/identity/src/../src/lib.rs
+	run_case path_that_is_not_allowed_fails_with_two_dots_below_the_copy kani_case refused-path baseline @COPY@/crates/identity/src/../src/lib.rs
+	run_case path_that_is_not_allowed_fails_in_a_proofs_folder kani_case refused-path baseline crates/identity/src/limit/proofs/mod.rs crates/identity/src/limit/proofs/mod.rs
+	run_case path_that_is_not_allowed_fails_in_another_letter_case kani_case refused-path baseline crates/identity/src/limit/proofs.rs crates/identity/src/limit/Proofs.rs
+	run_case path_that_is_not_allowed_fails_outside_the_copy kani_case refused-path baseline /outside/shown.rs
+	run_case path_that_is_not_allowed_fails_beside_the_cargo_folder kani_case refused-path baseline @RUN@/cargo-other/shown.rs
+	run_case path_that_is_not_allowed_fails_above_the_cargo_folder kani_case refused-path baseline @RUN@/cargo/../shown.rs
+	run_case path_that_is_not_allowed_fails_after_a_planted_bug kani_case refused-path planted "/proc/self/cwd/$code"
+	run_case variable_read_during_a_build_fails_with_a_value kani_case build-variable baseline '# env-dep:SHOWN=1'
+	run_case variable_read_during_a_build_fails_without_a_value kani_case build-variable baseline '# env-dep:SHOWN'
+	run_case variable_read_during_a_build_fails_after_a_planted_bug kani_case build-variable planted '# env-dep:SHOWN=1'
+	run_case package_that_is_not_ours_fails_when_excluded_in_crates kani_case other-package excluded crates/outside
+	run_case package_that_is_not_ours_fails_when_excluded_outside_crates kani_case other-package excluded tools/outside
+	run_case package_that_is_not_ours_fails_outside_the_repository kani_case other-package outside-repository
+	run_case package_that_is_not_ours_fails_through_patch kani_case other-package patch
+	run_case package_that_is_not_ours_fails_from_git kani_case other-package git
+	run_case package_that_is_not_ours_fails_from_another_registry kani_case registry-package registry+https://example.invalid/index refused
+	run_case package_that_is_not_ours_fails_from_a_similar_registry kani_case registry-package registry+https://github.com/rust-lang/crates.io-index-copy refused
+	run_case package_from_crates_io_with_a_build_script_passes kani_case registry-package registry+https://github.com/rust-lang/crates.io-index allowed
+	run_case build_script_and_procedural_macro_of_ours_fail_build_script kani_case code-in-the-build build-script
+	run_case build_script_and_procedural_macro_of_ours_fail_procedural_macro kani_case code-in-the-build procedural-macro
+	run_case missing_dependency_files_of_kani_fail kani_case no-dependency-file baseline
+	run_case missing_dependency_files_of_kani_fail_after_a_planted_bug kani_case no-dependency-file planted
+	run_case missing_dependency_files_of_kani_fail_without_a_rust_file_of_ours kani_case no-rust-file-of-ours
+	run_case committed_toolchain_file_does_not_choose_cargo kani_case committed-toolchain
+
+	run_case allowed_conditions_and_quoted_words_pass kani_case allowed-words
+	main_text='fn shipped() -> bool {\n    true\n}\n\nfn main() {\n    shipped();\n}\n'
+	run_case shipped_files_in_every_place_pass_main kani_case shipped crates/identity/src/main.rs '' "$main_text" crates/identity/src/main.rs:
+	run_case shipped_files_in_every_place_pass_bin kani_case shipped crates/identity/src/bin/x.rs '' "$main_text" crates/identity/src/bin/x.rs:
+	run_case shipped_files_in_every_place_pass_nested_module kani_case shipped $sub/shipped.rs 'mod sub {
+    pub mod shipped;
+}' "$shipped_text" $sub/shipped.rs:
+	run_case shipped_files_in_every_place_pass_path kani_case shipped crates/identity/src/named.rs '#[path = "named.rs"]
+mod shipped;' "$shipped_text" crates/identity/src/named.rs:
+	run_case shipped_files_in_every_place_pass_without_a_last_line_break kani_case shipped crates/identity/src/shipped.rs 'mod shipped;' "$shipped_text// end" crates/identity/src/shipped.rs:
+	run_case variables_and_paths_of_other_packages_pass kani_case other-packages-dependency-file
+	run_case patch_that_changes_two_shipped_files_passes kani_case two-shipped-files
+	run_case marker_is_new_for_each_file_in_one_run kani_case two-markers
 	run_case kani_limit_kills_a_term_ignoring_process_and_child kani_case timeout
 	;;
 esac
