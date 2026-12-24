@@ -1,11 +1,11 @@
+#[cfg(kani)]
+mod proofs;
+
 use std::collections::BTreeMap;
 use std::io::{self, Write};
 
 use crate::Result;
 use crate::history::{self, Listing};
-
-#[cfg(kani)]
-mod proofs;
 
 pub type Map = BTreeMap<String, String>;
 

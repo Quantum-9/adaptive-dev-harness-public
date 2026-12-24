@@ -32,8 +32,12 @@ kani_home=$kani_tools/kani-$kani_version
 read -r kani_channel <"$kani_home/rust-toolchain-version" || [ -n "$kani_channel" ]
 
 kani_ready() {
-	kani_lines=$(grep -c '^rust-version = "[0-9]*\.[0-9]*\.[0-9]*"$' "$kani_dir/Cargo.toml") || :
-	[ "$kani_lines" = 1 ] || kani_fail 'cannot find rust-version'
+	kani_rust=$(sed -n 's/^rust-version = "\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)"$/\1/p' "$kani_dir/Cargo.toml")
+	case $kani_rust in
+	'' | *"
+"*) kani_fail 'cannot find rust-version' ;;
+	*) ;;
+	esac
 	# EXTERNAL: https://github.com/model-checking/kani/blob/kani-0.68.0/rust-toolchain.toml Kani is built with a nightly compiler whose patch number is always 0, and it has no option to ignore rust-version.
 	sed 's/^\(rust-version = "[0-9]*\.[0-9]*\)\.[0-9]*"$/\1"/' "$kani_dir/Cargo.toml" >"$kani_run/Cargo.toml"
 	mv "$kani_run/Cargo.toml" "$kani_dir/Cargo.toml"
@@ -46,52 +50,172 @@ kani_copy() {
 	kani_ready
 }
 
-kani_listed() {
-	kani_bad=$(awk -v names="$kani_run/listed" '
-		function bad() { print NR; failed = 1; exit }
-		{ sub(/^[ \t]+/, ""); sub(/[ \t\r]+$/, "") }
-		NR == 1 {
-			if ($0 != "#![cfg(kani)]") { print "start"; failed = 1; exit }
+kani_check_proofs() {
+	kani_bad=$(kani_names=$kani_run/listed awk '
+		function refuse(reason) { print reason; refused = 1; exit }
+		NR == 1 && $0 != "#![cfg(kani)]" { refuse(" does not start with #![cfg(kani)]") }
+		NR == 1 { next }
+		word == "" && match(" " $0 " ", /[^A-Za-z0-9_](mod|include|impl|macro_rules)[^A-Za-z0-9_]/) {
+			word = ":" NR ": " substr(" " $0, RSTART + 1, RLENGTH - 2) " is not allowed here"
+		}
+		{ sub(/^[ \t]+/, ""); sub(/[ \t]+$/, "") }
+		$0 == "#[kani::proof]" && !open { open = 1; next }
+		/^#\[kani::unwind\([0-9]+\)\]$/ { next }
+		open && /^fn [A-Za-z0-9_]+\(\) \{$/ {
+			open = 0
+			sub(/^fn /, "")
+			sub(/\(.*$/, "")
+			print >>ENVIRON["kani_names"]
 			next
 		}
-		$0 == "#[kani::proof]" { if (open) bad(); open = 1; next }
-		{ text = $0; gsub(/"proof: /, "", text) }
-		text ~ /proof/ { bad() }
-		!open || /^#\[.*\]$/ { next }
-		!/^fn [A-Za-z0-9_]+\(\) \{$/ { bad() }
-		{ open = 0; sub(/^fn /, ""); sub(/\(.*$/, ""); print >>names }
-		END { if (!failed && (NR == 0 || open)) print (NR ? NR : "start") }
-	' "$1")
-	case $kani_bad in
-	'') ;;
-	start) kani_fail "$kani_path does not start with #![cfg(kani)]" ;;
-	*) kani_fail "$kani_path:$kani_bad is not a readable proof" ;;
-	esac
+		open || /#/ { refuse(":" NR " is not a readable proof") }
+		END {
+			if (refused) exit
+			if (NR == 0) print " does not start with #![cfg(kani)]"
+			else if (open) print ":" NR " is not a readable proof"
+			else if (word != "") print word
+		}
+	' "$kani_dir/$kani_path")
+	[ -z "$kani_bad" ] || kani_fail "$kani_path$kani_bad"
 }
 
-kani_sources() {
+kani_check_code() {
+	kani_bad=$(kani_code=$kani_path awk '
+		function outside(line) { print ":" line " uses kani outside a proofs module"; refused = 1; exit }
+		function after_condition(text) {
+			if (sub(/^(windows|unix|test|target_os[ \t]*=[ \t]*"[A-Za-z0-9_]+")[ \t]*/, "", text)) return text
+			if (!sub(/^(not|any|all)\([ \t]*/, "", text)) return ""
+			do text = after_condition(text)
+			while (sub(/^,[ \t]*/, "", text) && text !~ /^\)/)
+			return sub(/^\)[ \t]*/, "", text) ? text : ""
+		}
+		function without_conditions(text, done, start, rest) {
+			text = " " text
+			while (match(text, /[^A-Za-z0-9_]cfg!?\(/)) {
+				start = RSTART
+				rest = after_condition(substr(text, RSTART + RLENGTH))
+				if (rest !~ /^\)/) break
+				done = done substr(text, 1, start)
+				text = rest
+			}
+			return done text
+		}
+		function without_names(text) {
+			if (path ~ /\.rs$/) gsub(/"[A-Za-z_-]+"/, "\"\"", text)
+			return " " text " "
+		}
+		BEGIN {
+			path = ENVIRON["kani_code"]
+			manifest = tolower(path) ~ /(^|\/)cargo\.toml$/
+			words = manifest ? "cfg" : "cfg|cfg_attr|cfg_select|macro_rules|include|debug_assert|debug_assert_eq|debug_assert_ne"
+		}
+		NR == 1 && $0 == "#[cfg(kani)]" {
+			if ((getline second) > 0 && second == "mod proofs;") next
+			outside(1)
+		}
+		{ line = $0; sub(/^[ \t]+/, "", line) }
+		path == "crates/judge/src/mutants.rs" && line == "const PROOFS_ONLY: &[u8] = b\"#![cfg(kani)]\";" { next }
+		path == "Cargo.toml" && line == "unexpected_cfgs = { level = \"warn\", check-cfg = [\"cfg(kani)\"] }" { next }
+		without_names($0) ~ /[^A-Za-z0-9_](kani|proofs)[^A-Za-z0-9_]/ { outside(NR) }
+		form != "" { next }
+		manifest && index($0, "\\") { form = "\\"; place = NR; next }
+		{ line = without_names(without_conditions($0)) }
+		match(line, "[^A-Za-z0-9_](" words ")[^A-Za-z0-9_]") { form = substr(line, RSTART + 1, RLENGTH - 2); place = NR }
+		END { if (!refused && form != "") print ":" place ": " form " is not allowed here" }
+	' "$kani_dir/$kani_path")
+	[ -z "$kani_bad" ] || kani_fail "$kani_path$kani_bad"
+}
+
+kani_rules() {
 	: >"$kani_run/listed"
-	find "$kani_dir/crates" -type f \( -name '*.rs' -o -name Cargo.toml \) >"$kani_run/sources"
+	while IFS= read -r kani_path; do
+		kani_check_proofs
+	done <"$kani_run/proof-files"
+	while IFS= read -r kani_path; do
+		[ -f "$kani_dir/$kani_path" ] || continue
+		kani_check_code
+	done <"$kani_run/code-files"
+}
+
+kani_read() {
+	: >"$kani_run/read-files"
+	find "$kani_run/target" -type f -name '*.d' >"$kani_run/dep-files"
 	while IFS= read -r kani_file; do
-		kani_path=${kani_file#"$kani_dir"/}
+		kani_bad=$(kani_root=$kani_run kani_from=$kani_dir awk '
+			BEGIN { run = ENVIRON["kani_root"]; copy = ENVIRON["kani_from"] "/" }
+			NR == FNR { head[$0]; next }
+			sub(/^# env-dep:/, "") {
+				sub(/=.*$/, "")
+				if (!reads++) variable = $0
+				next
+			}
+			!sub(/:$/, "") { next }
+			{ written = $0; gsub(/\\ /, " ") }
+			index($0, copy) == 1 { $0 = substr($0, length(copy) + 1) }
+			!/\/proofs\/mod\.rs$/ && (run "/all/" $0) in head { ours = 1; print >>(run "/read-files"); next }
+			{ while (sub(/\/[^\/]+\/\.\.\//, "/")); }
+			index($0, run "/cargo/") != 1 && index($0, run "/target/") != 1 { bad = written; exit }
+			END {
+				if (bad != "") print "Kani compiled " bad ", which is not allowed"
+				else if (ours && reads) print "the code reads " variable " during a build"
+			}
+		' "$kani_run/files" "$kani_file")
+		[ -z "$kani_bad" ] || kani_fail "$kani_bad"
+	done <"$kani_run/dep-files"
+	grep -q '^crates/.*\.rs$' "$kani_run/read-files" || kani_fail 'cannot read what Kani compiled'
+	sort -u "$kani_run/read-files" >"$kani_run/read-once"
+	while IFS= read -r kani_path; do
 		case $kani_path in
-		*/proofs.rs)
-			! grep -q 'stub' "$kani_file" || kani_fail "$kani_path replaces code"
-			kani_listed "$kani_file"
-			continue
-			;;
-		*) ;;
+		crates/proofs.rs | crates/*/proofs.rs) ;;
+		*) kani_check_code ;;
 		esac
-		kani_line=$(kani_path=$kani_path awk '
-			{ sub(/^[ \t]+/, ""); sub(/[ \t\r]+$/, "") }
-			ENVIRON["kani_path"] == "crates/judge/src/mutants.rs" && $0 == "const PROOFS_ONLY: &[u8] = b\"#![cfg(kani)]\";" { next }
-			open && $0 != "mod proofs;" { print NR; exit }
-			open { open = 0; next }
-			$0 == "#[cfg(kani)]" { open = 1; next }
-			/(^|[^A-Za-z0-9_])(kani([^A-Za-z0-9_]|$)|mod proofs([^A-Za-z0-9_]|$)|proofs\.rs([^A-Za-z0-9_]|$))/ { print NR; exit }
-		' "$kani_file")
-		[ -z "$kani_line" ] || kani_fail "$kani_path:$kani_line uses kani outside a proofs module"
-	done <"$kani_run/sources"
+	done <"$kani_run/read-once"
+}
+
+kani_cargo() {
+	kani_log=$kani_run/$1.log
+	shift
+	kani_status=0
+	(
+		cd "$kani_run/all" || exit 125
+		RUSTUP_TOOLCHAIN=$kani_rust
+		CARGO_TARGET_DIR=$kani_run/build
+		CARGO_BUILD_BUILD_DIR=$kani_run/build
+		export RUSTUP_TOOLCHAIN CARGO_TARGET_DIR CARGO_BUILD_BUILD_DIR
+		exec cargo "$@"
+	) </dev/null >"$kani_log" 2>&1 || kani_status=$?
+}
+
+kani_packages() {
+	kani_ids=$kani_run/$1
+	kani_cargo "$@"
+	[ "$kani_status" -eq 0 ] || kani_fail 'could not read the packages'
+	awk '
+		/^\{/ {
+			gsub(/\\./, "?")
+			count = split($0, part, "\"")
+			for (i = 1; i < count; i += 2) {
+				depth += gsub(/[[{]/, "", part[i]) - gsub(/[]}]/, "", part[i])
+				if (part[i + 2] !~ /^:/) continue
+				if (depth == 1) section = part[i + 1]
+				if (depth == 3 && section == "packages" && part[i + 1] == "id") print part[i + 3]
+			}
+		}
+	' "$kani_log" >"$kani_ids"
+	[ -s "$kani_ids" ] || kani_fail 'could not read the packages'
+}
+
+kani_shipped() {
+	kani_marker=$(od -An -N 16 -t x1 /dev/urandom)
+	kani_marker=$(printf '%s' "$kani_marker" | tr -d ' \n')
+	cp "$kani_run/all/$1" "$kani_run/unmarked.rs"
+	printf '\ncompile_error!("%s");\n' "$kani_marker" >>"$kani_run/all/$1"
+	kani_cargo shipped check --locked --workspace --message-format json
+	if [ "$kani_status" -eq 0 ] || ! grep -Fq "\"level\":\"error\",\"message\":\"$kani_marker\"" "$kani_log"; then
+		kani_fail "$kani_short.patch changes $1, not the code"
+	fi
+	kani_log=
+	cp "$kani_run/unmarked.rs" "$kani_run/all/$1"
 }
 
 kani_field() {
@@ -105,6 +229,8 @@ s/^$1: //p" "$2")
 }
 
 kani_call() {
+	rm -rf "$kani_run/target"
+	mkdir "$kani_run/target"
 	kani_status=0
 	(
 		cd "$kani_dir" || exit 125
@@ -114,41 +240,39 @@ kani_call() {
 		CARGO_TARGET_DIR=$kani_run/target
 		export PATH RUSTUP_TOOLCHAIN CARGO_TARGET_DIR
 		exec sh "$kani_run/all/scripts/proof-limit.sh" "$kani_home/bin/cargo-kani" kani --output-format terse "$@"
-	) >"$kani_log" 2>&1 || kani_status=$?
+	) </dev/null >"$kani_log" 2>&1 || kani_status=$?
 	kani_last=$(awk '/^Complete - / { last = $0 } END { print last }' "$kani_log")
 }
 
+awk '{ sub(/^[^\t]*\t/, "") } /(^|\/)proofs\.rs$/' "$kani_run/tree" >"$kani_run/proof-files"
+awk '
+	{ sub(/^[^\t]*\t/, "") }
+	/(^|\/)proofs\.rs$/ { next }
+	/^crates\/[^\/]*\/src\/.*\.rs$/ || tolower($0) ~ /(^|\/)cargo\.toml$/
+' "$kani_run/tree" >"$kani_run/code-files"
 kani_dir=$kani_run/all
 kani_ready
-kani_sources
-kani_log=$kani_run/fetch.log
-(cd "$kani_dir" && exec cargo fetch --locked) >"$kani_log" 2>&1 || kani_fail 'could not fetch dependencies'
+kani_rules
+kani_cargo fetch fetch --locked
+[ "$kani_status" -eq 0 ] || kani_fail 'could not fetch dependencies'
 CARGO_NET_OFFLINE=true
 export CARGO_NET_OFFLINE
 
-kani_log=$kani_run/metadata.log
-(cd "$kani_dir" && exec cargo metadata --locked --no-deps --format-version 1) >"$kani_run/packages" 2>"$kani_log" || kani_fail 'could not read the packages'
+kani_packages our-packages metadata --locked --no-deps --format-version 1
+if grep -Eq '"kind":\["(custom-build|proc-macro)"\]' "$kani_log"; then
+	kani_log=
+	kani_fail 'a package of ours runs code during the build'
+fi
+kani_packages all-packages metadata --locked --format-version 1
 kani_log=
-! grep -Eq '"kind":\["(custom-build|proc-macro)"\]' "$kani_run/packages" || kani_fail 'a package of ours runs code during the build'
+kani_other=$(awk '
+	NR == FNR { ours[$0]; next }
+	!($0 in ours) && index($0, "registry+https://github.com/rust-lang/crates.io-index#") != 1 { print; exit }
+' "$kani_run/our-packages" "$kani_run/all-packages")
+[ -z "$kani_other" ] || kani_fail "$kani_other is neither ours nor from crates.io"
 
-kani_log=$kani_run/build.log
-(
-	cd "$kani_dir" || exit 125
-	CARGO_TARGET_DIR=$kani_run/build
-	CARGO_BUILD_BUILD_DIR=$kani_run/build
-	export CARGO_TARGET_DIR CARGO_BUILD_BUILD_DIR
-	exec cargo check --locked --workspace
-) >"$kani_log" 2>&1 || kani_fail 'could not build the shipped code'
-kani_log=
-find "$kani_run/build" -type f -name '*.d' -exec cat '{}' + >"$kani_run/dep-info"
-kani_dir=$kani_dir awk '
-	{ sub(/\r$/, "") }
-	!/:$/ { next }
-	{ sub(/:$/, ""); gsub(/\\ /, " ") }
-	index($0, ENVIRON["kani_dir"] "/") == 1 { $0 = substr($0, length(ENVIRON["kani_dir"]) + 2) }
-	/^crates\/.*\.rs$/
-' "$kani_run/dep-info" >"$kani_run/shipped"
-[ -s "$kani_run/shipped" ] || kani_fail 'cannot read what the build compiled'
+kani_cargo check check --locked --workspace --message-format json
+[ "$kani_status" -eq 0 ] || kani_fail 'could not build the shipped code'
 
 kani_log=$kani_run/all.log
 cp "$kani_run/listed" "$kani_run/wanted"
@@ -186,6 +310,7 @@ kani_wanted=$(awk 'END { print NR }' "$kani_run/wanted")
 [ "$kani_wanted" -eq "$kani_count" ] || kani_fail "cannot read Kani's report"
 
 kani_log=
+kani_read
 kani_planted=' '
 for kani_patch in "$kani_dir"/tests/kani/*/*.patch; do
 	[ -f "$kani_patch" ] || continue
@@ -229,15 +354,16 @@ while read -r kani_name _; do
 			kani_fail "cannot plant tests/kani/$kani_package/$kani_short.patch"
 		while read -r _ _ kani_path; do
 			case $kani_path in
-			*/proofs.rs) kani_fail "$kani_short.patch changes $kani_path, not the code" ;;
-			"crates/$kani_package/src/"*.rs) grep -Fxq -- "$kani_path" "$kani_run/shipped" || kani_fail "$kani_short.patch changes $kani_path, not the code" ;;
+			"crates/$kani_package/src/"*.rs) ;;
 			*) kani_fail "$kani_short.patch changes $kani_path, not the code" ;;
 			esac
+			grep -Fxq -- "$kani_run/all/$kani_path" "$kani_run/files" || kani_fail "$kani_short.patch changes $kani_path, not the code"
+			kani_shipped "$kani_path"
 		done <"$kani_run/changes"
 		(cd "$kani_dir" && exec env GIT_CEILING_DIRECTORIES="$kani_run" git apply -- "$kani_patch") >"$kani_run/apply.log" 2>&1 ||
 			kani_fail "cannot plant tests/kani/$kani_package/$kani_short.patch"
 	done
-	kani_sources
+	kani_rules
 	kani_log=$kani_run/$kani_short.log
 	kani_call -p "$kani_package" --harness "$kani_name" --exact
 	if [ "$kani_status" -ne 1 ] ||
@@ -246,6 +372,8 @@ while read -r kani_name _; do
 		! grep -q '^Failed Checks: "\{0,1\}proof: ' "$kani_log"; then
 		kani_fail "$kani_short did not catch its planted bug"
 	fi
+	kani_log=
+	kani_read
 done <"$kani_run/proofs"
 
 cat "$kani_run/rules"
