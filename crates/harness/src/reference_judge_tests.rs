@@ -7,6 +7,9 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
 use std::process::ExitStatus;
 
+#[path = "reference_judge_ending_tests.rs"]
+mod ending;
+
 const FORMAT_REJECTION: &str = "pass deny\nFAIL fmt: last 40 lines\nDiff in src/lib.rs:1:\n";
 
 struct Scratch {

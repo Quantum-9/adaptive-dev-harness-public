@@ -14,6 +14,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+#[path = "worktree_attributes_tests.rs"]
+mod attributes;
+
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 const WITNESS: &str = "src/lib.rs";
@@ -59,18 +62,18 @@ pub(crate) fn unsealed(path: &Path, base: &str, revision: &str, run: &Lifecycle)
     }
 }
 
-struct Seed {
-    run: Lifecycle,
+pub(crate) struct Seed {
+    pub(crate) run: Lifecycle,
     git: PathBuf,
-    root: PathBuf,
-    repo: PathBuf,
-    home: PathBuf,
-    temp: PathBuf,
-    fixture: Fixture,
+    pub(crate) root: PathBuf,
+    pub(crate) repo: PathBuf,
+    pub(crate) home: PathBuf,
+    pub(crate) temp: PathBuf,
+    pub(crate) fixture: Fixture,
 }
 
 impl Seed {
-    fn new(case: &str) -> io::Result<Self> {
+    pub(crate) fn new(case: &str) -> io::Result<Self> {
         let fixture = Fixture::new(case)?;
         let root = fixture.root.clone();
         let run = Lifecycle::with_policy(Instant::now(), PATIENT)?;
@@ -105,7 +108,7 @@ impl Seed {
         self.git(&["rev-parse", "HEAD"])
     }
 
-    fn commit_file(&self, name: &str, content: &str) -> io::Result<String> {
+    pub(crate) fn commit_file(&self, name: &str, content: &str) -> io::Result<String> {
         self.write(name, content)?;
         self.git(&["add", "--", name])?;
         self.commit()
@@ -121,7 +124,7 @@ impl Seed {
         }
     }
 
-    fn prepare(&self) -> io::Result<Worktree> {
+    pub(crate) fn prepare(&self) -> io::Result<Worktree> {
         self.prepare_with(&self.git)
     }
 
@@ -135,7 +138,7 @@ impl Seed {
         Capture::seal(&self.client(), path, &self.repo, &self.home, witness)
     }
 
-    fn sealed(&self) -> io::Result<Worktree> {
+    pub(crate) fn sealed(&self) -> io::Result<Worktree> {
         let mut target = self.prepare()?;
         target.capture = Some(self.seal(&target.path, WITNESS)?);
         Ok(target)
@@ -149,7 +152,7 @@ impl Seed {
             .take_witness(&target.path, &self.home)
     }
 
-    fn replay(&self, target: &Worktree) -> io::Result<Worktree> {
+    pub(crate) fn replay(&self, target: &Worktree) -> io::Result<Worktree> {
         replay_candidate(target, &self.git, &self.home, &self.temp)
     }
 
