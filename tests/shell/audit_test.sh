@@ -423,10 +423,14 @@ protected_path_requires_adr_in_base_or_pr() {
 
 cfg_clippy_excludes_lint_paths() {
 	fresh
+	put src/select.rs 'fn s() {}' 'cfg_select! {' 'unix => {}' 'clippy => {}' '_ => {}' '}'
+	put src/plain.rs 'cfg_select! {' 'unix => { clippy::f(); }' '_ => {}' '}'
 	put src/c.rs '#[cfg(not(clippy))]' 'fn a() {}' '#[cfg_attr(clippy, allow(dead_code))]' 'fn b() {}' '#[cfg(test)]' 'fn c() {}' '#[cfg_attr(test, allow(clippy::unwrap_used))]' 'fn d() {}' '#[cfg(all(unix, any(test, not( clippy ))))]' 'fn e() {}' '#[cfg(' '    clippy' ')]' 'fn f() {}' '#[cfg_attr(test, allow(clippy :: x))]' 'fn g() {}' '#[cfg_attr(' '    clippy,' '    allow(dead_code)' ')]' 'fn h() {}'
 	commit 'Add c' 'Why: cfg clippy forms'
 	audit "$base"
-	want_fail 9
+	want_fail 10
+	want_only src/select.rs "$head" undeclared cfg-clippy:2
+	want_only src/plain.rs "$head" undeclared
 	want_n 5 cfg-clippy src/c.rs undeclared
 	want cfg-clippy src/c.rs 1
 	want cfg-clippy src/c.rs 3
