@@ -9,6 +9,8 @@ use std::process::ExitStatus;
 
 #[path = "reference_judge_ending_tests.rs"]
 mod ending;
+#[path = "reference_judge_place_tests.rs"]
+mod place;
 
 const FORMAT_REJECTION: &str = "pass deny\nFAIL fmt: last 40 lines\nDiff in src/lib.rs:1:\n";
 

@@ -5,6 +5,10 @@ use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output};
 
+#[cfg(any(windows, target_os = "linux"))]
+#[path = "m0_acceptance/hidden_changes.rs"]
+mod hidden_changes;
+
 const TASK: &str = "offline acceptance task";
 
 #[test]
