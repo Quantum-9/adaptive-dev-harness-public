@@ -299,6 +299,18 @@ fn ambiguous_shell_quotes_or_groups_keep_line_comment_findings() -> Result<()> {
 }
 
 #[test]
+fn quoted_hash_in_ambiguous_shell_text_follows_the_new_rule() -> Result<()> {
+    for source in [
+        "x=\"open\necho 'a # b'\n",
+        "x=\"$(printf open\necho 'a # b'\n",
+        "x=$'one\necho 'a # b'\ntwo'\n",
+    ] {
+        check("scripts/a.sh", source, &[(2, "comment")])?;
+    }
+    Ok(())
+}
+
+#[test]
 fn shell_here_document_bodies_do_not_change_outer_quote_state() -> Result<()> {
     let source = text(&[
         "cat <<DOC >out",
@@ -377,86 +389,6 @@ fn justfile_recipe_header_can_have_a_default_and_a_comment_with_colons() -> Resu
 }
 
 #[test]
-fn justfile_backquotes_scan_shell_comments_but_keep_quoted_hashes() -> Result<()> {
-    let source = text(&[
-        "one := `printf '%s' '# quoted' # command comment",
-        "`",
-        "three := ```",
-        "    printf '%s' '# quoted'",
-        "    printf '%s' value # command comment",
-        "``` # after command",
-    ]);
-    check(
-        "justfile",
-        &source,
-        &[(1, "comment"), (5, "comment"), (6, "comment")],
-    )
-}
-
-#[test]
-fn justfile_literals_can_span_lines_outside_recipes() -> Result<()> {
-    let source = text(&[
-        "x := \"\"\"one",
-        "# triple text",
-        "two\"\"\" # trailing",
-        "y := `printf '%s' 'one",
-        "# backquote text",
-        "two'` # trailing",
-        "z := 'one",
-        "# single text",
-        "two' # trailing",
-        "command := ```",
-        "printf '%s' 'one",
-        "# triple backquote text",
-        "two'",
-        "``` # trailing",
-    ]);
-    check(
-        "justfile",
-        &source,
-        &[
-            (3, "comment"),
-            (6, "comment"),
-            (9, "comment"),
-            (14, "comment"),
-        ],
-    )
-}
-
-#[test]
-fn justfile_recipe_boundaries_depend_on_the_shebang_and_continuation() -> Result<()> {
-    let source = text(&[
-        "normal:",
-        "    x=\"one\\",
-        "    # continued text\"",
-        "    true # real",
-        "",
-        "shell:",
-        "    #!/bin/sh",
-        "    x=\"one",
-        "    # shell text",
-        "    two\" # trailing",
-        "",
-        "other:",
-        "    #!/usr/bin/env python3",
-        "    x=\"one",
-        "    # standalone",
-        "    two\"",
-    ]);
-    check(
-        "justfile",
-        &source,
-        &[
-            (4, "comment"),
-            (7, "comment"),
-            (10, "comment"),
-            (13, "comment"),
-            (15, "comment"),
-        ],
-    )
-}
-
-#[test]
 fn justfile_here_document_lines_are_scanned_individually() -> Result<()> {
     let source = text(&[
         "recipe:",
@@ -474,9 +406,58 @@ fn justfile_here_document_lines_are_scanned_individually() -> Result<()> {
     )
 }
 
+const TEXT_FILES: [&str; 7] = [
+    "a.toml",
+    "a.yml",
+    "a.yaml",
+    "justfile",
+    ".gitattributes",
+    ".gitignore",
+    ".config/pins.txt",
+];
+
+fn hash_lines(source: &str) -> Hits {
+    source
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| line.contains('#'))
+        .map(|(index, _)| (index + 1, "comment"))
+        .collect()
+}
+
 #[test]
-fn toml_triple_quoted_values_only_report_comments_after_the_value() -> Result<()> {
-    let source = text(&[
+fn every_hash_counts_in_a_file_without_shell_rules() -> Result<()> {
+    for path in TEXT_FILES {
+        check_each(
+            path,
+            &[
+                "name = \"a # b\"\n",
+                "name = 'a # b'\n",
+                "name = \"a\\\" # b\"\n",
+                "[a.\"b#c\"]\n",
+                "k: a#b\n",
+                "color: \"#fff\"\n",
+                "name: 'it''s # b'\n",
+                "\"a # b\": c\n",
+                "- 'a # b'\n",
+                "k: {a: 'x # y'}\n",
+                "k:'a # b'\n",
+                "\"a # b\" binary\n",
+                "echo a'b # c'd\n",
+                "echo \\#\n",
+                "x := 'a'#note\n",
+                "a # b # c\n",
+                "##\n",
+            ],
+            &[(1, "comment")],
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn every_hash_counts_in_quoted_text_over_several_lines() -> Result<()> {
+    let toml = text(&[
         "x = \"\"\"one",
         "# double-quoted text",
         "two\"\"\" # trailing",
@@ -484,34 +465,145 @@ fn toml_triple_quoted_values_only_report_comments_after_the_value() -> Result<()
         "# single-quoted text",
         "two''' # trailing",
     ]);
-    check("a.toml", &source, &[(3, "comment"), (6, "comment")])
-}
-
-#[test]
-fn yaml_multiline_mapping_quotes_and_ambiguous_openers_are_distinct() -> Result<()> {
-    let source = text(&[
+    let yaml = text(&[
         "text: \"one",
         "  # mapping text",
         "  two\" # trailing",
         "list:",
         "  - 'one",
-        "    # ambiguous",
+        "    # item text",
         "    two'",
         "block: |",
-        "  # line scanned on its own",
+        "  # block text",
         "folded: >",
-        "  # line scanned on its own",
+        "  # folded text",
     ]);
-    check(
-        "a.yaml",
-        &source,
-        &[
-            (3, "comment"),
-            (6, "comment"),
-            (9, "comment"),
-            (11, "comment"),
-        ],
-    )
+    let literals = text(&[
+        "x := \"\"\"one",
+        "# triple text",
+        "two\"\"\" # trailing",
+        "y := `printf '%s' 'one",
+        "# backquote text",
+        "two'` # trailing",
+        "command := ```",
+        "printf '%s' '# quoted'",
+        "```",
+    ]);
+    let recipes = text(&[
+        "normal:",
+        "    x=\"one\\",
+        "    # continued text\"",
+        "shell:",
+        "    #!/bin/sh",
+        "    x=\"one",
+        "    # shell text",
+        "    two\" # trailing",
+        "    cat <<ZZ",
+        "    # body",
+        "    ZZ",
+    ]);
+    for (path, source) in [
+        ("a.toml", toml),
+        ("a.yml", yaml),
+        ("justfile", literals),
+        ("justfile", recipes),
+    ] {
+        check(path, &source, &hash_lines(&source))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn justfile_inputs_from_reviews_are_reported() -> Result<()> {
+    let cases: [(&[&str], &[usize]); 8] = [
+        (
+            &[
+                "a:",
+                "    #!/usr/bin/env pwsh",
+                "    $x = \"C:\\\"",
+                "    # note",
+                "    $y = \"D:\\\"",
+            ],
+            &[2, 4],
+        ),
+        (
+            &[
+                "x := f'{{ \"'\" }}'",
+                "# note",
+                "y := '\"'",
+                "a:",
+                "    @echo it\\'s ok",
+            ],
+            &[2],
+        ),
+        (
+            &["[script(\"sh\")]", "a:", "    x='one", "    two' # note"],
+            &[4],
+        ),
+        (
+            &[
+                "[script(\"sh\")]",
+                "a:",
+                "    x='one",
+                "    # text",
+                "    two'",
+            ],
+            &[4],
+        ),
+        (&["x := 'a'#note"], &[1]),
+        (&["a:", "    @# note"], &[2]),
+        (
+            &["a:", "    echo \"{{ replace(x, '\"', '') }}\" # note"],
+            &[2],
+        ),
+        (&["a: (b", "    'x", "    y') # note"], &[3]),
+    ];
+    for (lines, want) in cases {
+        let want: Hits = want.iter().map(|line| (*line, "comment")).collect();
+        check("justfile", &text(lines), &want)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn yaml_inputs_from_reviews_are_reported() -> Result<()> {
+    let block = text(&["k:", "  |", "  x: \"one", "# note", "y: \"two\""]);
+    check("a.yml", &block, &[(4, "comment")])?;
+    let flow = text(&[
+        "k: {a: \"x",
+        "  y\", b: c - \"d",
+        "  # note",
+        "  , e: \"f\"}",
+    ]);
+    check("a.yml", &flow, &[(3, "comment")])
+}
+
+#[test]
+fn shellcheck_words_outside_shell_files_are_a_plain_comment() -> Result<()> {
+    for path in TEXT_FILES {
+        let source = "# shellcheck disable=SC2086\n";
+        check(path, source, &[(1, "comment")])?;
+    }
+    Ok(())
+}
+
+#[test]
+fn external_note_exempts_its_own_hash_only() -> Result<()> {
+    for path in TEXT_FILES {
+        check_each(
+            path,
+            &[
+                "x = \" # EXTERNAL: https://example.com\" # note\n",
+                "# EXTERNAL: https://example.com/x # note\n",
+                "# EXTERNAL: https://example.com/x#part\n",
+                "# note # EXTERNAL: https://example.com/x\n",
+            ],
+            &[(1, "comment")],
+        )?;
+        let source = "x = 1 # EXTERNAL: https://example.com/x vendor bug\n";
+        check(path, source, &[])?;
+    }
+    Ok(())
 }
 
 #[test]
@@ -954,7 +1046,7 @@ fn files_outside_the_closed_list_give_no_hits() -> Result<()> {
 #[test]
 fn suppression_kinds_do_not_apply_outside_rust_files() -> Result<()> {
     check("scripts/a.sh", "echo \"#[allow(x)]\"\n", &[])?;
-    check("a.toml", "x = \"#[allow(y)]\"\n", &[])?;
+    check("a.toml", "x = \"#[allow(y)]\"\n", &[(1, "comment")])?;
     check("scripts/a.sh", "# #[allow(x)]\n", &[(1, "comment")])
 }
 
@@ -1239,11 +1331,6 @@ fn every_listed_hash_file_type_reports_a_comment() -> Result<()> {
 fn codeowners_is_not_a_scanned_file_type() -> Result<()> {
     let source = text(&["# c", "/docs @o # c", "# shellcheck disable=SC2086"]);
     check(".github/CODEOWNERS", &source, &[])
-}
-
-#[test]
-fn yaml_plain_value_with_an_attached_hash_is_not_a_comment() -> Result<()> {
-    check("a.yml", "key: a#b\n", &[])
 }
 
 #[test]
@@ -1702,14 +1789,6 @@ fn shell_here_document_marker_inside_a_comment_hides_nothing() -> Result<()> {
 }
 
 #[test]
-fn justfile_follows_the_shell_quoting_rules() -> Result<()> {
-    check("justfile", "echo a'b # c'd\n", &[])?;
-    check("justfile", "echo 'a\\' # c\n", &[(1, "comment")])?;
-    let source = text(&["cat <<ZZ", "# body", "ZZ", "# real"]);
-    check("justfile", &source, &[(2, "comment"), (4, "comment")])
-}
-
-#[test]
 fn hook_files_follow_the_shell_quoting_rules() -> Result<()> {
     check(
         ".githooks/pre-commit",
@@ -1721,22 +1800,6 @@ fn hook_files_follow_the_shell_quoting_rules() -> Result<()> {
         "echo \"<<ZZ\"\n# real\n",
         &[(2, "comment")],
     )
-}
-
-#[test]
-fn toml_double_quoted_string_hides_a_hash() -> Result<()> {
-    check("a.toml", "name = \"a # b\"\n", &[])
-}
-
-#[test]
-fn toml_single_quoted_string_hides_a_hash() -> Result<()> {
-    check("a.toml", "name = 'a # b'\n", &[])
-}
-
-#[test]
-fn toml_backslash_escapes_a_quote_inside_double_quotes() -> Result<()> {
-    check("a.toml", "name = \"a\\\" # b\"\n", &[])?;
-    check("a.toml", "name = \"a\\\\\" # b\n", &[(1, "comment")])
 }
 
 #[test]
@@ -1752,49 +1815,8 @@ fn toml_comment_after_a_closed_string_is_reported() -> Result<()> {
 }
 
 #[test]
-fn toml_quoted_table_key_hides_a_hash() -> Result<()> {
-    check("a.toml", "[a.\"b#c\"]\n", &[])
-}
-
-#[test]
-fn yaml_double_quote_at_the_start_of_a_value_hides_a_hash() -> Result<()> {
-    check("a.yml", "name: \"a # b\"\n", &[])
-}
-
-#[test]
 fn yaml_apostrophe_inside_a_plain_value_is_not_a_quote() -> Result<()> {
     check("a.yml", "name: Owner's build # note\n", &[(1, "comment")])
-}
-
-#[test]
-fn yaml_doubled_single_quote_stays_inside_single_quotes() -> Result<()> {
-    check("a.yml", "name: 'it''s # b'\n", &[])?;
-    check("a.yml", "name: 'it''s # b' # c\n", &[(1, "comment")])
-}
-
-#[test]
-fn yaml_quote_first_on_the_line_opens_quoted_text() -> Result<()> {
-    check("a.yml", "\"a # b\": c\n", &[])?;
-    check("a.yml", "'a # b': c # d\n", &[(1, "comment")])
-}
-
-#[test]
-fn yaml_quote_after_a_dash_opens_quoted_text() -> Result<()> {
-    check("a.yml", "- 'a # b'\n", &[])?;
-    check("a.yml", "  - \"a # b\"\n", &[])
-}
-
-#[test]
-fn yaml_quote_after_a_flow_opener_or_comma_opens_quoted_text() -> Result<()> {
-    check("a.yml", "k: [ 'a # b' ]\n", &[])?;
-    check("a.yml", "k: {a: 'x # y'}\n", &[])?;
-    check("a.yml", "k: [a, 'b # c']\n", &[])?;
-    check("a.yml", "k: {'a # b': 1}\n", &[])
-}
-
-#[test]
-fn yaml_quote_directly_after_a_colon_opens_quoted_text() -> Result<()> {
-    check("a.yml", "k:'a # b'\n", &[])
 }
 
 #[test]
@@ -1806,13 +1828,6 @@ fn yaml_quote_in_the_middle_of_a_value_does_not_open_quoted_text() -> Result<()>
 #[test]
 fn yaml_comment_after_a_closed_quote_is_reported() -> Result<()> {
     check("a.yml", "name: \"a\" # note\n", &[(1, "comment")])
-}
-
-#[test]
-fn other_hash_files_open_quotes_only_at_the_start_of_a_value() -> Result<()> {
-    check(".gitattributes", "\"a # b\" binary\n", &[])?;
-    check(".gitignore", "/a # b\n", &[(1, "comment")])?;
-    check(".config/pins.txt", "it's # c\n", &[(1, "comment")])
 }
 
 #[test]
@@ -2903,7 +2918,8 @@ fn body_line() -> BoxedStrategy<String> {
 
 fn scanned_body_line() -> BoxedStrategy<String> {
     prop_oneof![
-        3 => shell_line(),
+        3 => prop::sample::select(vec!["echo a", "echo a#b", "x=1 #note", "true;#note"])
+            .prop_map(str::to_string),
         1 => Just("# comment".to_string()),
     ]
     .boxed()
@@ -2990,25 +3006,11 @@ proptest! {
     }
 }
 
-fn toml_step(current: char, quote: &mut Option<char>) -> Step {
-    match *quote {
-        Some(open) if current == open => {
-            *quote = None;
-            Step::Next
-        }
-        Some('"') if current == '\\' => Step::Skip,
-        None if current == '\'' || current == '"' => {
-            *quote = Some(current);
-            Step::Next
-        }
-        None if current == '#' => Step::Comment,
-        Some(_) | None => Step::Next,
-    }
-}
-
-fn toml_comment_line(line: &str) -> bool {
-    let mut quote = None;
-    runs_into_comment(line, |current, _, _| toml_step(current, &mut quote))
+fn text_comment_line(line: &str) -> bool {
+    line.match_indices('#').any(|(index, _)| {
+        line.get(index..)
+            .is_some_and(|rest| !rest.starts_with("# EXTERNAL: https://"))
+    })
 }
 
 const TOML_ATOMS: &[&str] = &[
@@ -3026,7 +3028,14 @@ const TOML_ATOMS: &[&str] = &[
     "[a.\"b#c\"]",
 ];
 
-const TOML_ENDINGS: &[&str] = &["", " # note", "#note", " #note", "  # note"];
+const TOML_ENDINGS: &[&str] = &[
+    "",
+    " # note",
+    "#note",
+    " #note",
+    "  # note",
+    " # EXTERNAL: https://example.com/x",
+];
 
 fn toml_line() -> BoxedStrategy<String> {
     let atoms = prop::collection::vec(prop::sample::select(TOML_ATOMS.to_vec()), 0..6);
@@ -3041,51 +3050,8 @@ proptest! {
     #[test]
     fn random_toml_lines_match_the_comment_reference((lines, mask) in masked_lines(toml_line())) {
         let added = lines_added(lines.len(), &mask);
-        compare_lines("a.toml", &lines, toml_comment_line, &added)?;
+        compare_lines("a.toml", &lines, text_comment_line, &added)?;
     }
-}
-
-struct YamlState {
-    quote: Option<char>,
-    value_start: bool,
-}
-
-fn yaml_step(
-    current: char,
-    previous: Option<char>,
-    next: Option<char>,
-    state: &mut YamlState,
-) -> Step {
-    match state.quote {
-        Some('\'') if current == '\'' && next == Some('\'') => Step::Skip,
-        Some(open) if current == open => {
-            state.quote = None;
-            state.value_start = false;
-            Step::Next
-        }
-        None if current == '#' && previous.is_none_or(char::is_whitespace) => Step::Comment,
-        None if (current == '\'' || current == '"') && state.value_start => {
-            state.quote = Some(current);
-            state.value_start = false;
-            Step::Next
-        }
-        None if current.is_whitespace() => Step::Next,
-        None => {
-            state.value_start = ":-[{,".contains(current);
-            Step::Next
-        }
-        Some(_) => Step::Next,
-    }
-}
-
-fn yaml_comment_line(line: &str) -> bool {
-    let mut state = YamlState {
-        quote: None,
-        value_start: true,
-    };
-    runs_into_comment(line, |current, previous, next| {
-        yaml_step(current, previous, next, &mut state)
-    })
 }
 
 const YAML_PREFIXES: &[&str] = &[
@@ -3107,7 +3073,14 @@ const YAML_VALUES: &[&str] = &[
 
 const YAML_TAILS: &[&str] = &["", "]", "}", ", 'b # c'", ", plain", ", \"d # e\"]"];
 
-const YAML_ENDINGS: &[&str] = &["", " # note", "  # note", " #note", "#note"];
+const YAML_ENDINGS: &[&str] = &[
+    "",
+    " # note",
+    "  # note",
+    " #note",
+    "#note",
+    " # EXTERNAL: https://example.com/x",
+];
 
 fn yaml_line() -> BoxedStrategy<String> {
     (
@@ -3126,6 +3099,6 @@ proptest! {
     #[test]
     fn random_yaml_lines_match_the_comment_reference((lines, mask) in masked_lines(yaml_line())) {
         let added = lines_added(lines.len(), &mask);
-        compare_lines("ci.yml", &lines, yaml_comment_line, &added)?;
+        compare_lines("ci.yml", &lines, text_comment_line, &added)?;
     }
 }
