@@ -138,15 +138,6 @@ pub(crate) fn witnessed(base: &str, identity: &str) -> Result<bool> {
     }
 }
 
-fn acceptable(mode: Option<Mode>, added: bool, existing: bool, witness: bool) -> bool {
-    match mode {
-        Some(Mode::Availability) => added && existing && witness,
-        Some(Mode::Control) => added && !existing,
-        Some(Mode::Red) => true,
-        None => !added,
-    }
-}
-
 pub struct Transition<'a> {
     pub sha: &'a str,
     pub old: &'a Listing,
@@ -158,8 +149,7 @@ pub struct Transition<'a> {
 impl Transition<'_> {
     #[must_use]
     pub(crate) fn existing(&self, pair: &str) -> bool {
-        let prior = previous(self.names, pair);
-        self.old.compiled.contains_key(prior) && self.old.runnable.contains(prior)
+        self.old.runnable.contains(previous(self.names, pair))
     }
 
     pub fn classify(
@@ -175,17 +165,17 @@ impl Transition<'_> {
             if let Some(key) = origin {
                 origins.insert(pair.clone(), key.clone());
             }
-            let added = self.new.runnable.contains(pair) && !self.old.runnable.contains(prior);
-            let existing = self.old.compiled.contains_key(prior);
-            let mode = choices.get(pair).copied();
-            let witness = match origin {
-                Some(key) if mode == Some(Mode::Availability) && added && existing => {
-                    witnessed(key)?
-                }
-                _ => false,
+            let existing = self.existing(pair);
+            let added = self.new.runnable.contains(pair) && !existing;
+            let compiled = self.old.compiled.contains_key(prior);
+            let valid = match (choices.get(pair), origin) {
+                (Some(Mode::Red), _) => true,
+                (Some(Mode::Control), _) => existing || added && !compiled,
+                (Some(Mode::Availability), Some(key)) if added && compiled => witnessed(key)?,
+                (Some(Mode::Availability), _) => false,
+                (None, _) => !added,
             };
-            let known = mode == Some(Mode::Control) && self.existing(pair);
-            if !known && !acceptable(mode, added, existing, witness) {
+            if !valid {
                 errors.push(format!(
                     "{} missing Red: or invalid classification {pair}",
                     self.sha
