@@ -1,14 +1,12 @@
 use crate::{
     Result,
     history::{blob, patch},
-    shell,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use toml::de::DeTable;
 
 pub type Hits = Vec<(usize, &'static str)>;
 pub(crate) type SourceHits = Vec<(usize, &'static str, String)>;
-pub(crate) type Marks = BTreeSet<(usize, &'static str)>;
 
 fn added_lines(p: &str, c: &str, path: &str) -> Result<BTreeSet<usize>> {
     let bytes = patch(&["-U0"], p, c, &[&format!(":(literal){path}")])?;
@@ -94,7 +92,7 @@ fn lint_changes(old: &str, new: &str, hits: &mut SourceHits) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn comment(text: &str, rust: bool, shell: bool) -> Option<&'static str> {
+fn comment(text: &str, rust: bool, shell: bool) -> Option<&'static str> {
     let body = text.trim_start();
     if body.starts_with("EXTERNAL: https://")
         || rust
@@ -111,7 +109,7 @@ pub(crate) fn comment(text: &str, rust: bool, shell: bool) -> Option<&'static st
     }
 }
 
-pub(crate) fn marks(line: &str, shell: bool) -> impl Iterator<Item = &'static str> {
+fn marks(line: &str, shell: bool) -> impl Iterator<Item = &'static str> {
     let starts_word = |before: &str| {
         let last = before.chars().next_back();
         last.is_none_or(|c| c.is_whitespace() || ";|&()<>`".contains(c))
@@ -331,17 +329,14 @@ pub fn hits(path: &str, text: &str, added: &BTreeSet<usize>) -> Result<Hits> {
         Some(Syntax::Shell) => true,
         Some(Syntax::Other) => false,
     };
-    let text = &text.replace('\0', "").replace("\r\n", "\n");
+    let text = text.replace('\0', "");
     let exempt = path.starts_with(".githooks/") && text.lines().next() == Some("#!/bin/sh");
-    let mut found = Marks::new();
-    if !shell || !shell::scan(text, 1, &mut found) {
-        for (i, line) in text.lines().enumerate() {
-            found.extend(marks(line, shell).map(|kind| (i + 1, kind)));
-        }
+    let mut found = BTreeSet::new();
+    for (i, line) in text.lines().enumerate().skip(usize::from(exempt)) {
+        found.extend(marks(line, shell).map(|kind| (i + 1, kind)));
     }
     let (mut counted, older): (Hits, Hits) = found
         .into_iter()
-        .filter(|(line, _)| !(exempt && *line == 1))
         .partition(|(line, kind)| *kind != "comment" || added.contains(line));
     counted.extend(older.first());
     Ok(counted)
