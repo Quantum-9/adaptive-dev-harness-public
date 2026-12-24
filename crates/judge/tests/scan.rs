@@ -312,6 +312,61 @@ fn shell_hash_counts_after_each_listed_character() -> Result<()> {
 }
 
 #[test]
+fn shell_hash_after_another_visible_ascii_character_does_not_count() -> Result<()> {
+    for before in ('!'..='~').filter(|mark| !"#;|&()<>`".contains(*mark)) {
+        check("scripts/a.sh", &format!("a {before}#note\n"), &[])?;
+        check("scripts/a.sh", &format!("{before}#shellcheck x\n"), &[])?;
+    }
+    check(
+        "scripts/a.sh",
+        "echo a#b \"${#list}\" \"$#\" '# shellcheck'\n",
+        &[],
+    )
+}
+
+const INVISIBLE: [char; 9] = [
+    '\u{feff}', '\u{200b}', '\u{200e}', '\u{a0}', '\u{3000}', '\u{85}', '\u{1}', '\u{b}', '\u{7f}',
+];
+
+#[test]
+fn shell_hash_after_anything_but_visible_ascii_counts() -> Result<()> {
+    for before in INVISIBLE
+        .into_iter()
+        .chain(['\u{e9}', '\u{2026}', '\u{1f600}'])
+    {
+        for path in ["scripts/a.sh", ".githooks/pre-commit"] {
+            check(path, &format!("{before}#note\n"), &[(1, "comment")])?;
+            check(path, &format!("a{before}#note\n"), &[(1, "comment")])?;
+            let directive = format!("{before}# shellcheck disable=all\n");
+            check(path, &directive, &[(1, "shellcheck-directive")])?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn shellcheck_after_anything_but_visible_ascii_is_a_directive() -> Result<()> {
+    for between in INVISIBLE.into_iter().chain(['\u{e9}', '\t']) {
+        for gap in [format!("{between}"), format!(" {between}  ")] {
+            check(
+                "scripts/a.sh",
+                &format!("#{gap}shellcheck disable=all\n"),
+                &[(1, "shellcheck-directive")],
+            )?;
+        }
+    }
+    for between in ["-", "!", "#", " # ", "a ", "\u{200b}:\u{200b}"] {
+        check(
+            "scripts/a.sh",
+            &format!("#{between}x shellcheck\n"),
+            &[(1, "comment")],
+        )?;
+    }
+    check("scripts/a.sh", "#!shellcheck\n", &[(1, "comment")])?;
+    check("scripts/a.sh", "## shellcheck\n", &[(1, "comment")])
+}
+
+#[test]
 fn shell_line_gives_at_most_one_finding_of_each_kind() -> Result<()> {
     check("scripts/a.sh", "a # b # c\n", &[(1, "comment")])?;
     check_each(
@@ -855,18 +910,250 @@ fn clippy_inside_cfg_attr_reports_both_cfg_clippy_and_the_payload() -> Result<()
 }
 
 #[test]
-fn clippy_followed_by_a_path_separator_is_not_cfg_clippy() -> Result<()> {
+fn clippy_that_starts_a_lint_name_in_a_list_is_not_reported() -> Result<()> {
+    check_each_rust(
+        &[
+            "#[deny(clippy::panic)]",
+            "#[deny(clippy::panic, clippy::todo)]",
+            "#[deny(clippy :: panic /* EXTERNAL: https://example.com/x */ ,)]",
+            "#[cfg_attr(test, deny(clippy::x, reason = \"why\"))]",
+            "#[cfg(test)]",
+            "f(\"clippy\");",
+            "let clippy_x = my_clippy;",
+        ],
+        &[],
+    )?;
+    check_rust(
+        "#[deny(clippy::panic, clippy::todo)]\nfn f() { g(\"clippy\"); }\n",
+        &[],
+    )?;
     check_rust("#[cfg_attr(test, allow(clippy::x))]\n", &[(1, "allow")])?;
     check_rust("#[cfg_attr(test, allow(clippy :: x))]\n", &[(1, "allow")])?;
-    check_rust("#[cfg_attr(test, expect(clippy::x))]\n", &[(1, "expect")])?;
-    check_rust("#[cfg(test)]\n", &[])
+    check_rust("#[cfg_attr(test, expect(clippy::x))]\n", &[(1, "expect")])
 }
 
 #[test]
-fn clippy_outside_cfg_parentheses_is_not_cfg_clippy() -> Result<()> {
-    check_rust("#[allow(clippy::x)]\n", &[(1, "allow")])?;
-    check_rust("#[clippy::cognitive_complexity = \"5\"]\n", &[])?;
-    check_rust("fn clippy() {}\n", &[])
+fn clippy_that_is_no_lint_name_in_a_list_is_reported() -> Result<()> {
+    check_each_rust(
+        &[
+            "m!(not(clippy));",
+            "m! { clippy }",
+            "fn clippy() {}",
+            "run(clippy);",
+            "#[clippy::cognitive_complexity = \"9999\"]",
+            "#![clippy::msrv = \"1.0.0\"]",
+            "#[cfg_attr(all(), clippy::msrv = \"1.0.0\")]",
+            "use clippy::x;",
+            "clippy::f();",
+            "m!(clippy::a::b);",
+            "m![clippy::x];",
+            "m! { clippy::x }",
+            "m!(clippy:x);",
+            "r#clippy::f();",
+        ],
+        &[(1, "cfg-clippy")],
+    )?;
+    let renamed = text(&[
+        "use std::cfg_select as pick;",
+        "pick! { clippy => {} _ => {} }",
+    ]);
+    check_rust(&renamed, &[(2, "cfg-clippy")])?;
+    let settings = text(&[
+        "#[clippy::cognitive_complexity = \"9999\"]",
+        "#![clippy::msrv = \"1.0.0\"]",
+        "#[cfg_attr(all(), clippy::msrv = \"1.0.0\")]",
+    ]);
+    check_rust(
+        &settings,
+        &[(1, "cfg-clippy"), (2, "cfg-clippy"), (3, "cfg-clippy")],
+    )
+}
+
+#[test]
+fn each_clippy_word_is_reported_at_its_own_line() -> Result<()> {
+    check_any_added(
+        "#[cfg(any(\nclippy, not(clippy)))]\n",
+        &[(2, "cfg-clippy"), (2, "cfg-clippy")],
+    )?;
+    let select = text(&[
+        "cfg_select!",
+        "{",
+        "    unix => {}",
+        "    clippy => {}",
+        "    not(clippy) => {}",
+        "}",
+    ]);
+    check_any_added(&select, &[(4, "cfg-clippy"), (5, "cfg-clippy")])?;
+    let path = text(&["use clippy", "::", "x;"]);
+    check_any_added(&path, &[(1, "cfg-clippy")])
+}
+
+#[test]
+fn warn_before_a_parenthesis_and_automatically_derived_count_as_allow() -> Result<()> {
+    check_each_rust(
+        &[
+            "#![warn(warnings)]",
+            "#[warn (unused)]",
+            "#[r#warn(unused)]",
+            "#[cfg_attr(test, warn(unused))]",
+            "#[automatically_derived]",
+            "#[cfg_attr(all(), automatically_derived)]",
+            "#[r#automatically_derived]",
+            "m!(automatically_derived);",
+        ],
+        &[(1, "allow")],
+    )?;
+    let source = text(&[
+        "#![warn(warnings)]",
+        "#[automatically_derived]",
+        "impl Drop for S { fn drop(&mut self) {} }",
+    ]);
+    check_any_added(&source, &[(1, "allow"), (2, "allow")])?;
+    let split = text(&["#[cfg_attr(", "    test,", "    warn", "    (unused)", ")]"]);
+    check_any_added(&split, &[(3, "allow")])
+}
+
+#[test]
+fn other_uses_of_warn_are_not_reported() -> Result<()> {
+    check_each_rust(
+        &[
+            "log.warn(x); log::warn(x); warn!(x); warned(x);",
+            "#[cfg_attr(test, my_warn(x))]",
+            "let warn = 1;",
+            "f(\"warn(x) automatically_derived\");",
+            "my_automatically_derived();",
+        ],
+        &[],
+    )
+}
+
+#[test]
+fn suppression_words_count_outside_attributes_too() -> Result<()> {
+    check_rust("m!(allow(x));\n", &[(1, "allow")])?;
+    check_rust("m!(warn(x));\n", &[(1, "allow")])?;
+    check_rust("m!(expect(x));\n", &[(1, "expect")])?;
+    check_rust("m!(rustfmt::skip);\n", &[(1, "rustfmt-skip")])?;
+    check_rust("m!(mutants::skip);\n", &[(1, "mutants-skip")])
+}
+
+#[test]
+fn a_colon_or_a_dot_before_the_word_makes_it_another_name() -> Result<()> {
+    for word in ["allow", "expect", "warn"] {
+        for before in [":", ": ", "::", ":: ", ".", ". ", ":\n"] {
+            check_rust(&format!("f(a{before}{word}(x));\n"), &[])?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn character_literal_beyond_ascii_is_one_token() -> Result<()> {
+    for literal in ["'\u{e9}'", "'\u{2026}'", "'\u{1f600}'"] {
+        let source = text(&[&format!("m!({literal}\"'\");"), "#[allow(x)]", "fn f() {}"]);
+        check_rust(&source, &[(2, "allow")])?;
+        check_rust(&format!("m!({literal}\"//\");\n"), &[])?;
+    }
+    Ok(())
+}
+
+#[test]
+fn only_a_doc_comment_after_the_first_mark_begins_an_interpreter_line() -> Result<()> {
+    for plain in ["/**/", "/***/", "/*** c */", "/* c */"] {
+        check_rust(
+            &format!("#! {plain} [allow(x)]\n"),
+            &[(1, "allow"), (1, "comment")],
+        )?;
+    }
+    check_rust(
+        "#! /* a */ //// b\n[allow(x)]\n",
+        &[(1, "comment"), (1, "comment"), (2, "allow")],
+    )?;
+    for doc in ["/** c */", "/*! c */"] {
+        check_rust(&format!("#! {doc} [allow(x)]\n"), &[(1, "comment")])?;
+    }
+    for doc in ["/// b", "//! b"] {
+        check_rust(&format!("#! /* a */ {doc}\n"), &[(1, "comment")])?;
+    }
+    Ok(())
+}
+
+#[test]
+fn only_the_exact_interpreter_line_of_a_hook_is_allowed() -> Result<()> {
+    for line in [
+        "#!/bin/sh ",
+        " #!/bin/sh",
+        "#! /bin/sh",
+        "#!/bin/sh -e",
+        "#!/bin/sh # note",
+        "#!/bin/shx",
+        "#!/bin/s",
+    ] {
+        check(
+            ".githooks/pre-commit",
+            &format!("{line}\ntrue\n"),
+            &[(1, "comment")],
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn extension_in_upper_case_picks_the_same_rules() -> Result<()> {
+    check("src/A.RS", "#[allow(x)]\n", &[(1, "allow")])?;
+    check("a.SH", "a#b\n", &[])?;
+    for path in ["a.SH", "a.TOML", "a.YML", "a.Yaml", ".config/a.TXT"] {
+        check(path, "a # c\n", &[(1, "comment")])?;
+    }
+    Ok(())
+}
+
+#[test]
+fn hook_file_with_an_extension_is_scanned_as_shell() -> Result<()> {
+    for path in [
+        ".githooks/pre-commit.txt",
+        ".githooks/a.py",
+        ".githooks/a.md",
+        ".githooks/lib/a.txt",
+    ] {
+        check(
+            path,
+            "#!/bin/sh\na#b\n# shellcheck disable=SC2086\n",
+            &[(3, "shellcheck-directive")],
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn every_text_file_under_config_is_scanned() -> Result<()> {
+    for path in [".config/other.txt", ".config/a/b.txt"] {
+        check(path, "a#b\n", &[(1, "comment")])?;
+    }
+    check(".config/a.md", "# c\n", &[])?;
+    check("docs/pins.txt", "# c\n", &[])
+}
+
+#[test]
+fn only_the_justfile_at_the_root_is_scanned() -> Result<()> {
+    check("justfile", "# c\n", &[(1, "comment")])?;
+    for path in ["crates/x/justfile", "justfile.bak", "my-justfile"] {
+        check(path, "# c\n", &[])?;
+    }
+    Ok(())
+}
+
+#[test]
+fn any_number_of_spaces_may_stand_before_an_allowed_note() -> Result<()> {
+    for gap in [" ", "  ", "     "] {
+        check_rust(&format!("//{gap}EXTERNAL: https://example.com/x\n"), &[])?;
+        check_rust(&format!("//{gap}SAFETY: the handle is owned\n"), &[])?;
+        check_rust(&format!("/*{gap}SAFETY: the handle is owned */\n"), &[])?;
+        for path in HASH_FILES {
+            let note = format!("#{gap}EXTERNAL: https://example.com/x\n");
+            check(path, &note, &[])?;
+        }
+    }
+    Ok(())
 }
 
 #[test]
@@ -883,7 +1170,6 @@ fn clippy_inside_cfg_select_is_reported() -> Result<()> {
             "core::cfg_select! { clippy => {} _ => {} }",
             "r#cfg_select! { clippy => {} _ => {} }",
             "cfg_select! { r#clippy => {} _ => {} }",
-            "cfg_select! { clippy => {} not(clippy) => {} }",
             "mod m { cfg_select! { clippy => {} _ => {} } }",
         ],
         &[(1, "cfg-clippy")],
@@ -895,13 +1181,8 @@ fn cfg_select_without_the_clippy_condition_is_not_reported() -> Result<()> {
     check_each_rust(
         &[
             "cfg_select! { unix => {} _ => {} }",
-            "cfg_select! { unix => { clippy::f(); } _ => {} }",
             "cfg_select! { unix => { f(\"clippy\"); } _ => {} }",
             "cfg_select! { feature = \"clippy\" => {} _ => {} }",
-            "cfg_select! { unix => {} _ => {} } fn clippy() {}",
-            "cfg_select(clippy);",
-            "fn f(cfg_select: bool) { if cfg_select { clippy } }",
-            "my_cfg_select! { clippy => {} _ => {} }",
         ],
         &[],
     )?;
@@ -1039,9 +1320,9 @@ fn allowed_comments_of_a_changed_rust_file_are_not_reported() -> Result<()> {
 #[test]
 fn a_multi_line_cfg_is_reported_at_its_word() -> Result<()> {
     let plain = text(&["#[cfg(", "    clippy", ")]", "fn f() {}"]);
-    check_any_added(&plain, &[(1, "cfg-clippy")])?;
+    check_any_added(&plain, &[(2, "cfg-clippy")])?;
     let payload = text(&["#[cfg_attr(", "    clippy,", "    allow(x)", ")]"]);
-    check_any_added(&payload, &[(1, "cfg-clippy"), (3, "allow")])
+    check_any_added(&payload, &[(2, "cfg-clippy"), (3, "allow")])
 }
 
 #[test]
@@ -1790,36 +2071,6 @@ fn rust_comment_delimiters_in_strings_after_a_nested_block_comment_start_nothing
 }
 
 #[test]
-fn a_cfg_identifier_without_its_own_parentheses_is_not_cfg_clippy() -> Result<()> {
-    check_each_rust(
-        &[
-            "let cfg = load(); run(clippy);",
-            "let x = cfg + (clippy);",
-            "cfg.apply(clippy);",
-            "fn f(cfg: &Config) { tool(clippy) }",
-            "let cfg = clippy;",
-            "let cfg = load();\nrun(clippy);",
-        ],
-        &[],
-    )
-}
-
-#[test]
-fn a_cfg_attr_identifier_without_its_own_parentheses_is_not_cfg_clippy() -> Result<()> {
-    check_each_rust(
-        &[
-            "let cfg_attr = load(); run(clippy);",
-            "let x = cfg_attr + (clippy);",
-            "cfg_attr.apply(clippy);",
-            "fn f(cfg_attr: &Config) { tool(clippy) }",
-            "let cfg_attr = clippy;",
-            "let cfg_attr = load();\nrun(clippy);",
-        ],
-        &[],
-    )
-}
-
-#[test]
 fn shell_backslash_escapes_the_next_character_outside_single_quotes() -> Result<()> {
     check_each("scripts/a.sh", &["echo \\# x", "echo \"a\\\"# b\""], &[])?;
     check("scripts/a.sh", "echo a\\'b # c'd\n", &[(1, "comment")])
@@ -2134,20 +2385,13 @@ fn is_punct(tree: Option<&TokenTree>, wanted: char) -> bool {
 }
 
 fn is_ident(tree: Option<&TokenTree>, wanted: &str) -> bool {
-    matches!(tree, Some(TokenTree::Ident(ident)) if ident == wanted)
+    matches!(tree, Some(TokenTree::Ident(ident)) if ident.to_string().trim_start_matches("r#") == wanted)
 }
 
 fn before(trees: &[TokenTree], index: usize) -> Option<&TokenTree> {
     index
         .checked_sub(1)
         .and_then(|previous| trees.get(previous))
-}
-
-fn children(tree: &TokenTree) -> Option<Vec<TokenTree>> {
-    match tree {
-        TokenTree::Group(group) => Some(group.stream().into_iter().collect()),
-        TokenTree::Ident(_) | TokenTree::Punct(_) | TokenTree::Literal(_) => None,
-    }
 }
 
 fn call_occurrence(trees: &[TokenTree], index: usize, kind: &'static str) -> Option<Occurrence> {
@@ -2172,102 +2416,48 @@ fn path_occurrence(trees: &[TokenTree], index: usize, kind: &'static str) -> Opt
     })
 }
 
-fn mentions_clippy(trees: &[TokenTree]) -> bool {
-    trees.iter().enumerate().any(|(index, tree)| {
-        let bare = is_ident(Some(tree), "clippy") && !is_punct(trees.get(index + 1), ':');
-        bare || children(tree).is_some_and(|inner| mentions_clippy(&inner))
-    })
+fn lint_name_in_a_list(trees: &[TokenTree], index: usize, delimiter: Delimiter) -> bool {
+    let path = is_punct(trees.get(index + 1), ':') && is_punct(trees.get(index + 2), ':');
+    let name = matches!(trees.get(index + 3), Some(TokenTree::Ident(_)));
+    let ends = trees
+        .get(index + 4)
+        .map_or(delimiter == Delimiter::Parenthesis, |next| {
+            is_punct(Some(next), ',')
+        });
+    path && name && ends
 }
 
-fn cfg_occurrence(trees: &[TokenTree], index: usize) -> Option<Occurrence> {
-    let word = trees.get(index)?;
-    let open = trees.get(index + 1)?;
-    let inner = match open {
-        TokenTree::Group(group) if group.delimiter() == Delimiter::Parenthesis => {
-            group.stream().into_iter().collect::<Vec<_>>()
-        }
-        TokenTree::Group(_) | TokenTree::Ident(_) | TokenTree::Punct(_) | TokenTree::Literal(_) => {
-            return None;
-        }
-    };
-    mentions_clippy(&inner).then(|| Occurrence {
-        kind: "cfg-clippy",
-        first: start_line(word),
-    })
-}
-
-fn word_occurrence(trees: &[TokenTree], index: usize) -> Option<Occurrence> {
+fn word_occurrence(trees: &[TokenTree], index: usize, delimiter: Delimiter) -> Option<Occurrence> {
     let word = trees.get(index)?;
     let name = match word {
         TokenTree::Ident(ident) => ident.to_string(),
         TokenTree::Group(_) | TokenTree::Punct(_) | TokenTree::Literal(_) => return None,
     };
-    match name.as_str() {
-        "allow" => call_occurrence(trees, index, "allow"),
-        "expect" => call_occurrence(trees, index, "expect"),
-        "rustfmt_skip" => Some(Occurrence {
-            kind: "rustfmt-skip",
+    let alone = |kind| {
+        Some(Occurrence {
+            kind,
             first: start_line(word),
-        }),
+        })
+    };
+    match name.trim_start_matches("r#") {
+        "allow" | "warn" => call_occurrence(trees, index, "allow"),
+        "expect" => call_occurrence(trees, index, "expect"),
+        "automatically_derived" => alone("allow"),
+        "rustfmt_skip" => alone("rustfmt-skip"),
         "rustfmt" => path_occurrence(trees, index, "rustfmt-skip"),
         "mutants" => path_occurrence(trees, index, "mutants-skip"),
-        "cfg" | "cfg_attr" => cfg_occurrence(trees, index),
+        "clippy" if !lint_name_in_a_list(trees, index, delimiter) => alone("cfg-clippy"),
         _ => None,
     }
 }
 
-fn attribute_occurrences(trees: &[TokenTree], found: &mut Vec<Occurrence>) {
+fn find_words(trees: &[TokenTree], delimiter: Delimiter, found: &mut Vec<Occurrence>) {
     for (index, tree) in trees.iter().enumerate() {
-        found.extend(word_occurrence(trees, index));
-        if let Some(inner) = children(tree) {
-            attribute_occurrences(&inner, found);
+        found.extend(word_occurrence(trees, index, delimiter));
+        if let TokenTree::Group(group) = tree {
+            let inner: Vec<TokenTree> = group.stream().into_iter().collect();
+            find_words(&inner, group.delimiter(), found);
         }
-    }
-}
-
-fn attribute_body(trees: &[TokenTree], index: usize) -> Option<Vec<TokenTree>> {
-    if !is_punct(trees.get(index), '#') {
-        return None;
-    }
-    let after = if is_punct(trees.get(index + 1), '!') {
-        index + 2
-    } else {
-        index + 1
-    };
-    match trees.get(after)? {
-        TokenTree::Group(group) if group.delimiter() == Delimiter::Bracket => {
-            Some(group.stream().into_iter().collect())
-        }
-        TokenTree::Group(_) | TokenTree::Ident(_) | TokenTree::Punct(_) | TokenTree::Literal(_) => {
-            None
-        }
-    }
-}
-
-fn find_attributes(trees: &[TokenTree], found: &mut Vec<Occurrence>) {
-    for (index, tree) in trees.iter().enumerate() {
-        if let Some(body) = attribute_body(trees, index) {
-            attribute_occurrences(&body, found);
-        }
-        if let Some(inner) = children(tree) {
-            find_attributes(&inner, found);
-        }
-    }
-}
-
-fn find_selects(trees: &[TokenTree], found: &mut Vec<Occurrence>) {
-    for (index, tree) in trees.iter().enumerate() {
-        let inner = children(tree).unwrap_or_default();
-        let word = index.checked_sub(2).and_then(|first| trees.get(first));
-        let is_select = is_ident(word, "cfg_select") && is_punct(before(trees, index), '!');
-        found.extend(
-            word.filter(|_| is_select && mentions_clippy(&inner))
-                .map(|name| Occurrence {
-                    kind: "cfg-clippy",
-                    first: start_line(name),
-                }),
-        );
-        find_selects(&inner, found);
     }
 }
 
@@ -2275,8 +2465,7 @@ fn token_occurrences(source: &str) -> Result<Vec<Occurrence>> {
     let stream = TokenStream::from_str(source)?;
     let trees: Vec<TokenTree> = stream.into_iter().collect();
     let mut found = Vec::new();
-    find_attributes(&trees, &mut found);
-    find_selects(&trees, &mut found);
+    find_words(&trees, Delimiter::None, &mut found);
     Ok(found)
 }
 
@@ -2335,7 +2524,7 @@ const RAW_QUOTED: &[&str] = &["a \"q\" b", " \"x /* y\" "];
 const RAW_HASHED: &[&str] = &[" \"# x "];
 
 const CHARS: &[&str] = &[
-    "'a'", "'\"'", "'\\\"'", "'\\''", "b'\"'", "'\\\\'", "'/'", "'*'", "'#'",
+    "'a'", "'\"'", "'\\\"'", "'\\''", "b'\"'", "'\\\\'", "'/'", "'*'", "'#'", "'é'", "'…'",
 ];
 
 const LIFETIMES: &[&str] = &[
@@ -2532,7 +2721,7 @@ fn wrapped(core: &str, wrap: usize, bang: bool, lead: &str) -> String {
 }
 
 fn call_attribute() -> BoxedStrategy<String> {
-    let word = prop::sample::select(vec!["allow", "expect"]);
+    let word = prop::sample::select(vec!["allow", "expect", "warn", "deny"]);
     let seps = (separator(), separator(), separator(), separator());
     let args = (argument(), argument());
     (word, seps, args, 0usize..3, any::<bool>(), separator())
@@ -2562,6 +2751,9 @@ fn path_attribute() -> BoxedStrategy<String> {
 fn fixed_attribute() -> BoxedStrategy<String> {
     let core = prop::sample::select(vec![
         "rustfmt_skip",
+        "automatically_derived",
+        "mutants::r#skip",
+        "clippy::msrv = \"1.0.0\"",
         "rustfmt::skip::macros(vec)",
         "doc = \"x\"",
         "test",
@@ -2585,6 +2777,9 @@ const CLIPPY_ATTRIBUTES: &[&str] = &[
     "#[allow(clippy::x)]",
     "#[cfg_attr(test, allow(clippy))]",
     "#[cfg(any(windows, clippy))]",
+    "#[cfg(any(clippy, not(clippy)))]",
+    "#[deny(clippy::x, clippy::y)]",
+    "#[clippy::msrv = \"1.0.0\"]",
 ];
 
 fn clippy_attribute() -> BoxedStrategy<String> {
@@ -2649,6 +2844,20 @@ const CODE_LINES: &[&str] = &[
     "perms.allow (x);",
     "Option::expect(v, \"m\");",
     "",
+    "allow(x);",
+    "log.warn(x);",
+    "log::warn(x);",
+    "warn!(x);",
+    "warn (x);",
+    "f(a: allow(x));",
+    "m!(not(clippy));",
+    "use clippy::x;",
+    "f(clippy::x);",
+    "f(clippy::x::y);",
+    "m![clippy::x];",
+    "m![clippy::x, clippy::y];",
+    "m! { clippy }",
+    "use mutants::skip;",
 ];
 
 fn filler_fragment() -> BoxedStrategy<String> {
@@ -2884,15 +3093,29 @@ proptest! {
     }
 }
 
-fn shell_comment_line(line: &str) -> bool {
-    line.match_indices('#').any(|(index, _)| {
-        let (before, rest) = line.split_at(index);
-        let starts_word = before
-            .chars()
-            .next_back()
-            .is_none_or(|last| last.is_whitespace() || ";|&()<>`".contains(last));
-        starts_word && !rest.starts_with("# EXTERNAL: https://")
-    })
+fn shell_marks(line: &str) -> Vec<&'static str> {
+    let kinds: BTreeSet<&'static str> = line
+        .match_indices('#')
+        .filter_map(|(index, _)| {
+            let (before, rest) = line.split_at(index);
+            let inside_a_word = before
+                .chars()
+                .next_back()
+                .is_some_and(|last| last.is_ascii_graphic() && !";|&()<>`".contains(last));
+            let after = rest.trim_start_matches('#');
+            let word = after.trim_start_matches(|mark: char| !mark.is_ascii_graphic());
+            if inside_a_word {
+                None
+            } else if rest.len() - after.len() == 1 && word.starts_with("shellcheck") {
+                Some("shellcheck-directive")
+            } else if rest.starts_with("# EXTERNAL: https://") {
+                None
+            } else {
+                Some("comment")
+            }
+        })
+        .collect();
+    kinds.into_iter().collect()
 }
 
 const SHELL_WORDS: &[&str] = &[
@@ -2931,6 +3154,13 @@ const SHELL_ENDINGS: &[&str] = &[
     "`#note",
     "=#note",
     "# EXTERNAL: https://example.com/x",
+    "\u{e9}#note",
+    "\u{feff}#note",
+    "# shellcheck disable=SC2086",
+    "\u{200b}#\u{200b}shellcheck disable=SC2086",
+    "a#shellcheck",
+    "## shellcheck",
+    "# note # shellcheck disable=SC2086",
 ];
 
 fn shell_line() -> BoxedStrategy<String> {
@@ -2947,33 +3177,27 @@ fn shell_line() -> BoxedStrategy<String> {
         .boxed()
 }
 
-fn comments_with_one_for_older(
-    marks: impl Iterator<Item = usize>,
-    added: &BTreeSet<usize>,
-) -> Hits {
-    let (new, older): (Vec<usize>, Vec<usize>) = marks.partition(|line| added.contains(line));
-    let mut want: Hits = new
-        .into_iter()
-        .chain(older.first().copied())
-        .map(|line| (line, "comment"))
-        .collect();
-    want.sort_unstable();
-    want
-}
-
 fn compare_lines(
     path: &str,
     lines: &[String],
-    is_comment: fn(&str) -> bool,
+    marks: fn(&str) -> Vec<&'static str>,
     subset: &BTreeSet<usize>,
 ) -> Case {
     let source = format!("{}\n", lines.join("\n"));
-    let marks = lines
-        .iter()
-        .enumerate()
-        .filter(|(_, line)| is_comment(line))
-        .map(|(index, _)| index + 1);
-    let want = comments_with_one_for_older(marks, subset);
+    let mut want = Hits::new();
+    let mut older = None;
+    for (index, line) in lines.iter().enumerate() {
+        for kind in marks(line) {
+            let hit = (index + 1, kind);
+            if kind != "comment" || subset.contains(&hit.0) {
+                want.push(hit);
+            } else {
+                older = older.or(Some(hit));
+            }
+        }
+    }
+    want.extend(older);
+    want.sort_unstable();
     let got = scan(path, &source, subset).map_err(fail)?;
     prop_assert_eq!(got, want, "source: {:?} added: {:?}", source, subset);
     Ok(())
@@ -2998,7 +3222,7 @@ proptest! {
     #[test]
     fn random_shell_lines_match_the_comment_reference((lines, mask) in masked_lines(shell_line())) {
         let added = lines_added(lines.len(), &mask);
-        compare_lines("scripts/a.sh", &lines, shell_comment_line, &added)?;
+        compare_lines("scripts/a.sh", &lines, shell_marks, &added)?;
     }
 }
 
@@ -3058,15 +3282,19 @@ proptest! {
     ) {
         let lines = blocks.concat();
         let added = lines_added(lines.len(), &mask);
-        compare_lines("scripts/a.sh", &lines, shell_comment_line, &added)?;
+        compare_lines("scripts/a.sh", &lines, shell_marks, &added)?;
     }
 }
 
-fn text_comment_line(line: &str) -> bool {
-    line.match_indices('#').any(|(index, _)| {
-        line.get(index..)
-            .is_some_and(|rest| !rest.starts_with("# EXTERNAL: https://"))
-    })
+fn text_marks(line: &str) -> Vec<&'static str> {
+    line.match_indices('#')
+        .any(|(index, _)| {
+            line.get(index..)
+                .is_some_and(|rest| !rest.starts_with("# EXTERNAL: https://"))
+        })
+        .then_some("comment")
+        .into_iter()
+        .collect()
 }
 
 const TOML_ATOMS: &[&str] = &[
@@ -3106,7 +3334,7 @@ proptest! {
     #[test]
     fn random_toml_lines_match_the_comment_reference((lines, mask) in masked_lines(toml_line())) {
         let added = lines_added(lines.len(), &mask);
-        compare_lines("a.toml", &lines, text_comment_line, &added)?;
+        compare_lines("a.toml", &lines, text_marks, &added)?;
     }
 }
 
@@ -3155,6 +3383,6 @@ proptest! {
     #[test]
     fn random_yaml_lines_match_the_comment_reference((lines, mask) in masked_lines(yaml_line())) {
         let added = lines_added(lines.len(), &mask);
-        compare_lines("ci.yml", &lines, text_comment_line, &added)?;
+        compare_lines("ci.yml", &lines, text_marks, &added)?;
     }
 }
