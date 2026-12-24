@@ -171,7 +171,7 @@ impl Transition<'_> {
             let valid = match (choices.get(pair), origin) {
                 (Some(Mode::Red), _) => true,
                 (Some(Mode::Control), _) => existing || added && !compiled,
-                (Some(Mode::Availability), Some(key)) if added && compiled => witnessed(key)?,
+                (Some(Mode::Availability), Some(key)) if added => witnessed(key)?,
                 (Some(Mode::Availability), _) => false,
                 (None, _) => !added,
             };

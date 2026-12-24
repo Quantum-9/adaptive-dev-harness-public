@@ -197,7 +197,12 @@ pub(crate) fn with_clone<T>(sha: &str, work: impl FnOnce(&Path) -> Result<T>) ->
             ".",
             path,
         ])?;
-        git(&["-C", path, "checkout", "--quiet", "--detach", sha])?;
+        for (command, mode) in [("checkout", "--detach"), ("reset", "--hard")] {
+            let done = run_git(&["-C", path, command, "--quiet", mode, sha])?;
+            if !done.status.success() {
+                return Err("git failed: checkout".into());
+            }
+        }
         work(&dir)
     })();
     fs::remove_dir_all(&dir)?;
