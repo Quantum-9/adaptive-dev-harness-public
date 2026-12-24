@@ -1157,7 +1157,11 @@ becomes_active() {
 	audit "$base"
 	want_pass
 	want_only "$path" "$head" undeclared
-	"$5"
+	activate "$5"
+}
+
+activate() {
+	"$1"
 	commit 'Activate' 'Why: active suppression'
 	audit "$base"
 	want_fail 1
@@ -1206,9 +1210,23 @@ unquoted_lower() {
 	put lib/v.sh 'echo a' 'echo b' 'echo add_a' 'echo add_b' 'echo add_c' 'echo add_d' 'echo c' '# shellcheck disable=SC2086' 'echo d'
 }
 
+unquoted_directive() {
+	kind=shellcheck-directive
+	path=$1
+	line=$3
+	fresh
+	"$4"
+	commit 'Add a quoted directive' "Audit: shellcheck-directive $path — quoted text" 'Why: the directive is not active yet'
+	audit "$base"
+	want_pass
+	want_only "$path" "$head" declared "shellcheck-directive:$2"
+	base=$head
+	activate "$5"
+}
+
 unquoting_a_shellcheck_directive_is_reported() {
-	becomes_active shellcheck-directive lib/u.sh 1 quoted_row unquoted_row
-	becomes_active shellcheck-directive lib/v.sh 8 quoted_lower unquoted_lower
+	unquoted_directive lib/u.sh 2 1 quoted_row unquoted_row
+	unquoted_directive lib/v.sh 7 8 quoted_lower unquoted_lower
 }
 
 closing_a_string_that_held_an_allow_is_reported() {
@@ -1785,13 +1803,11 @@ comment_after_quoted_text_over_several_lines_is_reported() {
 	want_only lib/quoted.sh "$head" undeclared shellcheck-directive:2 comment:4
 }
 
-comment_inside_quoted_text_over_several_lines_is_not_reported() {
+comment_inside_quoted_text_over_several_lines_is_reported() {
 	fresh
 	put lib/quoted.sh 'x="one' '# shellcheck disable=SC2034' 'two"' "y='one" '# ordinary text' "two'"
-	commit 'Add quoted text' 'Why: the hashes are inside the quotes'
-	audit "$base"
-	want_pass
-	want_only lib/quoted.sh "$head" undeclared
+	reports_after 2
+	want_only lib/quoted.sh "$head" undeclared shellcheck-directive:2 comment:5
 }
 
 single_line_shell_quotes_leave_only_the_real_comments() {
@@ -2032,6 +2048,11 @@ scanned_file_that_is_not_utf8_does_not_stop_the_audit() {
 	reports_after 4
 	want_only ci/little.yml "$head" undeclared comment:1 comment:3
 	want_only ci/big.yml "$head" undeclared comment:1 comment:3
+	fresh
+	put_utf16 lib sh 'true H oneNtrueNH twoN'
+	reports_after 4
+	want_only lib/little.sh "$head" undeclared comment:1 comment:3
+	want_only lib/big.sh "$head" undeclared comment:1 comment:3
 }
 
 scanned_utf8_file_reports_its_comment() {
@@ -2119,7 +2140,7 @@ skipped=0
 for name in \
 	invisible_mark_inside_a_suppression_hides_nothing \
 	comment_after_quoted_text_over_several_lines_is_reported \
-	comment_inside_quoted_text_over_several_lines_is_not_reported \
+	comment_inside_quoted_text_over_several_lines_is_reported \
 	single_line_shell_quotes_leave_only_the_real_comments \
 	lifetime_or_interpreter_line_before_a_quote_hides_nothing \
 	literal_suffix_or_raw_identifier_before_a_quote_hides_nothing \
