@@ -133,19 +133,6 @@ fn comment_after_quoted_text_over_several_lines_is_reported() -> Result<()> {
 }
 
 #[test]
-fn comment_inside_quoted_text_over_several_lines_is_not_reported() -> Result<()> {
-    let source = text(&[
-        "x=\"one",
-        "# shellcheck disable=SC2034",
-        "two\"",
-        "y='one",
-        "# ordinary text",
-        "two'",
-    ]);
-    check("scripts/a.sh", &source, &[])
-}
-
-#[test]
 fn single_line_shell_quotes_leave_only_the_real_comments() -> Result<()> {
     let source = text(&[
         "x=\"# shellcheck disable=SC2034\" # ordinary comment",
@@ -254,35 +241,184 @@ fn raw_suppression_names_match_their_plain_names() -> Result<()> {
 }
 
 #[test]
-fn shell_expansions_inside_double_quotes_keep_their_own_quote_context() -> Result<()> {
-    let source = text(&[
-        "x=\"$(printf ok # note",
-        ")\"",
-        "y=\"$(echo \"a # b\")\"",
-        "z=\"`echo a # note",
-        "`\"",
-        "n=\"${x:-$((1 + $(printf 2 # note",
-        "))) }\"",
-        "p=\"$(case a in",
-        "    a) printf '%s' \"x # y\" ;;",
-        "esac)\" # real",
-    ]);
-    check(
+fn shell_hash_at_the_start_of_a_word_counts_in_quoted_text() -> Result<()> {
+    check_each(
         "scripts/a.sh",
-        &source,
         &[
-            (1, "comment"),
-            (4, "comment"),
-            (6, "comment"),
-            (10, "comment"),
+            "echo \"a # b\"",
+            "echo 'a # b'",
+            "echo a'b # c'd",
+            "echo a\"b # c\" 'd # e'",
+            "x=\"$(echo \"a # b\")\"",
         ],
+        &[(1, "comment")],
     )
 }
 
 #[test]
-fn shell_line_continuation_does_not_create_a_comment_boundary() -> Result<()> {
-    let source = text(&["x=word\\", "#still_word", "true # real"]);
-    check("scripts/a.sh", &source, &[(3, "comment")])
+fn shell_hash_counts_on_every_line_of_quotes_and_here_documents() -> Result<()> {
+    for lines in [
+        vec![
+            "x=\"one",
+            "# text",
+            "two\" # trailing",
+            "y='one",
+            "# text",
+            "two'",
+        ],
+        vec![
+            "x=\"$(printf ok # note",
+            ")\"",
+            "z=\"`echo a # note",
+            "`\"",
+            "n=\"${x:-$((1 + $(printf 2 # note",
+            "))) }\"",
+            "p=\"$(case a in",
+            "    a) printf '%s' \"x # y\" ;;",
+            "esac)\" # real",
+        ],
+        vec!["x=word\\", "#still_word", "true # real"],
+        vec!["cat <<EOF", "# body", "don't", "EOF", "# real"],
+        vec!["cat <<'_ZZ'", "# body", "_ZZ", "# real"],
+        vec!["cat <<-TAB", "\t# body", "\tTAB", "# real"],
+        vec!["cat <<DOC >out", "\"body", "# body", "DOC", "true # real"],
+        vec!["cat \\\\<<ZZ", "# body", "ZZ"],
+        vec!["echo \"a <<ZZ", "b\"", "# real", "ZZ"],
+    ] {
+        let source = text(&lines);
+        for path in ["scripts/a.sh", ".githooks/pre-commit"] {
+            check(path, &source, &hash_lines(&source))?;
+        }
+    }
+    let directive = text(&["x=\"one", "# shellcheck disable=SC2034", "two\""]);
+    check("scripts/a.sh", &directive, &[(2, "shellcheck-directive")])
+}
+
+#[test]
+fn shell_hash_counts_after_each_listed_character() -> Result<()> {
+    for before in [" ", "\t", ";", "|", "&", "(", ")", "<", ">", "`"] {
+        check(
+            "scripts/a.sh",
+            &format!("a{before}#note\n"),
+            &[(1, "comment")],
+        )?;
+        check(
+            "scripts/a.sh",
+            &format!("a{before}#shellcheck disable=SC2086\n"),
+            &[(1, "shellcheck-directive")],
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn shell_hash_after_any_other_character_does_not_count() -> Result<()> {
+    for before in [
+        "a", "1", "_", "\"", "'", "\\", "$", "{", "}", "[", "]", "=", "!", "/", "-", ":", ",", ".",
+        "*", "?", "+", "%", "@", "~", "^", "\u{e9}",
+    ] {
+        check("scripts/a.sh", &format!("a {before}#note\n"), &[])?;
+    }
+    Ok(())
+}
+
+#[test]
+fn shell_line_gives_at_most_one_finding_of_each_kind() -> Result<()> {
+    check("scripts/a.sh", "a # b # c\n", &[(1, "comment")])?;
+    check_each(
+        "scripts/a.sh",
+        &[
+            "# a # shellcheck disable=SC2086\n",
+            "# shellcheck disable=SC2086 # a\n",
+            "echo \"# a\" # b # shellcheck disable=SC2086 # shellcheck disable=SC2034\n",
+        ],
+        &[(1, "comment"), (1, "shellcheck-directive")],
+    )
+}
+
+#[test]
+fn shell_external_note_exempts_its_own_hash_only() -> Result<()> {
+    check_each(
+        "scripts/a.sh",
+        &[
+            "x=\" # EXTERNAL: https://example.com\" # note\n",
+            "# EXTERNAL: https://example.com/x # note\n",
+            "# note # EXTERNAL: https://example.com/x\n",
+        ],
+        &[(1, "comment")],
+    )?;
+    check(
+        "scripts/a.sh",
+        "# EXTERNAL: https://example.com/x # shellcheck disable=SC2086\n",
+        &[(1, "shellcheck-directive")],
+    )?;
+    check(
+        "scripts/a.sh",
+        "# EXTERNAL: https://example.com/x#part\n",
+        &[],
+    )
+}
+
+#[test]
+fn shell_inputs_from_reviews_are_reported() -> Result<()> {
+    let cases: [(&[&str], usize); 7] = [
+        (
+            &[
+                "x=\"$(for a do case $a in",
+                "    y) echo b # shellcheck disable=SC2086",
+                "    ;; esac; done)\"",
+            ],
+            2,
+        ),
+        (
+            &[
+                "x=\"$(case a in esac)\" # shellcheck disable=SC2034",
+                "y=\";esac;)\"",
+            ],
+            1,
+        ),
+        (
+            &[
+                "x=\"$(case a in a) if :; then :; fi esac)\" # shellcheck disable=SC2034",
+                "y=\";esac;)\"",
+            ],
+            1,
+        ),
+        (
+            &["cat <<''", "it's", "", "# shellcheck disable=SC2086 '"],
+            4,
+        ),
+        (
+            &[
+                "cat <<EOF",
+                "foo\\",
+                "EOF",
+                "x=\"",
+                "EOF",
+                "# shellcheck disable=SC2086 \"",
+            ],
+            6,
+        ),
+        (
+            &[
+                "cat <\\",
+                "<EOF",
+                "\"",
+                "EOF",
+                "# shellcheck disable=SC2086 \"",
+            ],
+            5,
+        ),
+        (&["x=$'it\\'s", "two' # shellcheck disable=SC2034"], 2),
+    ];
+    for (lines, line) in cases {
+        check(
+            "scripts/a.sh",
+            &text(lines),
+            &[(line, "shellcheck-directive")],
+        )?;
+    }
+    Ok(())
 }
 
 #[test]
@@ -308,26 +444,6 @@ fn quoted_hash_in_ambiguous_shell_text_follows_the_new_rule() -> Result<()> {
         check("scripts/a.sh", source, &[(2, "comment")])?;
     }
     Ok(())
-}
-
-#[test]
-fn shell_here_document_bodies_do_not_change_outer_quote_state() -> Result<()> {
-    let source = text(&[
-        "cat <<DOC >out",
-        "\"body",
-        "# body note",
-        "DOC",
-        "true # real",
-        "cat <<-TAB",
-        "# hidden",
-        "\tTAB",
-        "true # after tab",
-    ]);
-    check(
-        "scripts/a.sh",
-        &source,
-        &[(3, "comment"), (5, "comment"), (9, "comment")],
-    )
 }
 
 #[test]
@@ -1673,49 +1789,6 @@ fn a_cfg_attr_identifier_without_its_own_parentheses_is_not_cfg_clippy() -> Resu
 }
 
 #[test]
-fn shell_here_document_marker_with_an_underscore_hides_its_body() -> Result<()> {
-    for (opener, marker) in [
-        ("cat <<END_OF_TEXT", "END_OF_TEXT"),
-        ("cat <<'_ZZ'", "_ZZ"),
-        ("cat <<-Z_1", "Z_1"),
-    ] {
-        let source = text(&[opener, "# body", marker, "# real"]);
-        check("scripts/a.sh", &source, &[(4, "comment")])?;
-    }
-    Ok(())
-}
-
-#[test]
-fn shell_here_document_opener_inside_a_quote_left_open_hides_nothing() -> Result<()> {
-    let source = text(&["echo \"a <<ZZ", "b\"", "# real", "ZZ"]);
-    check("scripts/a.sh", &source, &[(3, "comment")])?;
-    let closed = text(&["echo \"a\" <<ZZ", "# body", "ZZ"]);
-    check("scripts/a.sh", &closed, &[])
-}
-
-#[test]
-fn shell_backslash_before_the_first_angle_stops_a_here_document() -> Result<()> {
-    let escaped = text(&["cat \\<<ZZ", "# real", "ZZ"]);
-    check("scripts/a.sh", &escaped, &[(2, "comment")])?;
-    let escaped_backslash = text(&["cat \\\\<<ZZ", "# body", "ZZ"]);
-    check("scripts/a.sh", &escaped_backslash, &[])
-}
-
-#[test]
-fn shell_quote_opens_anywhere_on_the_line() -> Result<()> {
-    check_each(
-        "scripts/a.sh",
-        &[
-            "echo a'b # c'd",
-            "echo a\"b # c\"d",
-            "echo a\"b # c\" 'd # e'",
-        ],
-        &[],
-    )?;
-    check("scripts/a.sh", "echo a'b # c'd # e\n", &[(1, "comment")])
-}
-
-#[test]
 fn shell_backslash_escapes_the_next_character_outside_single_quotes() -> Result<()> {
     check_each("scripts/a.sh", &["echo \\# x", "echo \"a\\\"# b\""], &[])?;
     check("scripts/a.sh", "echo a\\'b # c'd\n", &[(1, "comment")])
@@ -1724,27 +1797,6 @@ fn shell_backslash_escapes_the_next_character_outside_single_quotes() -> Result<
 #[test]
 fn shell_backslash_does_not_escape_inside_single_quotes() -> Result<()> {
     check("scripts/a.sh", "echo 'a\\' # c\n", &[(1, "comment")])
-}
-
-#[test]
-fn shell_here_document_hides_its_body() -> Result<()> {
-    let source = text(&["cat <<EOF", "# not a comment", "don't", "EOF", "# real"]);
-    check("scripts/a.sh", &source, &[(5, "comment")])
-}
-
-#[test]
-fn shell_here_document_marker_forms_hide_their_bodies() -> Result<()> {
-    for opener in [
-        "cat <<ZZ",
-        "cat << ZZ",
-        "cat <<'ZZ'",
-        "cat <<\"ZZ\"",
-        "cat <<-ZZ",
-    ] {
-        let source = text(&[opener, "# body", "ZZ", "# real"]);
-        check("scripts/a.sh", &source, &[(4, "comment")])?;
-    }
-    Ok(())
 }
 
 #[test]
@@ -2727,58 +2779,15 @@ proptest! {
     }
 }
 
-enum Step {
-    Next,
-    Skip,
-    Comment,
-}
-
-fn runs_into_comment(
-    line: &str,
-    mut step: impl FnMut(char, Option<char>, Option<char>) -> Step,
-) -> bool {
-    let chars: Vec<char> = line.chars().collect();
-    let mut index = 0;
-    while let Some(&current) = chars.get(index) {
-        let previous = index
-            .checked_sub(1)
-            .and_then(|back| chars.get(back))
-            .copied();
-        let next = chars.get(index + 1).copied();
-        match step(current, previous, next) {
-            Step::Comment => return true,
-            Step::Skip => index += 2,
-            Step::Next => index += 1,
-        }
-    }
-    false
-}
-
-fn shell_step(current: char, previous: Option<char>, quote: &mut Option<char>) -> Step {
-    match *quote {
-        Some(open) if current == open => {
-            *quote = None;
-            Step::Next
-        }
-        Some('"') | None if current == '\\' => Step::Skip,
-        None if current == '\'' || current == '"' => {
-            *quote = Some(current);
-            Step::Next
-        }
-        None if current == '#' && starts_shell_comment(previous) => Step::Comment,
-        Some(_) | None => Step::Next,
-    }
-}
-
 fn shell_comment_line(line: &str) -> bool {
-    let mut quote = None;
-    runs_into_comment(line, |current, previous, _| {
-        shell_step(current, previous, &mut quote)
+    line.match_indices('#').any(|(index, _)| {
+        let (before, rest) = line.split_at(index);
+        let starts_word = before
+            .chars()
+            .next_back()
+            .is_none_or(|last| last.is_whitespace() || ";|&()<>`".contains(last));
+        starts_word && !rest.starts_with("# EXTERNAL: https://")
     })
-}
-
-fn starts_shell_comment(previous: Option<char>) -> bool {
-    previous.is_none_or(|before| before.is_whitespace() || ";&|(".contains(before))
 }
 
 const SHELL_WORDS: &[&str] = &[
@@ -2801,7 +2810,22 @@ const SHELL_WORDS: &[&str] = &[
 ];
 
 const SHELL_ENDINGS: &[&str] = &[
-    "", "# note", "#note", ";#note", "&&#note", "||#note", "|#note", "; # note", ";",
+    "",
+    "# note",
+    "#note",
+    ";#note",
+    "&&#note",
+    "||#note",
+    "|#note",
+    "; # note",
+    ";",
+    "(#note",
+    ")#note",
+    "<#note",
+    ">#note",
+    "`#note",
+    "=#note",
+    "# EXTERNAL: https://example.com/x",
 ];
 
 fn shell_line() -> BoxedStrategy<String> {
@@ -2873,21 +2897,6 @@ proptest! {
     }
 }
 
-#[derive(Clone, Debug)]
-enum Block {
-    Plain(String),
-    Hidden {
-        opener: &'static str,
-        body: Vec<String>,
-    },
-    Scanned {
-        opener: &'static str,
-        ending: &'static str,
-        body: Vec<String>,
-    },
-    Quoted(&'static str),
-}
-
 const OPENERS: &[&str] = &[
     "cat <<ZZ",
     "cat << ZZ",
@@ -2896,7 +2905,7 @@ const OPENERS: &[&str] = &[
     "cat <<-ZZ",
 ];
 
-const OPENER_ENDINGS: &[&str] = &[" | grep a", " > f", " >f", " 2>&1"];
+const OPENER_ENDINGS: &[&str] = &["", " | grep a", " > f", " >f", " 2>&1"];
 
 const QUOTED_MARKERS: &[&str] = &[
     "echo \"<<ZZ\"",
@@ -2916,82 +2925,22 @@ fn body_line() -> BoxedStrategy<String> {
     .boxed()
 }
 
-fn scanned_body_line() -> BoxedStrategy<String> {
+fn block() -> BoxedStrategy<Vec<String>> {
     prop_oneof![
-        3 => prop::sample::select(vec!["echo a", "echo a#b", "x=1 #note", "true;#note"])
-            .prop_map(str::to_string),
-        1 => Just("# comment".to_string()),
-    ]
-    .boxed()
-}
-
-fn block() -> BoxedStrategy<Block> {
-    prop_oneof![
-        3 => shell_line().prop_map(Block::Plain),
-        2 => (
-            prop::sample::select(OPENERS.to_vec()),
-            prop::collection::vec(body_line(), 0..4),
-        )
-            .prop_map(|(opener, body)| Block::Hidden { opener, body }),
-        2 => (
+        3 => shell_line().prop_map(|line| vec![line]),
+        4 => (
             prop::sample::select(OPENERS.to_vec()),
             prop::sample::select(OPENER_ENDINGS.to_vec()),
-            prop::collection::vec(scanned_body_line(), 0..4),
+            prop::collection::vec(body_line(), 0..4),
         )
-            .prop_map(|(opener, ending, body)| Block::Scanned { opener, ending, body }),
-        2 => prop::sample::select(QUOTED_MARKERS.to_vec()).prop_map(Block::Quoted),
+            .prop_map(|(opener, ending, mut lines)| {
+                lines.insert(0, format!("{opener}{ending}"));
+                lines.push("ZZ".to_string());
+                lines
+            }),
+        2 => prop::sample::select(QUOTED_MARKERS.to_vec()).prop_map(|line| vec![line.to_string()]),
     ]
     .boxed()
-}
-
-fn flatten(blocks: &[Block]) -> (Vec<String>, Vec<usize>) {
-    let mut lines: Vec<String> = Vec::new();
-    let mut scanned = Vec::new();
-    for item in blocks {
-        let start = lines.len() + 1;
-        match item {
-            Block::Plain(line) => {
-                scanned.push(start);
-                lines.push(line.clone());
-            }
-            Block::Quoted(line) => {
-                scanned.push(start);
-                lines.push((*line).to_string());
-            }
-            Block::Hidden { opener, body } => {
-                scanned.push(start);
-                lines.push((*opener).to_string());
-                lines.extend(body.iter().cloned());
-                lines.push("ZZ".to_string());
-            }
-            Block::Scanned {
-                opener,
-                ending,
-                body,
-            } => {
-                lines.push(format!("{opener}{ending}"));
-                lines.extend(body.iter().cloned());
-                lines.push("ZZ".to_string());
-                scanned.extend(start..=lines.len());
-            }
-        }
-    }
-    (lines, scanned)
-}
-
-fn compare_documents(blocks: &[Block], mask: &[bool]) -> Case {
-    let (lines, scanned) = flatten(blocks);
-    let added = lines_added(lines.len(), mask);
-    let marks = scanned.into_iter().filter(|line| {
-        lines
-            .get(line - 1)
-            .is_some_and(|text| shell_comment_line(text))
-    });
-    let want = comments_with_one_for_older(marks, &added);
-    let source = format!("{}\n", lines.join("\n"));
-    let got = scan("scripts/a.sh", &source, &added).map_err(fail)?;
-    prop_assert_eq!(got, want, "source: {:?} added: {:?}", source, added);
-    Ok(())
 }
 
 proptest! {
@@ -3002,7 +2951,9 @@ proptest! {
         blocks in prop::collection::vec(block(), 1..6),
         mask in prop::collection::vec(any::<bool>(), 32),
     ) {
-        compare_documents(&blocks, &mask)?;
+        let lines = blocks.concat();
+        let added = lines_added(lines.len(), &mask);
+        compare_lines("scripts/a.sh", &lines, shell_comment_line, &added)?;
     }
 }
 
