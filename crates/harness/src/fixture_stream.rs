@@ -13,6 +13,7 @@ pub(super) struct FixtureStream {
     budget: Budget,
     frame: Vec<u8>,
     seen: usize,
+    looked: Duration,
 }
 
 impl FixtureStream {
@@ -38,22 +39,24 @@ impl FixtureStream {
             budget,
             frame: Vec::new(),
             seen: 0,
+            looked: Duration::ZERO,
         })
     }
 
     pub(super) fn sample(&mut self) -> io::Result<Vec<Event>> {
-        if self.file.metadata()?.len() < u64::try_from(self.seen).map_err(io::Error::other)? {
-            return Err(invalid("fixture transcript was truncated"));
+        let length = usize::try_from(self.file.metadata()?.len()).map_err(io::Error::other)?;
+        self.looked = self.clock.elapsed();
+        let unread = length
+            .checked_sub(self.seen)
+            .ok_or_else(|| invalid("fixture transcript was truncated"))?;
+        if length > MAX_STREAM_BYTES {
+            return Err(invalid("fixture transcript exceeded its bound"));
         }
-        let mut sample = [0; 256];
-        let amount = self.file.read(&mut sample)?;
-        self.seen = self
-            .seen
-            .checked_add(amount)
-            .filter(|count| *count <= MAX_STREAM_BYTES)
-            .ok_or_else(|| invalid("fixture transcript exceeded its bound"))?;
+        let mut sample = vec![0; unread];
+        self.file.read_exact(&mut sample)?;
+        self.seen = length;
         let mut events = Vec::new();
-        for &byte in sample.iter().take(amount) {
+        for byte in sample {
             if byte == b'\n' {
                 let event = match self.frame.as_slice() {
                     b"CMD+" => Event::Started,
@@ -100,26 +103,26 @@ pub(super) fn monitor(
         #[cfg(target_os = "linux")]
         let quiet = child.exited()? && !crate::linux_launch::live_group(child.group_id()?)?;
         let before = stream.seen;
+        lifecycle.engine_done()?;
         for event in stream.sample()? {
-            if let Some(reason) = stream.budget.event(event, stream.clock.elapsed())? {
-                return Err(crate::lifecycle::expired(reason));
-            }
-            lifecycle.engine_limit(stream.clock, &stream.budget)?;
+            stream.budget.event(event, stream.looked)?;
         }
-        lifecycle.remaining()?;
+        lifecycle.engine_limit(stream.clock, &stream.budget)?;
         if quiet {
             if stream.seen != before {
                 continue;
             }
-            if !stream.frame.is_empty() || !stream.budget.idle() {
-                return Err(invalid("incomplete inert command transcript"));
-            }
             let process = lifecycle.quiet(child)?;
             lifecycle.engine_done()?;
             #[cfg(windows)]
-            return process.wait(Duration::from_millis(1));
+            let outcome = process.wait(Duration::from_millis(1))?;
             #[cfg(target_os = "linux")]
-            return crate::linux_launch::exit(process);
+            let outcome = crate::linux_launch::exit(process)?;
+            let unfinished = !stream.frame.is_empty() || !stream.budget.idle();
+            if unfinished && outcome == harness_os::Outcome::Exited(0) {
+                return Err(invalid("incomplete inert command transcript"));
+            }
+            return Ok(outcome);
         }
         std::thread::sleep(Duration::from_millis(10));
     }

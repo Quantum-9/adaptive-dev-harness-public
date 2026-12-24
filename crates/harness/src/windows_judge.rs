@@ -1,4 +1,4 @@
-use crate::worktree::{self, Worktree};
+use crate::worktree::{self, JudgeFolder, Worktree};
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -43,19 +43,21 @@ fn judge(
     let _executable = hold(Path::new(pins.pwsh))?;
     let _script = hold(Path::new(pins.script))?;
     worktree::verify_frozen(target, git, home, temp)?;
-    let workspace = crate::native_boundary::plain_path(&target.path)?;
-    let arguments = (pins.arguments)(pins.script, &workspace, git, temp)?;
+    let JudgeFolder { copy, home, temp } = worktree::judge_folder(target, git)?;
+    refuse_cargo_settings_above(&temp)?;
+    let workspace = crate::native_boundary::plain_path(&copy.path)?;
+    let arguments = (pins.arguments)(pins.script, &workspace, git, &temp)?;
     let stage = lifecycle.stage(Duration::from_secs(600))?;
     let verdict = crate::native_launch::run_judge_process(
         Path::new(pins.pwsh),
         &arguments,
         &workspace,
-        home,
-        temp,
+        &home,
+        &temp,
         None,
         &stage,
     )?;
-    worktree::verify_frozen(target, git, home, temp)?;
+    worktree::verify_frozen(&copy, git, &home, &temp)?;
     stage.check()?;
     match verdict {
         0 => Ok(true),
@@ -64,6 +66,19 @@ fn judge(
             "Windows Judge did not return a conclusive verdict",
         )),
     }
+}
+
+fn refuse_cargo_settings_above(folder: &Path) -> io::Result<()> {
+    for above in folder.ancestors() {
+        for name in ["config", "config.toml"] {
+            if above.join(".cargo").join(name).try_exists()? {
+                return Err(io::Error::other(
+                    "a folder above the Windows Judge holds Cargo settings",
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn judge_arguments(

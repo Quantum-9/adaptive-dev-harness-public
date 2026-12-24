@@ -1,5 +1,43 @@
+use crate::native_launch::{git as run_contained, system_root};
 use std::fs::File;
 use std::io;
+use std::path::Path;
+use std::process::Command;
+
+pub(super) fn protect(folder: &Path, lifecycle: &crate::lifecycle::Lifecycle) -> io::Result<()> {
+    let (_, user) = harness_os::security(&crate::native_boundary::directory(folder)?)?;
+    let user = sid_text(&user);
+    let grant = format!("{user}:(OI)(CI)F");
+    let stage = lifecycle.stage(std::time::Duration::MAX)?;
+    for change in [
+        ["/inheritance:r", "/grant:r", &grant].as_slice(),
+        &["/setowner", &user],
+    ] {
+        let mut command = Command::new(system_root()?.join("System32").join("icacls.exe"));
+        command
+            .current_dir(folder)
+            .env("SystemRoot", system_root()?)
+            .arg(folder)
+            .args(change)
+            .args(["/T", "/Q"]);
+        run_contained(&command, &stage)?;
+    }
+    Ok(())
+}
+
+fn sid_text(sid: &[u8]) -> String {
+    let authority = sid
+        .iter()
+        .take(8)
+        .skip(2)
+        .fold(0, |sum, byte| sum << 8 | u64::from(*byte));
+    let mut text = format!("*S-1-{authority}");
+    for part in sid.get(8..).unwrap_or_default().as_chunks().0 {
+        text.push('-');
+        text.push_str(&u32::from_le_bytes(*part).to_string());
+    }
+    text
+}
 
 pub(super) fn ensure_private(file: &File, inheritable: bool) -> io::Result<()> {
     let (descriptor, user) = harness_os::security(file)?;
