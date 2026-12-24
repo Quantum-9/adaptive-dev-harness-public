@@ -132,7 +132,6 @@ kani_rules() {
 		kani_check_proofs
 	done <"$kani_run/proof-files"
 	while IFS= read -r kani_path; do
-		[ -f "$kani_dir/$kani_path" ] || continue
 		kani_check_code
 	done <"$kani_run/code-files"
 }
@@ -144,6 +143,7 @@ kani_read() {
 		kani_bad=$(kani_root=$kani_run kani_from=$kani_dir awk '
 			BEGIN { run = ENVIRON["kani_root"]; copy = ENVIRON["kani_from"] "/" }
 			NR == FNR { head[$0]; next }
+			/^# env-dep:CARGO_PKG_VERSION=/ { next }
 			sub(/^# env-dep:/, "") {
 				sub(/=.*$/, "")
 				if (!reads++) variable = $0
@@ -152,8 +152,9 @@ kani_read() {
 			!sub(/:$/, "") { next }
 			{ written = $0; gsub(/\\ /, " ") }
 			index($0, copy) == 1 { $0 = substr($0, length(copy) + 1) }
-			!/\/proofs\/mod\.rs$/ && (run "/all/" $0) in head { ours = 1; print >>(run "/read-files"); next }
-			{ while (sub(/\/[^\/]+\/\.\.\//, "/")); }
+			!/(^|\/)proofs\/mod\.rs$/ && (run "/all/" $0) in head { ours = 1; print >>(run "/read-files"); next }
+			/\/\.?\// { bad = written; exit }
+			{ while (sub(/\/[^\/]+\/\.\.(\/|$)/, "/")); }
 			index($0, run "/cargo/") != 1 && index($0, run "/target/") != 1 { bad = written; exit }
 			END {
 				if (bad != "") print "Kani compiled " bad ", which is not allowed"
@@ -226,6 +227,19 @@ s/^$1: //p" "$2")
 "*) kani_fail "${2#"$kani_dir"/} needs one $1 line" ;;
 	*) ;;
 	esac
+}
+
+kani_apply() {
+	(cd "$kani_dir" && exec env GIT_CEILING_DIRECTORIES="$kani_run" git apply "$@" -- "$kani_patch") >"$kani_run/changes" 2>"$kani_run/apply.log" ||
+		kani_fail "cannot plant tests/kani/$kani_package/$kani_short.patch"
+}
+
+kani_paths() {
+	kani_file=$1
+	shift
+	kani_apply --numstat "$@"
+	cut -f 3- "$kani_run/changes" >"$kani_run/unsorted"
+	sort "$kani_run/unsorted" >"$kani_run/$kani_file"
 }
 
 kani_call() {
@@ -349,19 +363,22 @@ while read -r kani_name _; do
 	for kani_patch in "$kani_dir"/tests/kani/*/"$kani_short.patch"; do
 		kani_package=${kani_patch%/*}
 		kani_package=${kani_package##*/}
-		! grep -Eq '^(rename|copy) (from|to) ' "$kani_patch" || kani_fail "$kani_short.patch renames or copies a file"
-		(cd "$kani_dir" && exec env GIT_CEILING_DIRECTORIES="$kani_run" git apply --numstat -- "$kani_patch") >"$kani_run/changes" 2>"$kani_run/apply.log" ||
-			kani_fail "cannot plant tests/kani/$kani_package/$kani_short.patch"
-		while read -r _ _ kani_path; do
+		kani_apply --summary
+		! grep -Eq '^ (rename|copy) ' "$kani_run/changes" || kani_fail "$kani_short.patch renames or copies a file"
+		kani_path=$(awk '{ sub(/^ (rewrite|create|delete|mode change [0-7]+ => [0-7]+) (mode [0-7]+ )?/, ""); print; exit }' "$kani_run/changes")
+		[ -z "$kani_path" ] || kani_fail "$kani_short.patch changes $kani_path, not the code"
+		kani_paths old-paths -R
+		kani_paths new-paths
+		cmp -s "$kani_run/old-paths" "$kani_run/new-paths" || kani_fail "$kani_short.patch renames or copies a file"
+		while IFS= read -r kani_path; do
 			case $kani_path in
 			"crates/$kani_package/src/"*.rs) ;;
 			*) kani_fail "$kani_short.patch changes $kani_path, not the code" ;;
 			esac
 			grep -Fxq -- "$kani_run/all/$kani_path" "$kani_run/files" || kani_fail "$kani_short.patch changes $kani_path, not the code"
 			kani_shipped "$kani_path"
-		done <"$kani_run/changes"
-		(cd "$kani_dir" && exec env GIT_CEILING_DIRECTORIES="$kani_run" git apply -- "$kani_patch") >"$kani_run/apply.log" 2>&1 ||
-			kani_fail "cannot plant tests/kani/$kani_package/$kani_short.patch"
+		done <"$kani_run/new-paths"
+		kani_apply
 	done
 	kani_rules
 	kani_log=$kani_run/$kani_short.log
