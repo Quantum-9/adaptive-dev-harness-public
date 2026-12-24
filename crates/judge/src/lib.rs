@@ -1,6 +1,5 @@
 pub mod audit;
 pub mod events;
-mod hash;
 pub mod history;
 pub mod identity;
 mod json;

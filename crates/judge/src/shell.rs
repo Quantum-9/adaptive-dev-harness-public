@@ -1,4 +1,4 @@
-use crate::hash::{Found, quoted};
+use crate::scan::{Marks, comment, marks};
 use std::mem::take;
 
 #[derive(PartialEq)]
@@ -26,13 +26,12 @@ enum Context {
 struct Document {
     marker: String,
     tabs: bool,
-    hidden: bool,
+    plain: bool,
 }
 
 struct Shell<'f> {
-    found: &'f mut Found,
+    found: &'f mut Marks,
     line: usize,
-    hides: bool,
     certain: bool,
     contexts: Vec<Context>,
     documents: Vec<Document>,
@@ -95,10 +94,9 @@ fn marker(rest: &str) -> Option<(String, usize, bool)> {
 
 impl Shell<'_> {
     fn single(&mut self, rest: &str) -> usize {
-        quoted(rest, "'", false).unwrap_or_else(|| {
-            self.certain = false;
-            rest.len()
-        })
+        let close = rest.match_indices('\'').nth(1);
+        self.certain &= close.is_some();
+        close.map_or(rest.len(), |(i, _)| i + 1)
     }
 
     fn backtick(&mut self, rest: &str, quoted: bool) -> usize {
@@ -106,7 +104,7 @@ impl Shell<'_> {
         let mut chars = rest.char_indices().skip(1);
         while let Some((i, c)) = chars.next() {
             if c == '`' {
-                self.certain &= scan(&body, self.line, self.hides, self.found);
+                self.certain &= scan(&body, self.line, self.found);
                 return i + 1;
             }
             body.push(c);
@@ -167,7 +165,7 @@ impl Shell<'_> {
         self.documents.push(Document {
             marker,
             tabs: tail.len() < after.len(),
-            hidden: self.hides && plain && line.unwrap_or_default().trim().is_empty(),
+            plain: plain && line.unwrap_or_default().trim().is_empty(),
         });
         start + len
     }
@@ -192,8 +190,10 @@ impl Shell<'_> {
             let above = rest.get(..used).unwrap_or_default().matches('\n').count();
             for (i, line) in body.split_inclusive('\n').take(count + 1).enumerate() {
                 used += line.len();
-                if !document.hidden && i < count {
-                    self.found.line(self.line + above + i, line);
+                if !document.plain && i < count {
+                    let number = self.line + above + i;
+                    self.found
+                        .extend(marks(line, true).map(|kind| (number, kind)));
                 }
             }
         }
@@ -232,10 +232,10 @@ impl Shell<'_> {
                 return two(rest);
             }
             '#' if word.is_empty() => {
-                let comment = rest.lines().next().unwrap_or_default();
-                self.found
-                    .comment(self.line, comment.get(1..).unwrap_or_default());
-                return comment.len();
+                let text = rest.lines().next().unwrap_or_default();
+                let kind = comment(text.get(1..).unwrap_or_default(), false, true);
+                self.found.extend(kind.map(|kind| (self.line, kind)));
+                return text.len();
             }
             '\'' | '"' | '$' | '`' => {
                 word.push(c);
@@ -303,11 +303,10 @@ impl Shell<'_> {
     }
 }
 
-pub(crate) fn scan(text: &str, line: usize, hides: bool, found: &mut Found) -> bool {
+pub(crate) fn scan(text: &str, line: usize, found: &mut Marks) -> bool {
     let mut shell = Shell {
         found,
         line,
-        hides,
         certain: true,
         contexts: vec![code(Close::Nothing)],
         documents: Vec::new(),
