@@ -6,6 +6,9 @@ use crate::worktree::tests::unsealed;
 use std::fs;
 use std::path::Path;
 
+#[path = "windows_judge_place_tests.rs"]
+mod place;
+
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 #[test]
