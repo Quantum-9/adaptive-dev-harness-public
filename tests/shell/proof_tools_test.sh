@@ -260,6 +260,7 @@ for crate in identity other; do
 done
 cat "$FX/$run.log"
 IFS= read -r status <"$FX/$run.status"
+if [ "$status" = TERM ]; then kill -s TERM "$$"; fi
 exit "$status"
 FAKE
 	cat >"$FX/java" <<'FAKE'
@@ -287,6 +288,7 @@ if [ -x "$FX/hang" ]; then
 fi
 cat "$FX/$config.log"
 IFS= read -r status <"$FX/$config.status"
+if [ "$status" = TERM ]; then kill -s TERM "$$"; fi
 exit "$status"
 FAKE
 	chmod +x "$FX/bin/"* "$FX/system directory/tar.exe" \
@@ -589,12 +591,9 @@ write_kani_failed_summary() {
 }
 
 timeout_fixture() {
-	if limit_command=$(command -v timeout); then
-		limiter='timeout'
-	else
-		limiter='perl'
-		limit_command=$(command -v perl)
-		cat >"$FX/FixtureAlarm.pm" <<'FAKE'
+	real_perl=$(command -v perl)
+	export real_perl
+	cat >"$FX/FixtureAlarm.pm" <<'FAKE'
 BEGIN {
     *CORE::GLOBAL::alarm = sub {
         my ($seconds) = @_;
@@ -607,28 +606,16 @@ BEGIN {
 }
 1;
 FAKE
-	fi
-	export limit_command
-	cat >"$FX/bin/$limiter" <<'FAKE'
+	cat >"$FX/bin/perl" <<'FAKE'
 #!/bin/sh
 set -eu
-case ${0##*/} in
-timeout)
-	[ "$1 $2 $3" = '-s KILL 600' ]
-	shift 3
-	printf 'timeout\n' >"$FX/limit-used"
-	set -- -s KILL 1 "$@"
-	;;
-perl) set -- -I "$FX" -MFixtureAlarm "$@" ;;
-esac
 {
-	if "$limit_command" "$@" 2>&3; then
+	if "$real_perl" -I "$FX" -MFixtureAlarm "$@" 2>&3; then
 		result=0
 	else
 		result=$?
 	fi
 } 3>&2 2>/dev/null
-printf '%s\n' "$result" >"$FX/limit-status"
 exit "$result"
 FAKE
 	cat >"$FX/hang" <<'FAKE'
@@ -653,15 +640,13 @@ printf 'fixture parent and child survived TERM\n'
 wait "$child"
 printf 'fixture exited naturally\n' >"$FX/limit-missed"
 FAKE
-	chmod +x "$FX/bin/$limiter" "$FX/hang"
+	chmod +x "$FX/bin/perl" "$FX/hang"
 	printf 'fixture parent and child survived TERM\n' >"$FX/hang.log"
 }
 
 timeout_failure() {
 	expect_status 1
-	lines "$FX/limit-used" "$limiter"
-	IFS= read -r limit_status <"$FX/limit-status" || complain 'the limit did not return a status'
-	[ "$limit_status" -ne 0 ] || complain 'the limit returned success'
+	lines "$FX/limit-used" perl
 	[ ! -e "$FX/limit-missed" ] || complain 'the process exited naturally'
 	for process in parent child; do
 		IFS= read -r pid <"$FX/$process.pid" || complain "the $process never started"
@@ -681,7 +666,7 @@ timeout_failure() {
 			complain "the $process survived the limit"
 		fi
 	done
-	failure "$1 (exit $limit_status)" "$FX/hang.log" marker
+	failure "$1 (exit 137)" "$FX/hang.log" marker
 }
 
 write_patch() {
@@ -1293,6 +1278,11 @@ version = "0.1.0"
 		diagnostic='the proofs did not pass (exit 9)'
 		log=$FX/baseline.log
 		;;
+	ended-by-a-signal)
+		printf 'TERM\n' >"$FX/baseline.status"
+		diagnostic='the proofs did not pass (exit 143)'
+		log=$FX/baseline.log
+		;;
 	no-proofs)
 		printf 'Complete - 0 successfully verified harnesses, 0 failures, 0 total.\n' >"$FX/baseline.log"
 		diagnostic='no proofs'
@@ -1875,6 +1865,15 @@ tla_case() {
 		diagnostic='Small of T did not catch its planted bug (exit 150)'
 		log=$FX/T.Small.planted.cfg.log
 		;;
+	ended-by-a-signal)
+		printf 'TERM\n' >"$FX/T.cfg.status"
+		diagnostic='T did not pass (exit 143)'
+		log=$FX/T.cfg.log
+		;;
+	other-timeout)
+		printf '#!/bin/sh\nexit 99\n' >"$FX/bin/timeout"
+		chmod +x "$FX/bin/timeout"
+		;;
 	several-reports) write_tlc_log 0 0 3 >"$FX/T.cfg.log" ;;
 	timeout) timeout_fixture ;;
 	crlf)
@@ -2205,6 +2204,7 @@ mod shipped;' "$shipped_text" crates/identity/src/named.rs:
 	run_case patch_that_changes_two_shipped_files_passes kani_case two-shipped-files
 	run_case marker_is_new_for_each_file_in_one_run kani_case two-markers
 	run_case kani_limit_kills_a_term_ignoring_process_and_child kani_case timeout
+	run_case kani_refuses_a_passing_log_of_a_call_ended_by_a_signal kani_case ended-by-a-signal
 	;;
 esac
 
@@ -2267,6 +2267,8 @@ run_case tla_rejects_a_planted_parse_error tla_case planted-parse-error
 run_case tla_reads_only_the_last_coverage_report tla_case several-reports
 run_case tla_reads_crlf_logs tla_case crlf
 run_case tla_limit_kills_a_term_ignoring_process_and_child tla_case timeout
+run_case tla_refuses_a_passing_log_of_a_call_ended_by_a_signal tla_case ended-by-a-signal
+run_case tla_does_not_use_a_timeout_command tla_case other-timeout
 
 printf '%s cases: %s passed, %s failed, 0 skipped\n' "$((passed + failed))" "$passed" "$failed"
 [ "$failed" -eq 0 ]
