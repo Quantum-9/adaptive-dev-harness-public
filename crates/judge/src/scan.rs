@@ -278,9 +278,8 @@ fn rust_hits(text: &str) -> Result<Hits> {
             let first = body.lines().next().unwrap_or_default();
             hits.extend(comment(first, true, false).map(|kind| (line, kind)));
         } else if !word.chars().all(blank) {
-            let raw = word.strip_prefix("r#").filter(|s| name_len(s) > 0);
             tokens.push(Token {
-                text: raw.unwrap_or(word),
+                text: word.strip_prefix("r#").unwrap_or(word),
                 line,
             });
         }
