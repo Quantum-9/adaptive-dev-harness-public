@@ -521,7 +521,7 @@ clear_refused_variables() {
 		for (key in ENVIRON) {
 			upper = toupper(key)
 			if (key ~ /^[A-Za-z_][A-Za-z0-9_]*$/ && key != "CARGO_HOME" && key != "RUSTUP_HOME" &&
-				upper ~ /^(CARGO|RUST_|RUSTC|RUSTDOC|RUSTFLAGS|RUSTFMT|RUSTUP|CLIPPY|NEXTEST|PROPTEST|KANI|SHELLCHECK_OPTS$|SYSROOT$)/)
+				upper ~ /^(CARGO|RUST_|RUSTC|RUSTDOC|RUSTFLAGS|RUSTFMT|RUSTUP|CLIPPY|NEXTEST|PROPTEST|KANI|JUST|SHELLCHECK_OPTS$|SYSROOT$)/)
 				print key
 		}
 	}')
