@@ -160,6 +160,14 @@ Each decision names the fence: the reason behind the rule that it changes.
     - **Order of the later check.** GPT reads the critical path first: the Engine adapters, the offline controller, the Linux sandbox, the real run. Then the rest of the register.
     - **Lint rules.** Rules 5, 7 and 11 of ADR-0032 stay in M0.
     - **Access rights of the fixture.** The controller checks them on every file and folder of the fixture, not only on the folders that ADR-0018 names. Fence: ADR-0014 asks for a protected fixture, and ADR-0018 names five folders because it describes how to make one. A loose file deeper down could be changed by another user before it is read.
+18. **Before the first real run (2026-12-25).**
+    - **Tests of hostile escapes come in M0, before the first real run.** Real runs in M0 are Linux only, so the Linux attempts are needed now, and those for Windows and macOS before a real Engine first runs there. The throwaway VM of that run is a second layer and stands in only for the install self-test, the second observer and the version tracking of ADR-0029, which stay in M1. Fence: a VM limits the damage of an escape but doesn\x27t show one.
+    - **The network inside that VM may stay open until the Engine reaches only its provider.** The VM holds only the task and the login token, and the owner cancels the token right after the run. What only that later step closes is a known gap, never a pass.
+    - **After that step the token stays outside the sandbox.** The Harness adds it to the requests to the provider, and the Engine never holds it. Fence: a token in the sandbox can leave it in a form that no search finds.
+    - **The nested sandbox.** Inside a sandbox the owner of `bwrap` is hidden. It may be accepted only when the outer launcher, after its full check, has passed in the fingerprint of the same file, read-only. Fence: any wider rule trusts an unknown owner. Not built yet: it costs more than a small slice.
+    - **Variables of `just`.** The preflight and both hooks refuse each name that starts with `JUST`. Fence: `JUST_NO_DEPS=true` let a hook pass without a check.
+    - **The compiler enforces every lint that we deny,** with `-F` in place of `-D` in our own code, together with lint rule 1 of ADR-0032. Fence: with `-D`, an `allow` that a macro hides is not seen. The reader of the Judge stays, because the compiler sees nothing behind `cfg(not(clippy))`.
+    - **M1, only recorded:** a list of allowed sites for each task, blocked by default, through the Harness and with a log. Dependencies are fetched before the run and are read-only for the Engine.
 
 ## Publication boundary
 
