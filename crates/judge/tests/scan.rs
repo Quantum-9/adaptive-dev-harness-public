@@ -212,6 +212,31 @@ fn literal_suffix_or_raw_identifier_before_a_quote_hides_nothing() -> Result<()>
 }
 
 #[test]
+fn literal_longer_than_its_suffix_ends_after_the_suffix() -> Result<()> {
+    let quoted = [
+        r#""padding allow(x)""#,
+        r#"b"padding allow(x)""#,
+        r#"c"padding allow(x)""#,
+        r#"r"padding allow(x)""#,
+        r##"r#"padding allow(x)"#"##,
+        r##"br#"padding allow(x)"#"##,
+    ];
+    let characters = [r#"'"'"#, r#"'\"'"#, r#"b'"'"#];
+    let long = quoted.map(|literal| format!("{literal}abcdefghijkl"));
+    let short = quoted.into_iter().chain(characters);
+    for token in long
+        .into_iter()
+        .chain(short.map(|literal| format!("{literal}ab")))
+    {
+        check_rust(
+            &format!("m!({token}); #[expect(y)]\nfn f() {{}}\n"),
+            &[(1, "expect")],
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
 fn actual_raw_literals_hide_their_contents_but_not_the_next_item() -> Result<()> {
     for prefix in ["r", "br", "cr"] {
         let source = format!("m!({prefix}\"#[allow(x)]\\\");\n#[allow(y)]\nfn f() {{}}\n");
