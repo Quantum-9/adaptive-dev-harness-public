@@ -229,7 +229,7 @@ pub(super) fn domain_active(domain: &Path) -> io::Result<bool> {
             Ok(identity) if identity == domain => return Ok(true),
             Ok(_) => {}
             Err(error)
-                if LinuxProcess::vanished(&error)
+                if crate::linux_launch::vanished(&error)
                     || error.kind() == io::ErrorKind::PermissionDenied => {}
             Err(error) => return Err(error),
         }
