@@ -165,6 +165,16 @@ fn a_settings_file_that_the_engine_leaves_changes_no_verdict() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn control_an_edit_without_settings_from_the_engine_is_graded_by_its_format() -> TestResult {
+    for (edit, accepted) in [(BAD_EDIT, false), (GOOD_EDIT, true)] {
+        let seed = Seed::new(&format!("engine-plain-{accepted}"))?;
+        seed.commit_file(FILE, FORMATTED)?;
+        assert_eq!(replayed(&seed, edit, None)?, Ok(accepted));
+    }
+    Ok(())
+}
+
 fn graded_seed(case: &str, attributes: Option<&str>) -> io::Result<Result<Verdict, String>> {
     let seed = Seed::new(case)?;
     seed.commit_file(FILE, BAD_UNLESS_EXPANDED)?;
@@ -195,5 +205,11 @@ fn a_badly_formatted_commit_never_passes_through_outside_attributes() -> TestRes
         accepted.is_empty(),
         "rule: outside attributes change nothing, or the run is refused: {accepted:?}"
     );
+    Ok(())
+}
+
+#[test]
+fn control_the_same_commit_without_outside_attributes_is_rejected() -> TestResult {
+    assert_eq!(graded_seed("attributes-none", None)?, Ok(Ok(false)));
     Ok(())
 }
