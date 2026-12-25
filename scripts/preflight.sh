@@ -86,7 +86,11 @@ preflight_temp() {
 preflight_root=$(pwd -P)
 preflight_climb cargo "$preflight_root"
 [ -z "$preflight_windows" ] || preflight_climb cargo "$PWD"
-preflight_temp TMPDIR "${TMPDIR:-/tmp}"
+if [ "$preflight_os" = Darwin ] && [ -z "${TMPDIR:-}" ]; then
+	preflight_report "TMPDIR is not set, so the temp folder cannot be found. Set it: export TMPDIR=\"\$(getconf DARWIN_USER_TEMP_DIR)\""
+else
+	preflight_temp TMPDIR "${TMPDIR:-/tmp}"
+fi
 preflight_user=${HOME:-}
 if [ -n "$preflight_windows" ]; then
 	[ -z "${TMP:-}" ] || preflight_temp TMP "$TMP"
