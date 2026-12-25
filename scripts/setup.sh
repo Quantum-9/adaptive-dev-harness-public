@@ -243,3 +243,19 @@ done
 
 setup_run git config --local core.hooksPath .githooks
 printf 'setup ok: add %s to PATH\n' "$setup_bin"
+
+[ "$setup_os" = Linux ] || exit 0
+if { /usr/bin/bwrap --unshare-user --unshare-pid --unshare-net --as-pid-1 --die-with-parent --cap-drop ALL --bind / / --dev /dev --proc /proc -- /usr/bin/true; } >"$setup_tmp/out" 2>&1; then
+	printf 'sandbox: ok\n' >&2
+	exit 0
+fi
+printf 'sandbox: not available\n' >&2
+head -n 1 "$setup_tmp/out" >&2
+cat >&2 <<'EOF'
+Ubuntu 25.04 and later: sudo apt install bubblewrap
+Ubuntu 24.04: sudo apt install bubblewrap apparmor-profiles; then look: grep -rn 'bin/bwrap' /etc/apparmor.d; cmp /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/bwrap-userns-restrict; if another file has a profile for /usr/bin/bwrap, or if the two files differ, stop and ask who changed it, and overwrite neither ("No such file" is expected the first time); otherwise: sudo install -m 0644 /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/; sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict
+Ubuntu 22.04, Debian, WSL2: sudo apt install bubblewrap; WSL1 is refused
+Fedora, RHEL: sudo dnf install bubblewrap
+Arch: sudo pacman -S bubblewrap; the kernel linux-hardened blocks it by default: use another kernel or a VM
+Containers: if the Harness refuses there, use the host or a VM
+EOF
