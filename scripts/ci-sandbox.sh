@@ -18,8 +18,7 @@ sudo apt-get update
 sudo apt-get install -y bubblewrap
 dpkg-query -W apparmor bubblewrap
 
-sandbox_restriction=
-read -r sandbox_restriction </proc/sys/kernel/apparmor_restrict_unprivileged_userns ||
+sandbox_restriction=$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns) ||
 	sandbox_fail 'cannot read the restriction on user namespaces'
 [ "$sandbox_restriction" = 1 ] || sandbox_fail 'the restriction on user namespaces is off'
 [ -f /etc/apparmor.d/bwrap-userns-restrict ] ||
