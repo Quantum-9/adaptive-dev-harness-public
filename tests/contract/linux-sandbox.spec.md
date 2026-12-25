@@ -149,7 +149,7 @@ It does not detect the distribution. The README has the same text.
 | Test, in the suite of `tests/shell/setup.spec.md` | Situation | Must be observed |
 |---|---|---|
 | `usable_sandbox_is_reported` | A host with a working `bwrap` | `sandbox: ok`, no steps |
-| `unusable_sandbox_prints_the_steps` | Setup runs in the [outer sandbox](#two-commands), with the resolved path of `/usr/bin/false` as FILE | `sandbox: not available`, every line of the README's steps, and the exit code of the first test |
+| `unusable_sandbox_prints_the_steps` | Setup runs in the [outer sandbox](#two-commands), with a program of the test as FILE. It ends with 1, once without a message and once with two lines on standard error | `sandbox: not available`, the first of the two lines or none, every line of the README's steps, and the exit code of the first test |
 
 ## A nested sandbox
 
@@ -262,7 +262,7 @@ Every pinned path is absolute and has no link in it.
 
 ### T5. No usable `bwrap`, no run
 
-- **By `preflight`,** in every `just check`: a path with nothing there, a symbolic link to `/usr/bin/bwrap`, a folder, a copy that belongs to the user, a regular setuid program in `/usr/bin` that belongs to root (the test finds one itself, such as `sudo`: some systems ship `su` without the bit), and the resolved path of `/usr/bin/false` as a program that can't start a sandbox. Each gives the exact message of the table. **Control:** `/usr/bin/bwrap` is accepted on the same machine.
+- **By `preflight`,** in every `just check`: a path with nothing there, a symbolic link to `/usr/bin/bwrap`, a folder, a copy that belongs to the user, a regular setuid program in `/usr/bin` that belongs to root (the test finds one itself, such as `sudo`: some systems ship `su` without the bit), and a program of the test that can't start a sandbox: it ends with 1, once without a message and once with two lines on standard error. For this program the test starts itself again in the [outer sandbox](#two-commands) with `--uid 0 --gid 0`, where a file of the user shows as root's. A program of the system won't do: Ubuntu 26.04 has one shared program for all coreutils, and `/usr/bin/false` prints a message there when it is started under another name. Each gives the exact message of the table. **Control:** `/usr/bin/bwrap` is accepted on the same machine.
 - **By `harness run`,** in every `just ci`, without administrator rights: the test builds the [outer sandbox](#two-commands), with a copy of `bwrap` that belongs to the user as FILE.
   - The message is `does not belong to root`, and everything holds that the section on the preflight says about a refusal: no `attempt.reserved`, no worktree, no store, no launch of the Engine. So the preflight comes before the reservation on every machine, not only in CI.
   - **Control:** the same fixture, still unused, then runs to success on the host. So no reservation was used.
@@ -316,7 +316,7 @@ Every pinned path is absolute and has no link in it.
 
 - **Situation:** the test starts `harness run` inside the [outer sandbox](#two-commands).
   - **a.** COVER is empty.
-  - **b.** FILE is the resolved path of `/usr/bin/false`.
+  - **b.** FILE is the resolved path of `/usr/bin/false`. It is never started: any other regular file of root would do.
 - **Must be observed:** both refuse with `nested sandbox not available` on every Linux, and everything holds that the section on the preflight says about a refusal. The [exception](#exception-a-nested-run-waits-for-the-owner) would change a.
 - **Control:** a small program in the same outer sandbox runs and reports. A fixture that was refused, still unused, then runs to success on the host.
 - **Runs as:** `harness run`, in every `just ci` on Linux.

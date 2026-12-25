@@ -2,15 +2,33 @@ use super::preflight;
 use std::env;
 use std::fs::{self, Metadata};
 use std::io;
-use std::os::unix::fs::{MetadataExt, symlink};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-type TestResult = Result<(), Box<dyn std::error::Error>>;
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 const SYSTEM: &str = "/usr/bin/bwrap";
 const LIMIT: Duration = Duration::from_secs(20);
 const SETUID: u32 = 0o4000;
+const NESTED: &str = "ADH_PREFLIGHT_NESTED";
+const AS_ROOT: [&str; 14] = [
+    "--unshare-user",
+    "--unshare-pid",
+    "--die-with-parent",
+    "--uid",
+    "0",
+    "--gid",
+    "0",
+    "--bind",
+    "/",
+    "/",
+    "--dev",
+    "/dev",
+    "--proc",
+    "/proc",
+];
 
 struct Scratch(PathBuf);
 
@@ -142,16 +160,59 @@ fn a_setuid_program_is_refused() -> TestResult {
     Ok(())
 }
 
+fn refusal_as_a_file_of_root(path: &Path) -> TestResult<String> {
+    let own = module_path!().trim_start_matches("harness::");
+    let output = Command::new(SYSTEM)
+        .args(AS_ROOT)
+        .arg("--")
+        .arg(env::current_exe()?)
+        .args(["--exact", "--nocapture"])
+        .arg(format!(
+            "{own}::a_program_that_starts_no_sandbox_is_refused"
+        ))
+        .env(NESTED, path)
+        .stdin(Stdio::null())
+        .output()?;
+    fs::read_to_string(path.with_extension("refusal")).map_err(|error| {
+        let reason = String::from_utf8_lossy(&output.stderr);
+        format!("fixture: no answer from the outer sandbox: {error}: {reason}").into()
+    })
+}
+
 #[test]
 fn a_program_that_starts_no_sandbox_is_refused() -> TestResult {
-    let path = fs::canonicalize("/usr/bin/false")?;
-    assert_eq!(
-        refusal(&path),
-        Some(message(
+    if let Some(path) = env::var_os(NESTED).map(PathBuf::from) {
+        assert_eq!(fs::metadata(&path)?.uid(), 0, "fixture: it shows as root's");
+        let answer = refusal(&path).unwrap_or_else(|| "accepted".to_owned());
+        return Ok(fs::write(path.with_extension("refusal"), answer)?);
+    }
+    let scratch = Scratch::new("no-sandbox")?;
+    for (name, report, detail) in [
+        ("silent", ":", "no message"),
+        (
+            "loud",
+            "printf '%s\n' 'bwrap: the stand-in starts no sandbox' 'a second line' >&2",
+            "bwrap: the stand-in starts no sandbox",
+        ),
+    ] {
+        let path = scratch.0.join(name);
+        fs::write(
             &path,
-            "cannot start a sandbox (no message)",
-            "run \"sh scripts/setup.sh\" and follow its steps"
-        ))
-    );
+            format!("#!/bin/sh\n: >\"$0.tried\"\n{report}\nexit 1\n"),
+        )?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
+        assert_eq!(
+            refusal_as_a_file_of_root(&path)?,
+            message(
+                &path,
+                &format!("cannot start a sandbox ({detail})"),
+                "run \"sh scripts/setup.sh\" and follow its steps"
+            )
+        );
+        assert!(
+            scratch.0.join(format!("{name}.tried")).is_file(),
+            "guard: the trial started the program"
+        );
+    }
     Ok(())
 }

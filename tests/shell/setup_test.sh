@@ -559,6 +559,11 @@ prepare() {
 	esac
 }
 
+not_judged_case() {
+	printf '%s\n' "$1" >"$work/not-judged"
+	exit 4
+}
+
 complain() {
 	printf '%s%s\n' "${variant:+$variant: }" "$1"
 	exit 1
@@ -638,10 +643,36 @@ prepare_hooks_variable() {
 	"$REAL_CP" "$named" "$FIXTURE/named-before"
 }
 
+check_unusable_sandbox() {
+	for unusable_mode in unusable-silent unusable-message; do
+		check_case "$1-$unusable_mode" "$unusable_mode" "$3"
+	done
+}
+
+prepare_unusable_sandbox() {
+	require_host_sandbox
+	sandbox=broken
+	no_sandbox=$FIXTURE/no-sandbox
+	case $MODE in
+	unusable-silent)
+		variant='without a message'
+		trial_line=
+		report=:
+		;;
+	unusable-message)
+		variant='with a message'
+		trial_line='bwrap: the stand-in starts no sandbox'
+		report="printf '%s\\n' '$trial_line' 'a second line' >&2"
+		;;
+	esac
+	printf '%s\n' '#!/bin/sh' ": >'$FIXTURE/sandbox-tried'" "$report" 'exit 1' >"$no_sandbox"
+	"$REAL_CHMOD" 700 "$no_sandbox"
+}
+
 require_host_sandbox() {
 	[ -s "$work/steps" ] || complain 'README.md has no steps for the sandbox'
 	[ "$host_sandbox" != usable ] || return 0
-	[ "$host_system" = Linux ] || skip_case "$host_system has no bubblewrap"
+	[ "$host_system" = Linux ] || not_judged_case "$host_system has no bubblewrap"
 	complain "the sandbox of this host does not work: ${trial_line:-$bwrap is $host_sandbox}"
 }
 
@@ -689,7 +720,7 @@ run_setup_child() {
 			export "${hooks_variable?}"
 		fi
 		set -- sh "$setup_script"
-		if [ "$MODE" = unusable-sandbox ]; then
+		if [ -n "$no_sandbox" ]; then
 			set -- "$bwrap" --unshare-user --unshare-pid --die-with-parent \
 				--bind / / --dev /dev --proc /proc --ro-bind "$no_sandbox" "$bwrap" -- "$@"
 		fi
@@ -706,14 +737,11 @@ check_case() {
 	prepare "$@"
 	hooks_variable=
 	sandbox=$host_sandbox
+	no_sandbox=
 	case $MODE in
 	git-config | git-dir | git-common-dir) prepare_hooks_variable ;;
 	usable-sandbox) require_host_sandbox ;;
-	unusable-sandbox)
-		require_host_sandbox
-		sandbox=broken
-		no_sandbox=$(readlink -f /usr/bin/false)
-		;;
+	unusable-silent | unusable-message) prepare_unusable_sandbox ;;
 	esac
 	clear_refused_variables
 	case $MODE in
@@ -771,7 +799,7 @@ check_case() {
 	export RUSTUP_AUTO_INSTALL EXPECTED_PATH
 	run_setup_child
 	case $MODE in
-	success | home-fallback | profile-fallback | tmpdir-space | toolchain-in-value | preflight-log | auto-install | curl-config | mac-mutants-pin | git-config | git-dir | git-common-dir | usable-sandbox | unusable-sandbox) expected_status=0 ;;
+	success | home-fallback | profile-fallback | tmpdir-space | toolchain-in-value | preflight-log | auto-install | curl-config | mac-mutants-pin | git-config | git-dir | git-common-dir | usable-sandbox | unusable-silent | unusable-message) expected_status=0 ;;
 	*) expected_status=1 ;;
 	esac
 	first=
@@ -969,6 +997,9 @@ check_case() {
 	if [ "$expected_status" -eq 0 ]; then
 		printf 'setup ok: add %s to PATH\n' "$BIN_DIR" >"$FIXTURE/expected-stdout"
 		cmp -s "$FIXTURE/expected-stdout" "$FIXTURE/stdout" || complain 'stdout differs from success line'
+		if [ -n "$no_sandbox" ]; then
+			[ -e "$FIXTURE/sandbox-tried" ] || complain 'setup did not start the program in the place of bwrap'
+		fi
 		expect_sandbox_lines >"$FIXTURE/expected-stderr"
 		if ! diff "$FIXTURE/expected-stderr" "$FIXTURE/stderr" >"$FIXTURE/stderr-diff"; then
 			difference=$(sed -n '/^[<>]/{p;q;}' "$FIXTURE/stderr-diff")
@@ -1204,10 +1235,12 @@ run_case() {
 	case_check=check_case
 	case $2 in
 	hooks-variables) case_check=check_hooks_variables ;;
+	unusable-sandbox) case_check=check_unusable_sandbox ;;
 	refused-variables) case_check=check_refused_variables ;;
 	overrides) case_check=check_overrides ;;
 	esac
 	variant=
+	: >"$work/not-judged"
 	set +e
 	(
 		set -e
@@ -1218,6 +1251,9 @@ run_case() {
 	if [ "$case_status" -eq 0 ]; then
 		passed=$((passed + 1))
 		printf 'ok %s\n' "$case_name"
+	elif [ "$case_status" -eq 4 ] && [ -s "$work/not-judged" ]; then
+		IFS= read -r reason <"$work/not-judged"
+		printf 'not judged on this system: %s: %s\n' "$case_name" "$reason"
 	else
 		failed=$((failed + 1))
 		if [ -s "$work/result" ]; then
