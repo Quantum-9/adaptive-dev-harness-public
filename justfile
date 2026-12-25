@@ -4,7 +4,7 @@ check: (gate "shellcheck") (gate "shfmt") (gate "actionlint") (gate "deny") (gat
 
 deny: (gate "deny")
 
-ci: check shell-tests proofs (shell-case "m0_judge_wiring")
+ci: check shell-tests proofs (shell-case "m0_judge_wiring") (shell-case "linux_sandbox")
 
 judge-tools:
     @cargo build --locked --quiet --target-dir target -p judge

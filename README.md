@@ -16,6 +16,19 @@ Historical decisions explain the design. They do not transfer credentials, excep
 - The [workflow](.github/workflows/ci.yml) defines checks, not branch protection or evidence that a particular commit passed. Verify current protection and check results on the destination. Keep red-first evidence and audit declarations tied to the changes they actually cover.
 - Publishing source for development is not promotion of stage0, acceptance of a milestone or authority to deploy, run providers or incur costs. The [release criteria](docs/grill/grill-notes.md#publication-boundary) remain separate.
 
+## The Linux sandbox
+
+On Linux the Harness starts the Engine and both Judges in `/usr/bin/bwrap`, from the package `bubblewrap`, and refuses to run without it. `sh scripts/setup.sh` tries it after its own work. It prints `sandbox: ok`, or `sandbox: not available` with the steps below, which an administrator must do. It never does them itself. [ADR-0031](docs/adr/0031-system-bubblewrap-is-the-linux-sandbox.md#setup-by-an-administrator) has the reasons.
+
+```text
+Ubuntu 25.04 and later: sudo apt install bubblewrap
+Ubuntu 24.04: sudo apt install bubblewrap apparmor-profiles; then look: grep -rn 'bin/bwrap' /etc/apparmor.d; cmp /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/bwrap-userns-restrict; if another file has a profile for /usr/bin/bwrap, or if the two files differ, stop and ask who changed it, and overwrite neither ("No such file" is expected the first time); otherwise: sudo install -m 0644 /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/; sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict
+Ubuntu 22.04, Debian, WSL2: sudo apt install bubblewrap; WSL1 is refused
+Fedora, RHEL: sudo dnf install bubblewrap
+Arch: sudo pacman -S bubblewrap; the kernel linux-hardened blocks it by default: use another kernel or a VM
+Containers: if the Harness refuses there, use the host or a VM
+```
+
 ## Source and fixtures
 
 The nextest samples in [the event parser tests](crates/judge/tests/events.rs) are based on observed output. Their run identifiers, measured durations and thread metadata are synthetic. The expected statuses, assertion text, timeout boundary and test logic are unchanged. These examples are not evidence of a new run.
