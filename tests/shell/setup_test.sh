@@ -526,6 +526,31 @@ check_hooks_variables() {
 	done
 }
 
+check_refused_variables() {
+	for refused_mode in refused-dist-server refused-toolchain refused-rustflags; do
+		check_case "$1-$refused_mode" "$refused_mode" "$3"
+	done
+}
+
+unset_message() {
+	want="preflight: $1 is set and can change what the checks do. Unset it: unset $1"
+	no_downloads=yes
+}
+
+clear_refused_variables() {
+	inherited=$(awk 'BEGIN {
+		for (key in ENVIRON) {
+			upper = toupper(key)
+			if (key ~ /^[A-Za-z_][A-Za-z0-9_]*$/ && key != "CARGO_HOME" && key != "RUSTUP_HOME" &&
+				upper ~ /^(CARGO|RUST_|RUSTC|RUSTDOC|RUSTFLAGS|RUSTFMT|RUSTUP|CLIPPY|NEXTEST|PROPTEST|KANI|SHELLCHECK_OPTS$|SYSROOT$)/)
+				print key
+		}
+	}')
+	for key in $inherited; do
+		unset "$key"
+	done
+}
+
 prepare_hooks_variable() {
 	other=$FIXTURE/other
 	"$REAL_GIT" init -q "$other"
@@ -556,12 +581,7 @@ check_case() {
 	case $MODE in
 	git-config | git-dir | git-common-dir) prepare_hooks_variable ;;
 	esac
-	env >"$FIXTURE/inherited-env"
-	while IFS='=' read -r key _; do
-		case $key in
-		[Rr][Uu][Ss][Tt][Uu][Pp]_[Tt][Oo][Oo][Ll][Cc][Hh][Aa][Ii][Nn]) unset "$key" ;;
-		esac
-	done <"$FIXTURE/inherited-env"
+	clear_refused_variables
 	case $MODE in
 	toolchain-empty)
 		RUSTUP_TOOLCHAIN=
@@ -570,6 +590,18 @@ check_case() {
 	toolchain-mixed)
 		Rustup_Toolchain=nightly
 		export Rustup_Toolchain
+		;;
+	refused-dist-server)
+		variant=RUSTUP_DIST_SERVER
+		export RUSTUP_DIST_SERVER=https://mirror.invalid
+		;;
+	refused-toolchain)
+		variant=Rustup_Toolchain
+		export Rustup_Toolchain=nightly
+		;;
+	refused-rustflags)
+		variant=RUSTFLAGS
+		export RUSTFLAGS=--cap-lints=allow
 		;;
 	toolchain-in-value)
 		UNRELATED_SETTING=$(printf 'unrelated\nRUSTUP_TOOLCHAIN=nightly')
@@ -588,6 +620,9 @@ check_case() {
 		"$REAL_CP" "$repo/scripts/pins.sh" "$setup_copy/pins.sh"
 		if [ -f "$repo/scripts/git-env.sh" ]; then
 			"$REAL_CP" "$repo/scripts/git-env.sh" "$setup_copy/git-env.sh"
+		fi
+		if [ -f "$repo/scripts/preflight-env.sh" ]; then
+			"$REAL_CP" "$repo/scripts/preflight-env.sh" "$setup_copy/preflight-env.sh"
 		fi
 		if cmp -s "$setup_script" "$setup_copy/setup.sh"; then
 			complain 'setup copy was not substituted'
@@ -626,7 +661,7 @@ check_case() {
 	) \
 		>"$FIXTURE/stdout" 2>"$FIXTURE/stderr" || status=$?
 	case $MODE in
-	success | home-fallback | profile-fallback | override-parent | override-unrelated | tmpdir-space | toolchain-in-value | auto-install | curl-config | mac-mutants-pin | git-config | git-dir | git-common-dir) expected_status=0 ;;
+	success | home-fallback | profile-fallback | override-parent | override-unrelated | tmpdir-space | toolchain-in-value | preflight-log | auto-install | curl-config | mac-mutants-pin | git-config | git-dir | git-common-dir) expected_status=0 ;;
 	*) expected_status=1 ;;
 	esac
 	first=
@@ -641,8 +676,7 @@ check_case() {
 	fi
 	[ "$status" -eq "$expected_status" ] ||
 		complain "exit status $status, expected $expected_status (${first:-no stderr})"
-	printf '%s\n' -s -m >"$FIXTURE/expected-uname-calls"
-	cmp -s "$FIXTURE/expected-uname-calls" "$FIXTURE/uname-calls" ||
+	awk '$0 != (NR == 2 ? "-m" : "-s") { other = 1 } END { exit other || NR < 2 }' "$FIXTURE/uname-calls" ||
 		complain 'fake uname did not record the expected platform probes'
 
 	rustup=$BIN_DIR/rustup$EXE
@@ -693,10 +727,10 @@ check_case() {
 		no_downloads=yes
 		;;
 	missing-pin-*) want="pins: no pin for ${MODE#missing-pin-} $TRIPLE" ;;
-	toolchain-empty | toolchain-mixed)
-		want='setup: RUSTUP_TOOLCHAIN is set; unset it so rust-toolchain.toml chooses the toolchain'
-		no_downloads=yes
-		;;
+	toolchain-empty) unset_message RUSTUP_TOOLCHAIN ;;
+	toolchain-mixed | refused-toolchain) unset_message Rustup_Toolchain ;;
+	refused-dist-server) unset_message RUSTUP_DIST_SERVER ;;
+	refused-rustflags) unset_message RUSTFLAGS ;;
 	missing-profile)
 		want='setup: CARGO_HOME and USERPROFILE are both unset'
 		no_downloads=yes
@@ -844,6 +878,16 @@ check_case() {
 	if [ "$expected_status" -ne 0 ]; then
 		[ "$first" = "$want" ] || complain "first stderr line was '$first', expected '$want'"
 	fi
+	case $MODE in
+	refused-*)
+		printf '%s\n' "$want" >"$FIXTURE/expected-stderr"
+		cmp -s "$FIXTURE/expected-stderr" "$FIXTURE/stderr" || complain 'setup added lines to those of the preflight'
+		;;
+	preflight-log)
+		grep -x 'pass environment: [1-9][0-9]* variables' "$PROJECT/target/setup/setup.log" >/dev/null ||
+			complain 'the log lacks the pass line of preflight-env.sh'
+		;;
+	esac
 	if [ -s "$FIXTURE/fence-errors" ]; then
 		IFS= read -r unfenced <"$FIXTURE/fence-errors"
 		complain "$unfenced did not see RUSTUP_AUTO_INSTALL=0"
@@ -1024,9 +1068,10 @@ check_calls() {
 run_case() {
 	case_name=$1
 	case_check=check_case
-	if [ "$2" = hooks-variables ]; then
-		case_check=check_hooks_variables
-	fi
+	case $2 in
+	hooks-variables) case_check=check_hooks_variables ;;
+	refused-variables) case_check=check_refused_variables ;;
+	esac
 	variant=
 	: >"$work/skip"
 	set +e
@@ -1075,7 +1120,9 @@ run_case setup_fails_on_a_missing_pin missing-pin-shfmt linux
 run_case setup_fails_on_a_missing_first_pin missing-pin-rustup linux
 run_case setup_fails_when_rustup_toolchain_is_empty toolchain-empty linux
 run_case setup_fails_when_rustup_toolchain_has_mixed_case toolchain-mixed mingw
+run_case setup_refuses_the_variables_of_the_preflight_before_rustup_runs refused-variables linux
 run_case setup_ignores_rustup_toolchain_text_inside_another_value toolchain-in-value linux
+run_case setup_logs_the_pass_line_of_the_preflight preflight-log linux
 run_case setup_prevents_implicit_toolchain_installs auto-install linux
 run_case setup_ignores_user_curl_config curl-config linux
 run_case setup_fails_on_an_unknown_asset_type unknown-asset linux
