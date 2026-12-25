@@ -77,7 +77,7 @@ gate_packages() {
 				rest = $0
 				if ((path = text("workspace_root")) != "") root = path
 				gsub(/"metadata":null/, "")
-				if (/"metadata":/) unreadable = 1
+				if (/"metadata":/) metadata = 1
 			}
 			END {
 				for (i = 1; i <= count; i++) {
@@ -93,8 +93,8 @@ gate_packages() {
 					gsub(/\t/, "\\t", path)
 					if (!(path in member)) fail(tracked[i] " is not in the workspace, so no check sees it. Add its folder to members in Cargo.toml")
 				}
+				if (metadata) fail("a Cargo.toml of ours has a metadata table, which can imitate the list of packages. Remove [package.metadata] and [workspace.metadata]")
 				if (!count) fail("0 packages checked. See target/gate/packages.log for what hides them")
-				if (unreadable) fail("cannot read how much was checked. Compare the pinned tool\047s output with this spec: last 40 lines of target/gate/packages.log")
 				if (bad) exit 1
 				print count
 			}
@@ -107,10 +107,6 @@ EOF
 		exit 0
 	fi
 	printf '%s\n' "$gate_said" >&2
-	case $gate_said in
-	*"last 40 lines of $gate_log") tail -n 40 "$gate_log" >&2 ;;
-	*) ;;
-	esac
 	exit 1
 }
 

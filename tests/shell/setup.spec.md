@@ -43,7 +43,7 @@ Each tool is installed as `BIN/<tool>` + `EXE` (`BIN/just.exe`, `BIN/shellcheck`
 
 ## What setup does, in this order
 
-**Draft, design review by another model family pending:** steps 3, 10, 11 and 13 as they stand here belong to rule 2 of [ADR-0032](../../docs/adr/0032-recurring-findings-become-checks.md). Today step 3 refuses only `RUSTUP_TOOLCHAIN`, and setup reads `rustup override list` before it installs the compiler.
+**Draft, design review by another model family pending:** steps 3, 10, 11 and 13 as they stand here belong to rule 2 of [ADR-0032](../../docs/adr/0032-recurring-findings-become-checks.md).
 
 1. Find the platform (above).
 2. Load `.config/pins.txt` with `pins_load`. A bad pin file stops setup here with `pins.sh`'s own message and exit status 1. The selected tools, in download order, are `rustup`, `just`, `cargo-nextest`, `cargo-deny`, `shellcheck`, `shfmt`, `actionlint`, then `cargo-mutants` on Linux and Windows only. Step 6 downloads them.
