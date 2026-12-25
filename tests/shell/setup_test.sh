@@ -93,9 +93,6 @@ case $name in
             'C:\Users\A B\.cargo/bin'|'C:\Users\A B\.cargo\bin'|'C:\Users\A B/.cargo/bin')
                 printf '%s\n' "$BIN_DIR" ;;
             'C:\Users\A B') printf '%s\n' "${BIN_DIR%/.cargo/bin}" ;;
-            'C:\Current Project') printf '%s\n' "$PROJECT/." ;;
-            'C:\Parent Project') printf '%s\n' "$PROJECT/.." ;;
-            "$WINDOWS_TAB_PATH") printf '%s\n' "$PROJECT/." ;;
             -S)
                 if [ "$MODE" = sysdir-lookup ]; then
                     printf '%s\n' 'fixture command failed' >&2
@@ -188,7 +185,7 @@ case $name in
         esac
         case "$name $*" in
             'rustup set auto-self-update disable') [ "$#" -eq 3 ] || exit 92 ;;
-            'rustup override list'|'rustup toolchain install'|'rustup show active-toolchain'|'cargo-nextest nextest --version'|'cargo-mutants mutants --version')
+            'rustup toolchain install'|'rustup show active-toolchain'|'cargo-nextest nextest --version'|'cargo-mutants mutants --version')
                 [ "$#" -eq 2 ] || exit 92 ;;
             *) [ "$#" -eq 1 ] || exit 92 ;;
         esac
@@ -200,20 +197,6 @@ case $name in
                 esac ;;
             'rustup set auto-self-update disable')
                 [ "$MODE" != rustup-set ] || exit 7 ;;
-            'rustup override list')
-                case $MODE:$SYSTEM in
-                    override-current:Linux) printf '%-40s\t%-20s\n' "$PROJECT/." nightly ;;
-                    override-parent:Linux) printf '%-40s\t%-20s\n' "$PROJECT/.." nightly ;;
-                    override-tab:*|override-space:*) printf '%-40s\t%-20s\n' "$PROJECT" nightly ;;
-                    override-unrelated:*)
-                        tab=$(printf '\t')
-                        printf '%-40s\t%-20s\n' "$FIXTURE/project " nightly "$FIXTURE/project${tab}dir" nightly ;;
-                    override-windows-tab:*) printf '%-40s\t%-20s\n' "$WINDOWS_TAB_PATH" nightly ;;
-                    override-current:*) printf '%-40s\t%-20s\n' 'C:\Current Project' nightly ;;
-                    override-parent:*) printf '%-40s\t%-20s\n' 'C:\Parent Project' nightly ;;
-                    rustup-override:*) exit 7 ;;
-                    *) printf 'no overrides\n' ;;
-                esac ;;
             'rustup toolchain install')
                 [ "$MODE" != rustup-toolchain ] || exit 7 ;;
             'rustc -vV')
@@ -225,7 +208,14 @@ case $name in
                 esac ;;
             'rustup show active-toolchain')
                 [ "$MODE" != active-toolchain-exit ] || exit 7
-                printf '1.100.1-%s (fixture)\r\n' "$TRIPLE" ;;
+                case $MODE in
+                    override-directory) printf "nightly-%s (directory override for '%s')\r\n" "$TRIPLE" "$PROJECT" ;;
+                    override-tab-name) printf "my\ttool (directory override for '%s')\n" "$PROJECT" ;;
+                    override-imitation) printf "1.2.3-%s (directory override for '/a (overridden by 'b/rust-toolchain.toml')\n" "$TRIPLE" ;;
+                    active-toolchain-silent) ;;
+                    override-no-file) printf "1.100.1-%s (overridden by '%s/rust-toolchain.toml')\n" "$TRIPLE" "$FIXTURE" ;;
+                    *) printf "1.100.1-%s (overridden by '%s/rust-toolchain.toml')\r\n" "$TRIPLE" "$PROJECT" ;;
+                esac ;;
             'cargo -vV')
                 case $MODE in
                     cargo-exit) exit 7 ;;
@@ -355,8 +345,6 @@ prepare() {
 	TMPDIR=$FIXTURE/tmp
 	USERPROFILE=$FIXTURE/profile
 	WINDOWS_SYSTEM_DIR="$FIXTURE/system dir"
-	tab=$(printf '\t')
-	WINDOWS_TAB_PATH='C:\Tab'"${tab}Project"
 	BIN_DIR=$CARGO_HOME/bin
 	MACHINE=x86_64
 	EXE=
@@ -436,29 +424,10 @@ prepare() {
 		unset CARGO_HOME
 		USERPROFILE=
 		;;
-	override-tab)
-		PROJECT=$FIXTURE/project${tab}dir
-		name_kind='a tab'
-		;;
-	override-space)
-		PROJECT="$FIXTURE/project "
-		name_kind='a final space'
-		;;
-	esac
-	case $MODE in
-	override-tab | override-space)
-		"$REAL_MKDIR" -p "$FIXTURE/project"
-		if ! "$REAL_MKDIR" "$PROJECT" 2>"$FIXTURE/name-probe" ||
-			[ "$PROJECT" -ef "$FIXTURE/project" ] ||
-			! "$REAL_GIT" -C "$PROJECT" init -q 2>>"$FIXTURE/name-probe" ||
-			[ ! -d "$PROJECT/.git" ] || [ -e "$FIXTURE/project/.git" ]; then
-			skip_case "file system cannot keep a directory name with $name_kind that git can open"
-		fi
-		;;
 	esac
 	EXPECTED_CARGO_HOME=${CARGO_HOME-unset}
 	export FIXTURE MODE PROJECT DISPATCH HOME RUSTUP_HOME CARGO_HOME TMPDIR USERPROFILE
-	export BIN_DIR MACHINE EXE SYSTEM TRIPLE EXPECTED_CARGO_HOME WINDOWS_SYSTEM_DIR WINDOWS_TAB_PATH
+	export BIN_DIR MACHINE EXE SYSTEM TRIPLE EXPECTED_CARGO_HOME WINDOWS_SYSTEM_DIR
 	unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_CONFIG GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS
 	GIT_CONFIG_GLOBAL=$FIXTURE/global-gitconfig
 	GIT_CONFIG_NOSYSTEM=1
@@ -498,13 +467,9 @@ prepare() {
 	duplicate-pin) printf 'just 1.2.3 %s %s\n' "$TRIPLE" "${digest%% *}" >>"$PROJECT/.config/pins.txt" ;;
 	curl-config) printf '%s\n' 'proxy = http://127.0.0.1:1' >"$HOME/.curlrc" ;;
 	log-dir) : >"$PROJECT/target" ;;
+	override-no-file) mv "$PROJECT/rust-toolchain.toml" "$FIXTURE/rust-toolchain.toml" ;;
 	log-file) mkdir -p "$PROJECT/target/setup/setup.log" ;;
 	esac
-}
-
-skip_case() {
-	printf '%s\n' "$1" >"$work/skip"
-	exit 3
 }
 
 complain() {
@@ -524,6 +489,17 @@ check_hooks_variables() {
 	for hooks_mode in git-config git-dir git-common-dir; do
 		check_case "$1-$hooks_mode" "$hooks_mode" "$3"
 	done
+}
+
+check_overrides() {
+	for override_mode in override-directory override-tab-name override-imitation override-no-file; do
+		check_case "$1-$override_mode" "$override_mode" "$3"
+	done
+}
+
+toolchain_message() {
+	stop=active-toolchain
+	want="setup: rustup does not follow rust-toolchain.toml but says: $1. Restore that file, or remove the override: rustup override unset"
 }
 
 check_refused_variables() {
@@ -624,6 +600,9 @@ check_case() {
 		if [ -f "$repo/scripts/preflight-env.sh" ]; then
 			"$REAL_CP" "$repo/scripts/preflight-env.sh" "$setup_copy/preflight-env.sh"
 		fi
+		if [ -f "$repo/scripts/toolchain.sh" ]; then
+			"$REAL_CP" "$repo/scripts/toolchain.sh" "$setup_copy/toolchain.sh"
+		fi
 		if cmp -s "$setup_script" "$setup_copy/setup.sh"; then
 			complain 'setup copy was not substituted'
 		fi
@@ -661,7 +640,7 @@ check_case() {
 	) \
 		>"$FIXTURE/stdout" 2>"$FIXTURE/stderr" || status=$?
 	case $MODE in
-	success | home-fallback | profile-fallback | override-parent | override-unrelated | tmpdir-space | toolchain-in-value | preflight-log | auto-install | curl-config | mac-mutants-pin | git-config | git-dir | git-common-dir) expected_status=0 ;;
+	success | home-fallback | profile-fallback | tmpdir-space | toolchain-in-value | preflight-log | auto-install | curl-config | mac-mutants-pin | git-config | git-dir | git-common-dir) expected_status=0 ;;
 	*) expected_status=1 ;;
 	esac
 	first=
@@ -753,13 +732,22 @@ check_case() {
 		stop='rustup-set'
 		command_error "$rustup set auto-self-update disable"
 		;;
-	rustup-override)
-		stop='rustup-override'
-		command_error "$rustup override list"
+	override-directory)
+		variant='a directory override'
+		toolchain_message "nightly-$TRIPLE (directory override for '$PROJECT')"
 		;;
-	override-current | override-tab | override-space | override-windows-tab)
-		stop='rustup-override'
-		want='setup: a rustup directory override is set for this project; remove it with: rustup override unset'
+	override-tab-name)
+		variant='a toolchain name with a tab'
+		line=$(printf 'my\ttool')
+		toolchain_message "$line (directory override for '$PROJECT')"
+		;;
+	override-imitation)
+		variant='a path that imitates the project file'
+		toolchain_message "1.2.3-$TRIPLE (directory override for '/a (overridden by 'b/rust-toolchain.toml')"
+		;;
+	override-no-file)
+		variant='a toolchain file above the project only'
+		toolchain_message "1.100.1-$TRIPLE (overridden by '$FIXTURE/rust-toolchain.toml')"
 		;;
 	rustup-toolchain)
 		stop='rustup-toolchain'
@@ -777,7 +765,7 @@ check_case() {
 		stop=rustc
 		want="setup: rustc host is '', expected '$TRIPLE'"
 		;;
-	active-toolchain-exit)
+	active-toolchain-exit | active-toolchain-silent)
 		stop=active-toolchain
 		command_error "$rustup show active-toolchain"
 		;;
@@ -943,14 +931,12 @@ build_expected_calls() {
 	[ "$stop" != rustup-version ] || return 0
 	expected_call "$rustup set auto-self-update disable"
 	[ "$stop" != rustup-set ] || return 0
-	expected_call "$rustup override list"
-	[ "$stop" != rustup-override ] || return 0
 	expected_call "$rustup toolchain install"
 	[ "$stop" != rustup-toolchain ] || return 0
-	expected_call "$rustc -vV"
-	[ "$stop" != rustc ] || return 0
 	expected_call "$rustup show active-toolchain"
 	[ "$stop" != active-toolchain ] || return 0
+	expected_call "$rustc -vV"
+	[ "$stop" != rustc ] || return 0
 	expected_call "$cargo -vV"
 	[ "$stop" != cargo ] || return 0
 	for installed in just nextest deny shellcheck shfmt actionlint $mutants_step; do
@@ -1071,9 +1057,9 @@ run_case() {
 	case $2 in
 	hooks-variables) case_check=check_hooks_variables ;;
 	refused-variables) case_check=check_refused_variables ;;
+	overrides) case_check=check_overrides ;;
 	esac
 	variant=
-	: >"$work/skip"
 	set +e
 	(
 		set -e
@@ -1084,10 +1070,6 @@ run_case() {
 	if [ "$case_status" -eq 0 ]; then
 		passed=$((passed + 1))
 		printf 'ok %s\n' "$case_name"
-	elif [ "$case_status" -eq 3 ] && [ -s "$work/skip" ]; then
-		skipped=$((skipped + 1))
-		IFS= read -r reason <"$work/skip"
-		printf 'skip %s: %s\n' "$case_name" "$reason"
 	else
 		failed=$((failed + 1))
 		if [ -s "$work/result" ]; then
@@ -1107,7 +1089,6 @@ run_case setup_installs_mingw_assets_with_windows_cargo_home success mingw
 run_case setup_installs_msys_assets_with_userprofile_fallback profile-fallback msys
 run_case setup_installs_cygwin_assets success cygwin
 run_case setup_uses_home_when_cargo_home_is_unset home-fallback linux
-run_case setup_accepts_a_parent_directory_override override-parent linux
 run_case setup_fails_on_an_unsupported_platform unsupported linux
 run_case setup_fails_when_the_pin_file_is_missing unreadable-pin linux
 run_case setup_fails_on_a_bad_pin_line bad-pin linux
@@ -1135,20 +1116,16 @@ run_case setup_fails_when_chmod_fails chmod linux
 run_case setup_fails_when_rustup_init_fails rustup-init linux
 run_case setup_fails_before_disabling_updates_on_a_rustup_version_mismatch rustup-version linux
 run_case setup_fails_when_disabling_rustup_updates_fails rustup-set linux
-run_case setup_fails_when_listing_overrides_fails rustup-override linux
-run_case setup_fails_on_a_current_directory_override override-current linux
-run_case setup_fails_on_a_windows_current_directory_override override-current mingw
-run_case setup_fails_on_a_current_directory_override_with_a_tab_in_its_name override-tab linux
-run_case setup_fails_on_a_current_directory_override_with_a_final_space_in_its_name override-space linux
-run_case setup_accepts_overrides_on_unrelated_directories_named_with_a_tab_or_final_space override-unrelated linux
-run_case setup_fails_on_a_windows_current_directory_override_with_a_tab_in_its_path override-windows-tab mingw
 run_case setup_fails_naming_mkdir_when_the_log_directory_cannot_be_created log-dir linux
 run_case setup_fails_naming_the_log_when_it_cannot_be_created log-file linux
 run_case setup_fails_when_toolchain_install_fails rustup-toolchain linux
+run_case setup_accepts_the_project_file success linux
+run_case setup_refuses_a_directory_override_before_a_compiler_runs overrides linux
 run_case setup_fails_when_rustc_fails rustc linux
 run_case setup_fails_on_an_unexpected_rustc_host wrong-host linux
 run_case setup_fails_on_a_missing_rustc_host missing-host linux
 run_case setup_fails_when_showing_the_active_toolchain_fails active-toolchain-exit linux
+run_case setup_fails_when_rustup_shows_no_active_toolchain active-toolchain-silent linux
 run_case setup_fails_when_cargo_version_fails cargo-exit linux
 run_case setup_fails_when_cargo_release_differs_from_the_active_toolchain cargo-release linux
 run_case setup_fails_when_cargo_release_is_missing cargo-missing-release linux
