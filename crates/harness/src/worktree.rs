@@ -142,6 +142,8 @@ pub(super) fn drain(reader: impl io::Read) -> io::Result<Vec<u8>> {
 
 #[cfg(target_os = "linux")]
 fn linux_git(mut command: Command, stage: &crate::lifecycle::Stage<'_>) -> io::Result<Vec<u8>> {
+    use crate::containment::Ending;
+    use crate::supervisor::Contained as _;
     let (reader, writer) = io::pipe()?;
     command.stdout(writer);
     let child = stage.run.launch(None, |deadline| {
@@ -149,11 +151,11 @@ fn linux_git(mut command: Command, stage: &crate::lifecycle::Stage<'_>) -> io::R
     })?;
     drop(command);
     let bytes = drain(reader)?;
-    while !child.exited()? || crate::linux_launch::live_group(child.group_id()?)? {
+    while !child.quiet()? {
         stage.check()?;
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
-    if !stage.run.quiet(child)?.reap()?.success() {
+    if Ending::of(stage.run.quiet(child)?.reap()?)? != Ending::Exited(0) {
         return Err(invalid("private Git command refused"));
     }
     Ok(bytes)

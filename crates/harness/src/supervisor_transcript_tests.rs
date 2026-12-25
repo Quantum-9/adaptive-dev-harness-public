@@ -1,12 +1,17 @@
+use crate::containment::{Request, Run};
 use crate::fixture_stream::{FixtureStream, monitor};
 use crate::lifecycle::Lifecycle;
+use crate::reservation::Reservation;
+use crate::reservation::tests::Fixture;
 use crate::storage::HoldReason;
-use crate::supervisor::{Decision, Process, cleanup, start_helper};
+use crate::supervisor::{Decision, cleanup, start_helper};
 use crate::timeout_policy::Policy;
-use std::fs::{self, File, OpenOptions};
+use std::ffi::OsString;
+use std::fs::{self, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -33,6 +38,7 @@ use std::io::{self, Write};
 use std::{env, fs, process, thread, time};
 
 fn main() -> io::Result<()> {
+    env::set_current_dir(env::args_os().nth(3).ok_or(io::ErrorKind::InvalidInput)?)?;
     let transcript = fs::read("transcript")?;
     let mut events = fs::OpenOptions::new().append(true).open("engine.events")?;
     events.write_all(&transcript)?;
@@ -49,14 +55,12 @@ fn main() -> io::Result<()> {
 pub(super) fn observe(policy: Policy, dir: &Path, text: &str, exit: Exit) -> io::Result<Report> {
     fs::write(dir.join("transcript"), text)?;
     let engine = compiled(dir)?;
-    let output = OpenOptions::new()
-        .append(true)
-        .create_new(true)
-        .open(dir.join("engine.output"))?;
+    let case = dir.file_name().unwrap_or_default().to_string_lossy();
+    let place = place(&case)?;
     let run = Lifecycle::with_policy(Instant::now(), policy)?;
     let events = dir.join("engine.events");
     let stream = FixtureStream::create(&events, &run)?;
-    let child = run.launch(None, |deadline| spawn(&engine, dir, output, exit, deadline))?;
+    let child = run.launch(None, |deadline| start(&engine, dir, &place, exit, deadline))?;
     let launched = SystemTime::now();
     let outcome = monitor(stream, child, &run).map(|outcome| format!("{outcome:?}"));
     let decision = run.state().observed(run.started);
@@ -108,43 +112,37 @@ fn compiled(dir: &Path) -> io::Result<PathBuf> {
     Ok(program)
 }
 
-#[cfg(windows)]
-fn spawn(engine: &Path, dir: &Path, output: File, exit: Exit, _: Instant) -> io::Result<Process> {
-    fn wide(path: &Path) -> Vec<u16> {
-        let text = path.to_string_lossy();
-        let plain = text.strip_prefix(r"\\?\").unwrap_or(&text);
-        plain.encode_utf16().chain([0]).collect()
+fn place(case: &str) -> io::Result<Fixture> {
+    let fixture = Fixture::new(case)?;
+    #[cfg(windows)]
+    {
+        let slot = fixture.root.join("native-epoch.slot");
+        fs::write(&slot, "F")?;
+        crate::reservation::tests::private_file(&slot)?;
     }
-    let root = std::env::var("SystemRoot").map_err(io::Error::other)?;
-    let epoch = File::create_new(dir.join("engine.epoch"))?;
-    let arguments = format!("engine.exe {} {}", exit.after_seconds, exit.code);
-    harness_os::start_windows_wide(
-        &wide(engine),
-        &mut wide(Path::new(&arguments)),
-        &wide(dir),
-        &wide(Path::new(&format!("SystemRoot={root}\0"))),
-        Some(output.into()),
-        &epoch,
-        || Ok(()),
-    )
+    Ok(fixture)
 }
 
-#[cfg(target_os = "linux")]
-fn spawn(
+fn start(
     engine: &Path,
     dir: &Path,
-    output: File,
+    place: &Fixture,
     exit: Exit,
     deadline: Instant,
-) -> io::Result<Process> {
-    let mut command = Command::new(engine);
-    command
-        .args([exit.after_seconds, exit.code].map(|number| number.to_string()))
-        .current_dir(dir)
-        .stdin(std::process::Stdio::null())
-        .stdout(output)
-        .stderr(std::process::Stdio::null());
-    Process::spawn(&mut command, deadline)
+) -> io::Result<Run> {
+    let (reservation, _) = Reservation::open(&place.root)?;
+    let arguments = [
+        exit.after_seconds.to_string().into(),
+        exit.code.to_string().into(),
+        OsString::from(dir),
+    ];
+    let request = Request {
+        program: engine,
+        arguments: &arguments,
+        folder: &place.root,
+        stop: &place.root.join("engine.stop"),
+    };
+    Run::start(&request, Arc::new(reservation), deadline)
 }
 
 fn exited(case: &str, text: &str, code: u8) -> io::Result<Report> {

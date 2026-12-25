@@ -3,6 +3,8 @@ use std::io::{self, Write};
 use std::process::ExitCode;
 
 #[cfg(any(windows, target_os = "linux"))]
+mod containment;
+#[cfg(any(windows, target_os = "linux"))]
 mod controller;
 #[cfg(any(windows, target_os = "linux"))]
 mod fixture_stream;
@@ -10,10 +12,6 @@ mod fixture_stream;
 mod inner_judge;
 #[cfg(any(windows, target_os = "linux"))]
 mod lifecycle;
-#[cfg(target_os = "linux")]
-mod linux_grade;
-#[cfg(target_os = "linux")]
-mod linux_launch;
 #[cfg(windows)]
 mod native_acl;
 #[cfg(windows)]
@@ -23,9 +21,15 @@ mod native_epoch;
 #[cfg(windows)]
 mod native_launch;
 #[cfg(target_os = "linux")]
+mod process_group;
+#[cfg(target_os = "linux")]
 mod reference_judge;
 #[cfg(any(windows, target_os = "linux"))]
 mod reservation;
+#[cfg(target_os = "linux")]
+mod sandbox;
+#[cfg(target_os = "linux")]
+mod sandbox_init;
 #[cfg(any(test, windows, target_os = "linux"))]
 mod storage;
 #[cfg(any(windows, target_os = "linux"))]
@@ -45,6 +49,10 @@ fn main() -> io::Result<ExitCode> {
     let Some(command) = args.next() else {
         return Ok(ExitCode::SUCCESS);
     };
+    #[cfg(target_os = "linux")]
+    if command == sandbox_init::ENTRY {
+        return sandbox_init::run(args);
+    }
     let task = args.next();
     if command == "run"
         && args.next().is_none()
@@ -53,8 +61,13 @@ fn main() -> io::Result<ExitCode> {
         #[cfg(not(any(windows, target_os = "linux")))]
         drop(task);
         #[cfg(any(windows, target_os = "linux"))]
-        if supervisor::run(task).unwrap_or(false) {
-            return Ok(ExitCode::SUCCESS);
+        match supervisor::run(task) {
+            Ok(true) => return Ok(ExitCode::SUCCESS),
+            #[cfg(target_os = "linux")]
+            Err(error) if sandbox::refused(&error) => {
+                writeln!(io::stderr().lock(), "harness: sandbox unavailable: {error}")?;
+            }
+            Ok(false) | Err(_) => (),
         }
         writeln!(io::stderr().lock(), "harness: execution unavailable")?;
         return Ok(ExitCode::FAILURE);
@@ -62,8 +75,3 @@ fn main() -> io::Result<ExitCode> {
     writeln!(io::stderr().lock(), "usage: harness run <task>")?;
     Ok(ExitCode::from(2))
 }
-
-#[cfg(all(test, any(target_os = "linux", windows)))]
-mod containment;
-#[cfg(all(test, target_os = "linux"))]
-mod sandbox;

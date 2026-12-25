@@ -22,6 +22,15 @@ pub(super) struct NativeBoundary {
 }
 
 impl NativeBoundary {
+    pub(super) fn unpinned(folder: &Path) -> Self {
+        Self {
+            root: folder.to_path_buf(),
+            _handles: Vec::new(),
+            engine_id: Default::default(),
+            git_id: Default::default(),
+        }
+    }
+
     pub(super) fn verify(engine: &Path, git: &Path) -> io::Result<Self> {
         let bin = engine.parent().ok_or_else(rejected)?;
         let root = bin.parent().ok_or_else(rejected)?;

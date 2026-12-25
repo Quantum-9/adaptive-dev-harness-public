@@ -1,9 +1,10 @@
+use crate::containment::Ending;
+use crate::sandbox::Plan;
 use crate::worktree::{self, JudgeFolder, Worktree};
-use std::ffi::OsStr;
+use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io;
-use std::path::Path;
-use std::process::{ExitStatus, Stdio};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 struct Pins<'a> {
@@ -74,49 +75,82 @@ fn judge(
     } = worktree::judge_folder(target, git)?;
     let log = temp.join("judge-output.log");
     let output = OpenOptions::new().create_new(true).write(true).open(&log)?;
-    let error = output.try_clone()?;
     let stage = lifecycle.stage(Duration::from_secs(600))?;
-    let mut command = crate::linux_grade::reference_command(
-        Path::new(pins.just),
-        &copy.path,
-        &judge_home,
-        &judge_temp,
-        Path::new(pins.cargo_home),
-        Path::new(pins.rustup_home),
-        Path::new(pins.snapshot),
-    )?;
-    command
-        .current_dir(&copy.path)
-        .env_clear()
-        .env("PATH", pins.tools)
-        .env("HOME", &judge_home)
-        .env("USERPROFILE", &judge_home)
-        .env("CARGO_HOME", pins.cargo_home)
-        .env("RUSTUP_HOME", pins.rustup_home)
-        .env("CARGO_NET_OFFLINE", "true")
-        .env("TMPDIR", &judge_temp)
-        .env("LC_ALL", "C")
-        .args([OsStr::new("check-offline"), OsStr::new(pins.snapshot)])
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(output))
-        .stderr(Stdio::from(error));
-    let status = crate::linux_grade::wait(command, &stage, &judge_temp)?;
+    let plan = Plan {
+        program: Path::new(pins.just),
+        arguments: &["check-offline".into(), pins.snapshot.into()],
+        folder: &copy.path,
+        environment: environment(pins, &judge_home, &judge_temp),
+        output: Some(output),
+        logged: true,
+        network: false,
+        places: places(pins, [&copy.path, &judge_home, &judge_temp])?,
+    };
+    let ending = crate::sandbox::judge(plan, &stage)?;
     worktree::verify_frozen(&copy, git, &judge_home, &judge_temp)?;
     stage.check()?;
-    verdict(status, &log)
+    verdict(ending, &log)
 }
 
-fn verdict(status: ExitStatus, log: &Path) -> io::Result<bool> {
-    if status.success() {
-        return Ok(true);
-    }
-    if status.code() == Some(1) && fs::metadata(log)?.len() <= 1_048_576 {
-        let output = fs::read_to_string(log)?;
-        if output.lines().any(|line| line.starts_with("FAIL fmt:"))
-            && output.lines().any(|line| line.starts_with("Diff in "))
-        {
-            return Ok(false);
+fn environment(pins: &Pins<'_>, home: &Path, temp: &Path) -> Vec<(&'static str, OsString)> {
+    vec![
+        ("PATH", pins.tools.into()),
+        ("HOME", home.into()),
+        ("USERPROFILE", home.into()),
+        ("CARGO_HOME", pins.cargo_home.into()),
+        ("RUSTUP_HOME", pins.rustup_home.into()),
+        ("CARGO_NET_OFFLINE", "true".into()),
+        ("TMPDIR", temp.into()),
+        ("LC_ALL", "C".into()),
+    ]
+}
+
+fn places(pins: &Pins<'_>, own: [&Path; 3]) -> io::Result<Vec<(&'static str, PathBuf)>> {
+    let writable = own.into_iter().chain([Path::new(pins.cargo_home)]);
+    let sealed = [pins.rustup_home, pins.snapshot].map(Path::new);
+    let inputs: Vec<_> = writable
+        .map(|path| ("--bind", path))
+        .chain(sealed.map(|path| ("--ro-bind", path)))
+        .collect();
+    for (_, path) in &inputs {
+        if !path.is_absolute() || path.canonicalize()? != *path {
+            return Err(io::Error::other("Judge mount input is not canonical"));
         }
+        let beneath = |(option, folder): &(&str, &Path)| {
+            *option == "--bind" && path != folder && path.starts_with(folder)
+        };
+        if inputs.iter().any(beneath) {
+            return Err(io::Error::other(
+                "Judge mount input lies beneath a writable one",
+            ));
+        }
+    }
+    Ok([
+        ("--dev", "/dev"),
+        ("--proc", "/proc"),
+        ("--tmpfs", "/tmp"),
+        ("--ro-bind", "/usr"),
+        ("--ro-bind", "/etc"),
+    ]
+    .map(|(option, path)| (option, Path::new(path)))
+    .into_iter()
+    .chain(inputs)
+    .map(|(option, path)| (option, path.to_owned()))
+    .collect())
+}
+
+fn verdict(ending: Ending, log: &Path) -> io::Result<bool> {
+    match ending {
+        Ending::Exited(0) => return Ok(true),
+        Ending::Exited(1) if fs::metadata(log)?.len() <= 1_048_576 => {
+            let output = fs::read_to_string(log)?;
+            if output.lines().any(|line| line.starts_with("FAIL fmt:"))
+                && output.lines().any(|line| line.starts_with("Diff in "))
+            {
+                return Ok(false);
+            }
+        }
+        Ending::Exited(_) | Ending::Killed(_) | Ending::Stopped => (),
     }
     Err(io::Error::other(
         "reference Judge did not return a conclusive verdict",

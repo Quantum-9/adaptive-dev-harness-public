@@ -1,11 +1,10 @@
 use super::{on_success, verdict};
+use crate::containment::Ending;
 use crate::lifecycle::Lifecycle;
 use crate::worktree::tests::unsealed;
 use std::fs;
 use std::io;
-use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
-use std::process::ExitStatus;
 
 #[path = "reference_judge_ending_tests.rs"]
 mod ending;
@@ -44,8 +43,8 @@ fn only_a_conclusive_judge_result_is_a_verdict() -> io::Result<()> {
         (1, "FAIL fmt: last 40 lines\n", None),
     ] {
         fs::write(&log, output)?;
-        let status = ExitStatus::from_raw(code << 8);
-        assert_eq!(verdict(status, &log).ok(), expected, "{code} {output:?}");
+        let ending = Ending::Exited(code);
+        assert_eq!(verdict(ending, &log).ok(), expected, "{code} {output:?}");
     }
     Ok(())
 }
