@@ -46,5 +46,9 @@ no-skips:
 
 [positional-arguments]
 [private]
-gate name:
+gate name: preflight
     @sh scripts/gate.sh "$1"
+
+[private]
+preflight:
+    @sh scripts/preflight.sh
