@@ -288,9 +288,16 @@ kani_other=$(awk '
 kani_cargo check check --locked --workspace --message-format json
 [ "$kani_status" -eq 0 ] || kani_fail 'could not build the shipped code'
 
+kani_log=
+awk -F / '$1 == "crates" && $3 == "src" && NF > 3 && !seen[$2]++ { print $2 }' "$kani_run/proof-files" >"$kani_run/proof-packages"
+set --
+while IFS= read -r kani_package; do
+	set -- "$@" --package "$kani_package"
+done <"$kani_run/proof-packages"
+[ "$#" -gt 0 ] || kani_fail 'no proofs'
 kani_log=$kani_run/all.log
 cp "$kani_run/listed" "$kani_run/wanted"
-kani_call --workspace
+kani_call "$@"
 [ "$kani_status" -eq 0 ] || kani_fail "the proofs did not pass (exit $kani_status)"
 awk '
 	/^Checking harness / { name = $3; sub(/\.\.\.$/, "", name); reached = "no" }
