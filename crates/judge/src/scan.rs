@@ -220,7 +220,10 @@ fn token_len(s: &str) -> usize {
 fn opens_attribute(after_bang: &str) -> Result<bool> {
     let mut tail = after_bang;
     while !tail.is_empty() {
-        let (word, rest) = split_token(tail)?;
+        let (word, rest) = tail
+            .split_at_checked(token_len(tail))
+            .filter(|(word, _)| !word.is_empty())
+            .ok_or("invalid token boundary")?;
         let doc = word.starts_with("//!")
             || word.starts_with("/*!")
             || word.starts_with("///") && !word.starts_with("////")
@@ -232,11 +235,6 @@ fn opens_attribute(after_bang: &str) -> Result<bool> {
         tail = rest;
     }
     Ok(false)
-}
-
-fn split_token(s: &str) -> Result<(&str, &str)> {
-    Ok(s.split_at_checked(token_len(s))
-        .ok_or("invalid token boundary")?)
 }
 
 fn suppression(tokens: &[Token], prev: &str) -> Option<&'static str> {
@@ -272,7 +270,10 @@ fn rust_hits(text: &str) -> Result<Hits> {
         tail = tail.trim_start_matches(|c| c != '\n');
     }
     while !tail.is_empty() {
-        let (word, rest) = split_token(tail)?;
+        let (word, rest) = tail
+            .split_at_checked(token_len(tail))
+            .filter(|(word, _)| !word.is_empty())
+            .ok_or("invalid token boundary")?;
         if let Some(body) = word.strip_prefix("//").or_else(|| word.strip_prefix("/*")) {
             let first = body.lines().next().unwrap_or_default();
             hits.extend(comment(first, true, false).map(|kind| (line, kind)));
