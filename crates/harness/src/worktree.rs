@@ -403,6 +403,13 @@ pub(crate) fn verify_frozen(
             return Err(invalid("HEAD of the graded folder changed"));
         }
     }
+    for (path, entry) in &sealed.graded {
+        if let Entry::File(_, expected) = entry
+            && !same_file(&target.path.join(path), expected)?
+        {
+            return Err(invalid("a graded file changed"));
+        }
+    }
     let own = new_private_directory(&home.join("sealed"))?;
     let verdict = sealed.compare(&client, target, &own);
     drop(fs::remove_dir_all(&own));
@@ -432,6 +439,7 @@ struct Capture {
     folder: PathBuf,
     files: Inventory,
     heads: Vec<(PathBuf, Vec<u8>)>,
+    graded: Inventory,
     seed: PathBuf,
     witness: &'static str,
     seed_files: Inventory,
@@ -687,7 +695,10 @@ pub(crate) fn replay_candidate(
     }
     fs::write(&file, &bytes)?;
     let revision = commit_witness(&client, &path, capture.witness, base_revision, &bytes)?;
-    let sealed = Capture::read(&client, &path)?;
+    let sealed = Capture {
+        graded: checkout_files(&path)?,
+        ..Capture::read(&client, &path)?
+    };
     Ok(Worktree {
         lifecycle: source.lifecycle.clone(),
         path,
@@ -734,10 +745,14 @@ pub(crate) fn judge_folder(source: &Worktree, git: &Path) -> io::Result<JudgeFol
     copy_sealed_objects(&sealed.files, &path.join(".git").join("objects"))?;
     let checkout = ["checkout", "--detach", &source.revision];
     client.run(&path, &checkout.map(OsStr::new))?;
-    if checkout_files(&source.path)? != checkout_files(&path)? {
+    let graded = checkout_files(&path)?;
+    if checkout_files(&source.path)? != graded {
         return Err(invalid("graded folder differs from its commit"));
     }
-    let capture = Capture::read(&client, &path)?;
+    let capture = Capture {
+        graded,
+        ..Capture::read(&client, &path)?
+    };
     let copy = Worktree {
         lifecycle: source.lifecycle.clone(),
         path,
