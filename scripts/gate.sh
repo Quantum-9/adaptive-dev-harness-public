@@ -15,6 +15,7 @@ fi
 gate_name=$1
 gate_main=
 case $gate_name in
+packages) set -- cargo metadata --locked --no-deps --format-version 1 ;;
 shellcheck) set -- shellcheck --norc -s sh -P SCRIPTDIR -o check-set-e-suppressed,check-extra-masked-returns,deprecate-which ;;
 shfmt)
 	set -- shfmt -ln posix -i 0
@@ -53,6 +54,66 @@ EOF
 	"$@" >>"$gate_out" 2>&1 || gate_status=$?
 }
 
+gate_packages() {
+	gate_status=0
+	"$@" >target/gate/packages.json 2>>"$gate_out" || gate_status=$?
+	cat target/gate/packages.json >>"$gate_out"
+	[ "$gate_status" -eq 0 ] || return 0
+	gate_said=$(
+		awk '
+			function fail(message) { print "FAIL packages: " message; bad = 1 }
+			function text(name, found) {
+				if (!match(rest, "\"" name "\":\"([^\"\\\\]|\\\\.)*\"")) return ""
+				found = substr(rest, RSTART + length(name) + 4, RLENGTH - length(name) - 5)
+				rest = substr(rest, RSTART + RLENGTH)
+				return found
+			}
+			listed && $0 != "" && $0 != "Cargo.toml" { tracked[++files] = $0 }
+			listed { next }
+			/"kind":\["(custom-build|proc-macro)"\]/ { runs = 1 }
+			{
+				rest = $0
+				while ((path = text("manifest_path")) != "") manifest[++count] = path
+				rest = $0
+				if ((path = text("workspace_root")) != "") root = path
+				gsub(/"metadata":null/, "")
+				if (/"metadata":/) unreadable = 1
+			}
+			END {
+				for (i = 1; i <= count; i++) {
+					if (index(manifest[i], root) != 1) continue
+					path = substr(manifest[i], length(root) + 1)
+					if (root !~ /^\//) gsub(/\\\\/, "/", path)
+					member[path] = 1
+				}
+				if (runs) fail("a package of ours runs code during the build. Remove its build script (build.rs, or build = in Cargo.toml) or its proc-macro")
+				for (i = 1; i <= files; i++) {
+					path = "/" tracked[i]
+					gsub(/[\\"]/, "\\\\&", path)
+					gsub(/\t/, "\\t", path)
+					if (!(path in member)) fail(tracked[i] " is not in the workspace, so no check sees it. Add its folder to members in Cargo.toml")
+				}
+				if (!count) fail("0 packages checked. See target/gate/packages.log for what hides them")
+				if (unreadable) fail("cannot read how much was checked. Compare the pinned tool\047s output with this spec: last 40 lines of target/gate/packages.log")
+				if (bad) exit 1
+				print count
+			}
+		' listed=0 target/gate/packages.json listed=1 - <<EOF
+$gate_files
+EOF
+	) || gate_status=$?
+	if [ "$gate_status" -eq 0 ]; then
+		printf 'pass packages: %s packages\n' "$gate_said"
+		exit 0
+	fi
+	printf '%s\n' "$gate_said" >&2
+	case $gate_said in
+	*"last 40 lines of $gate_log") tail -n 40 "$gate_log" >&2 ;;
+	*) ;;
+	esac
+	exit 1
+}
+
 gate_log=target/gate/$gate_name.log
 gate_out=$gate_log
 mkdir -p target/gate
@@ -61,6 +122,7 @@ gate_listed=1
 gate_files=
 gate_none=
 case $gate_name in
+packages) gate_ls ':(icase,glob)**/Cargo.toml' ;;
 shellcheck | shfmt)
 	gate_ls scripts .githooks
 	gate_none='no shell files'
@@ -74,6 +136,8 @@ esac
 gate_ok=
 if [ -n "$gate_listed" ] && [ -n "$gate_none" ] && [ -z "$gate_files" ]; then
 	printf '%s\n' "$gate_none" >>"$gate_out"
+elif [ -n "$gate_listed" ] && [ "$gate_name" = packages ]; then
+	gate_packages "$@"
 elif [ -n "$gate_listed" ]; then
 	gate_with_files "$@" ${gate_main:+"$gate_main"}
 	[ "$gate_status" -ne 0 ] || gate_ok=1

@@ -1,12 +1,12 @@
-lint: (gate "shellcheck") (gate "shfmt") (gate "actionlint") (gate "fmt") (gate "clippy")
+lint: (gate "packages") (gate "shellcheck") (gate "shfmt") (gate "actionlint") (gate "fmt") (gate "clippy")
 
-check: (gate "shellcheck") (gate "shfmt") (gate "actionlint") (gate "deny") (gate "fmt") (gate "clippy") (gate "nextest")
+check: (gate "packages") (gate "shellcheck") (gate "shfmt") (gate "actionlint") (gate "deny") (gate "fmt") (gate "clippy") (gate "nextest")
 
 deny: (gate "deny")
 
 ci: check shell-tests proofs
 
-judge-tools:
+judge-tools: (gate "packages")
     @cargo build --locked --quiet --target-dir target -p judge
 
 [positional-arguments]
@@ -32,10 +32,10 @@ shell-case name: judge-tools
 shell-tests: judge-tools
     @sh scripts/shell-tests.sh run
 
-proofs:
+proofs: (gate "packages")
     @sh tests/proof/run.sh
 
-kani:
+kani: (gate "packages")
     @sh scripts/kani.sh
 
 tla:
