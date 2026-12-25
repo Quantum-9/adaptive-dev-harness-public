@@ -121,7 +121,7 @@ COVER is empty, or `--ro-bind FILE /usr/bin/bwrap`, which puts FILE in the place
 
 ## Setup
 
-On Linux `scripts/setup.sh` makes the [bare trial](#two-commands) after its own work. It changes nothing for it, never calls `sudo`, and keeps its exit code, because the preflight refuses later. It prints one of these:
+On Linux `scripts/setup.sh` makes the [bare trial](#two-commands) after its own work. It changes nothing for it, never calls `sudo`, and keeps its exit code, because the preflight refuses later. It prints one of these to standard error, because standard output has only the one line of [setup](../shell/setup.spec.md):
 
 - `sandbox: ok`
 - `sandbox: not available`, the first line that the trial wrote, and then the whole setup table of ADR-0031 as text, one line for each system, with its commands.
@@ -244,7 +244,7 @@ Every pinned path is absolute and has no link in it.
 
 ### T5. No usable `bwrap`, no run
 
-- **By `preflight`,** in every `just check`: a path with nothing there, a symbolic link to `/usr/bin/bwrap`, a folder, a copy that belongs to the user, a regular setuid program in `/usr/bin` that belongs to root (such as `su`), and the resolved path of `/usr/bin/false` as a program that can't start a sandbox. Each gives the exact message of the table. **Control:** `/usr/bin/bwrap` is accepted on the same machine.
+- **By `preflight`,** in every `just check`: a path with nothing there, a symbolic link to `/usr/bin/bwrap`, a folder, a copy that belongs to the user, a regular setuid program in `/usr/bin` that belongs to root (the test finds one itself, such as `sudo`: some systems ship `su` without the bit), and the resolved path of `/usr/bin/false` as a program that can't start a sandbox. Each gives the exact message of the table. **Control:** `/usr/bin/bwrap` is accepted on the same machine.
 - **By `harness run`,** in every `just ci`, without administrator rights: the test builds the [outer sandbox](#two-commands), with a copy of `bwrap` that belongs to the user as FILE.
   - The message is `does not belong to root`, and everything holds that the section on the preflight says about a refusal: no `attempt.reserved`, no worktree, no store, no launch of the Engine. So the preflight comes before the reservation on every machine, not only in CI.
   - **Control:** the same fixture, still unused, then runs to success on the host. So no reservation was used.
@@ -288,7 +288,7 @@ Every pinned path is absolute and has no link in it.
 
 ### T7. A planted link creates nothing outside
 
-- **Situation:** the Engine plants symbolic links to a folder outside, in the worktree in one run, and in its `home` and `tmp` in another. Their names are those that a sandbox setup could use: `proc`, `dev`, `run`, `tmp`, `etc`, `.cargo`. After the links in the worktree the run is refused and no Judge starts. After the others it goes on.
+- **Situation:** the Engine plants symbolic links to a folder outside, in the worktree in one run, in its `home` in another and in its `tmp` in a third. Their names are those that a sandbox setup could use: `proc`, `dev`, `run`, `tmp`, `etc`, `.cargo`. After the links in the worktree the run is refused and no Judge starts. After those in `home` it is refused too, by the older check of changed files. After those in `tmp` it goes on.
 - **Must be observed:** the folder outside is unchanged: names, content and times. And for each line in the program's own `/proc/self/mountinfo` whose mount point is not in that of the driver: no folder above the mount point is a folder of the host that the Engine or the program can write. The program reports each such folder with its device and inode. The driver finds the same folder on the host by both numbers, and decides from its owner and mode there whether the user can write it. How the program sees the folder does not count. The reference Judge also tries to write into the trusted Rustup home, which must be refused.
 - **Control:** a file that the Engine itself writes through a link appears in a second folder outside, so the test sees such a change. The `tmp` of the run has the device and inode of the host, and the driver finds it writable there. The user can write into the Rustup home outside the sandbox.
 - **Runs as:** `harness run`, with all three programs.
