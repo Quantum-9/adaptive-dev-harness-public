@@ -5,11 +5,11 @@ case $0 in
 esac
 . "$setup_dir/pins.sh"
 . "$setup_dir/git-env.sh"
+. "$setup_dir/toolchain.sh"
 # EXTERNAL: https://rust-lang.github.io/rustup/environment-variables.html Prevent implicit toolchain installs during version checks.
 RUSTUP_AUTO_INSTALL=0
 export RUSTUP_AUTO_INSTALL
 
-setup_tab=$(printf '\t')
 setup_cr=$(printf '\r')
 setup_log=target/setup/setup.log
 
@@ -201,39 +201,16 @@ setup_run "$setup_file" -y --no-modify-path --default-toolchain none
 setup_rustup=$setup_bin/rustup$setup_exe
 setup_version rustup "$setup_rule" "$setup_want" "$setup_rustup" --version
 setup_run "$setup_rustup" set auto-self-update disable
-setup_capture "$setup_rustup" override list
-while IFS= read -r setup_l || [ -n "$setup_l" ]; do
-	setup_l=${setup_l%"$setup_cr"}
-	[ "$setup_l" != "no overrides" ] || continue
-	setup_o=${setup_l%"$setup_tab"*}
-	if [ "${setup_o% }" != "$setup_o" ]; then
-		# EXTERNAL: https://github.com/rust-lang/rustup/blob/1.29.3/src/cli/common.rs#L381 Only a 40-character field can contain padding. Exclude UTF-8 continuation bytes from the count.
-		setup_chars=$(tr -d '\200-\277' <<EOF
-$setup_o
-EOF
-		)
-		if [ "${#setup_chars}" -eq 40 ]; then
-			while [ "${setup_o% }" != "$setup_o" ] && [ ! "$setup_o" -ef . ]; do
-				setup_o=${setup_o% }
-			done
-		fi
-	fi
-	if [ -n "$setup_exe" ]; then
-		setup_win=$setup_o
-		setup_o=$(cygpath -u "$setup_win" 2>>"$setup_log") || setup_failed cygpath -u "$setup_win"
-	fi
-	if [ "$setup_o" -ef . ]; then
-		setup_fail "a rustup directory override is set for this project; remove it with: rustup override unset"
-	fi
-done <"$setup_tmp/out"
 setup_run "$setup_rustup" toolchain install
+setup_capture "$setup_rustup" show active-toolchain
+setup_said=$(cat "$setup_tmp/out")
+toolchain_read "$setup_said"
+[ -n "$toolchain_line" ] || setup_failed "$setup_rustup" show active-toolchain
+toolchain_check setup
+setup_name=${toolchain_line%% *}
 setup_capture "$setup_bin/rustc$setup_exe" -vV
 setup_field host
 [ "$setup_value" = "$setup_triple" ] || setup_fail "rustc host is '$setup_value', expected '$setup_triple'"
-setup_capture "$setup_rustup" show active-toolchain
-setup_name=
-IFS=' ' read -r setup_name _ <"$setup_tmp/out" || :
-setup_name=${setup_name%"$setup_cr"}
 setup_capture "$setup_bin/cargo$setup_exe" -vV
 setup_field release
 [ "$setup_name" = "$setup_value-$setup_triple" ] ||
