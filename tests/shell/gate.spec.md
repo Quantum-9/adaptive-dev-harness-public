@@ -325,16 +325,16 @@ The cases are in `tests/shell/gate_test.sh`. Each has its own `HOME`, `TMPDIR`, 
 
 ### Variables of `just`
 
-**Waits for the owner.** The adopted rule does not name `JUST*`. Nothing outside this section depends on it, so it can be taken out as a whole.
+The owner decided this on 2026-12-25. The adopted rule did not name `JUST*`.
 
-`just` 1.59.0 reads its own variables. `JUST_DRY_RUN=true just check` and `JUST_NO_DEPS=true just check` exit 0 and run nothing, the preflight included. `JUST_JUSTFILE` runs another justfile. Proposal:
+`just` 1.59.0 reads its own variables. `JUST_DRY_RUN=true just check` and `JUST_NO_DEPS=true just check` exit 0 and run nothing, the preflight included. `JUST_JUSTFILE` runs another justfile. So:
 
 - `preflight-env.sh` also refuses each name that starts with `JUST`, in any letter case, with the same message.
 - `.githooks/pre-commit` and `.githooks/pre-push` run `sh scripts/preflight-env.sh` before `just`. CI needs no new step, because setup runs that script in every job. The recipes keep their dependency.
 - Cases, on all systems: `preflight_rejects_just_variables_because_they_can_skip_every_check` (the three names, and `Just_Dry_Run`), `hooks_refuse_just_variables_before_just_starts` (both hooks, and a fake `just` that records no call), and the control `hooks_start_just_in_a_clean_environment`.
 - The [hooks contract](../proof/proofs.spec.md#hookssh-round-58-q4b-no-lefthook) then says that both hooks run `sh scripts/preflight-env.sh` before `just`.
 - It is a slice of its own, about 5 production lines, after slice 5.
-- Limit: `JUST_DRY_RUN=true just check` typed by hand still exits 0. If this section goes, this sentence moves to [Limits](#limits-1), and the link in `docs/shell.md` points there.
+- Limit: `JUST_DRY_RUN=true just check` typed by hand still exits 0.
 
 ## Test conventions
 
