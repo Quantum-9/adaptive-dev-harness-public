@@ -39,6 +39,8 @@ A signal is never reported as a code such as `128+n`. When the system or the lau
 
 When stop cannot prove that every process is gone, it returns an error and never success.
 
+What a run wrote into a Git folder or a home never starts a program later: on every system the Harness follows the rule for [Git after untrusted code](linux-sandbox.spec.md#git-after-untrusted-code).
+
 ## What the end of a check means
 
 A Judge starts a check, for example Rustfmt, and turns its end into a verdict. Exit code 1 rejects only with positive evidence: the formatter's `Diff in `. For the inner Judge the output begins with it. For the reference Judge one line begins with it and another with `FAIL fmt:`. Every other end is inconclusive. It blocks, and it never counts as a rejection.
