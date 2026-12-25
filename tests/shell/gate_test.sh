@@ -5,6 +5,8 @@ runner_dir=$(dirname -- "$0")
 repo=$(CDPATH='' cd -- "$runner_dir/../.." && pwd)
 : "${CARGO_HOME:=$HOME/.cargo}" "${RUSTUP_HOME:=$HOME/.rustup}"
 export CARGO_HOME RUSTUP_HOME
+original_home=$HOME
+original_config=${XDG_CONFIG_HOME-}
 system=$(uname -s)
 case $system in
 MINGW* | MSYS* | CYGWIN*) windows=yes ;;
@@ -1057,8 +1059,13 @@ clear_refused_variables() {
 
 own_folder() {
 	mkdir -p "$case_dir/$2" || fail "cannot create the folder for $1"
-	folder=$(native "$case_dir/$2")
+	physical=$(CDPATH='' cd -- "$case_dir/$2" && pwd -P) || fail "cannot enter the folder for $1"
+	folder=$(native "$physical")
 	export "$1=$folder"
+}
+
+rustup_says() {
+	printf '%s\n' "$1" >"$answer" || fail 'cannot write the answer of rustup'
 }
 
 preflight_fixture() {
@@ -1079,12 +1086,14 @@ preflight_fixture() {
 	cat >"$case_dir/bin/rustup" <<'FAKE' || fail 'cannot write the fake rustup'
 #!/bin/sh
 printf '%s, install %s\n' "$*" "${RUSTUP_AUTO_INSTALL-unset}" >>"$record"
-printf '%s\n' "$toolchain_line"
+cat "$answer"
 exit "$tool_status"
 FAKE
 	chmod +x "$case_dir/bin/rustup" || fail 'cannot make the fake rustup executable'
 	export PATH="$case_dir/bin:$PATH" record="$case_dir/calls" tool_status=0
-	export toolchain_line="1.100.1-x86_64-unknown-linux-gnu (overridden by '$HOME/project/rust-toolchain.toml')"
+	export answer="$case_dir/toolchain"
+	good="1.100.1-x86_64-unknown-linux-gnu (overridden by '$HOME/project/rust-toolchain.toml')"
+	rustup_says "$good"
 	: >"$record" || fail 'cannot clear the calls'
 }
 
@@ -1105,6 +1114,22 @@ assert_environment_passes() {
 	same_or_show "$case_dir/expected.out" "$case_dir/line" "$1: stdout differs from the pass line"
 }
 
+assert_preflight_passes() {
+	run_preflight preflight.sh
+	first=$(sed -n '1p' "$case_dir/stderr") || fail 'cannot read stderr'
+	[ "$status" -eq 0 ] || fail "$1: expected exit 0 from preflight.sh, got $status; stderr starts: $first"
+	[ ! -s "$case_dir/stderr" ] || fail "$1: expected empty stderr from preflight.sh, got: $first"
+	sed -e 's/^pass environment: [1-9][0-9]* variables$/first/' -e 's/^pass preflight: [1-9][0-9]* paths$/second/' \
+		"$case_dir/stdout" >"$case_dir/line" || fail 'cannot read stdout'
+	printf 'first\nsecond\n' >"$case_dir/expected.out" || fail 'cannot write expected stdout'
+	same_or_show "$case_dir/expected.out" "$case_dir/line" "$1: stdout differs from the two pass lines"
+}
+
+assert_both_pass() {
+	assert_environment_passes "$1"
+	assert_preflight_passes "$1"
+}
+
 unset_message() {
 	printf 'preflight: %s is set and can change what the checks do. Unset it: unset %s\n' "$1" "$1"
 }
@@ -1114,6 +1139,7 @@ path_message() {
 }
 
 assert_both_refuse() {
+	: >"$record" || fail 'cannot clear the calls'
 	for script_name in preflight-env.sh preflight.sh; do
 		run_preflight "$script_name"
 		assert_refused "$@"
@@ -1123,7 +1149,7 @@ assert_both_refuse() {
 
 refuses_variable() {
 	preflight_fixture
-	assert_environment_passes 'without the variable'
+	assert_both_pass 'without the variable'
 	message=$(unset_message "$1")
 	export "$1=$2"
 	assert_both_refuse "$message"
@@ -1187,7 +1213,7 @@ preflight_rejects_kani_variables_because_they_steer_the_proofs() {
 
 preflight_rejects_a_mixed_case_name_of_every_kind() {
 	preflight_fixture
-	assert_environment_passes 'without the variables'
+	assert_both_pass 'without the variables'
 	set --
 	for variable in Cargo_Build_Jobs Clippy_Args Kani_Home Nextest_Retries Proptest_Cases Rust_Log Rustc_Wrapper \
 		Rustdocflags Rustflags Rustfmt Rustup_Dist_Server Shellcheck_Opts Sysroot; do
@@ -1209,7 +1235,7 @@ preflight_rejects_an_empty_variable() {
 preflight_rejects_automatic_installs() {
 	preflight_fixture
 	export RUSTUP_AUTO_INSTALL=0
-	assert_environment_passes 'with RUSTUP_AUTO_INSTALL=0'
+	assert_both_pass 'with RUSTUP_AUTO_INSTALL=0'
 	message=$(unset_message RUSTUP_AUTO_INSTALL)
 	for value in 1 '' 00; do
 		export RUSTUP_AUTO_INSTALL="$value"
@@ -1223,7 +1249,7 @@ preflight_rejects_an_allowed_name_in_other_letters() {
 		return
 	fi
 	preflight_fixture
-	assert_environment_passes 'without the variable'
+	assert_both_pass 'without the variable'
 	for assignment in cargo_net_offline=true Cargo_Home=/cargo rustup_home=/rustup Rustup_Auto_Install=0; do
 		message=$(unset_message "${assignment%%=*}")
 		export "${assignment?}"
@@ -1238,7 +1264,7 @@ preflight_rejects_a_longer_form_of_an_allowed_name() {
 
 preflight_rejects_a_home_that_is_not_a_full_path() {
 	preflight_fixture
-	assert_environment_passes 'with full paths'
+	assert_both_pass 'with full paths'
 	set -- cargo ./cargo ../cargo
 	if [ "$windows" = yes ]; then
 		set -- "$@" 'cargo\home' 'C:cargo' '\cargo'
@@ -1270,7 +1296,7 @@ preflight_accepts_a_home_on_a_network_share() {
 
 preflight_reports_every_variable_in_order_and_no_value() {
 	preflight_fixture
-	assert_environment_passes 'without the variables'
+	assert_both_pass 'without the variables'
 	mkdir -p "$XDG_CONFIG_HOME/nextest" || fail 'cannot create the settings folder'
 	: >"$XDG_CONFIG_HOME/nextest/config.toml" || fail 'cannot plant the settings'
 	export CARGO_HOME=marker CARGO_REGISTRY_TOKEN=marker SHELLCHECK_OPTS=marker rustflags=marker LC_ALL=en_US.UTF-8
@@ -1296,7 +1322,7 @@ preflight_accepts_no_arguments() {
 
 preflight_fails_when_awk_cannot_read_the_environment() {
 	preflight_fixture
-	assert_environment_passes 'with the real awk'
+	assert_both_pass 'with the real awk'
 	for exit_status in 0 1; do
 		printf '#!/bin/sh\nexit %s\n' "$exit_status" >"$case_dir/bin/awk" || fail 'cannot write the fake awk'
 		chmod +x "$case_dir/bin/awk" || fail 'cannot make the fake awk executable'
@@ -1306,7 +1332,7 @@ preflight_fails_when_awk_cannot_read_the_environment() {
 
 preflight_fails_when_uname_cannot_answer() {
 	preflight_fixture
-	assert_environment_passes 'with the real uname'
+	assert_both_pass 'with the real uname'
 	for answer in 'printf "Linux\n"; exit 1' 'exit 0'; do
 		printf '#!/bin/sh\n%s\n' "$answer" >"$case_dir/bin/uname" || fail 'cannot write the fake uname'
 		chmod +x "$case_dir/bin/uname" || fail 'cannot make the fake uname executable'
@@ -1317,24 +1343,24 @@ preflight_fails_when_uname_cannot_answer() {
 preflight_passes_in_a_clean_environment() {
 	preflight_fixture
 	export CARGO_NET_OFFLINE=true RUSTUP_AUTO_INSTALL=0
-	assert_environment_passes 'with every allowed variable'
+	assert_both_pass 'with every allowed variable'
 	export CARGO_HOME='' RUSTUP_HOME='' CARGO_NET_OFFLINE=''
-	assert_environment_passes 'with empty homes'
+	assert_both_pass 'with empty homes'
 	unset CARGO_HOME RUSTUP_HOME CARGO_NET_OFFLINE RUSTUP_AUTO_INSTALL
-	assert_environment_passes 'without any allowed variable'
+	assert_both_pass 'without any allowed variable'
 }
 
 preflight_ignores_names_inside_a_value() {
 	preflight_fixture
 	UNRELATED_SETTING=$(printf 'x\nRUSTFLAGS=x\nCARGO_BUILD_JOBS=1\nSYSROOT=')
 	export UNRELATED_SETTING
-	assert_environment_passes 'with the names in a value'
+	assert_both_pass 'with the names in a value'
 }
 
 preflight_ignores_names_that_only_contain_a_refused_one() {
 	preflight_fixture
 	export MY_CARGO_X=1 RUNNER_OS=Linux RUSTICL_ENABLE=1 SYSROOT_X=1 SHELLCHECK_OPTS_X=1
-	assert_environment_passes 'with names that only contain a refused one'
+	assert_both_pass 'with names that only contain a refused one'
 }
 
 preflight_passes_with_the_variables_of_ci() {
@@ -1353,7 +1379,300 @@ preflight_passes_with_the_variables_of_ci() {
 	while IFS= read -r assignment; do
 		export "${assignment?}"
 	done <"$GITHUB_ENV"
-	assert_environment_passes 'with the variables of CI'
+	assert_both_pass 'with the variables of CI'
+}
+
+assert_preflight_refuses() {
+	run_preflight preflight.sh
+	first=$(sed -n '1p' "$case_dir/stderr") || fail 'cannot read stderr'
+	[ "$status" -eq 1 ] || fail "expected exit 1 and '$1', got $status; stderr starts: $first"
+	sed 's/^pass environment: [1-9][0-9]* variables$/first/' "$case_dir/stdout" >"$case_dir/line" || fail 'cannot read stdout'
+	printf 'first\n' >"$case_dir/expected.out" || fail 'cannot write expected stdout'
+	same_or_show "$case_dir/expected.out" "$case_dir/line" 'stdout differs from the pass line of the environment alone'
+	printf '%s\n' "$@" >"$case_dir/expected.err" || fail 'cannot write expected stderr'
+	same_or_show "$case_dir/expected.err" "$case_dir/stderr" 'stderr differs from the expected messages'
+}
+
+cargo_config_message() {
+	printf 'preflight: %s can change how Cargo builds. Move it away while the checks run\n' "$1"
+}
+
+exceptions_message() {
+	printf 'preflight: %s can allow more licences. Move it away, or put the exception into deny.toml\n' "$1"
+}
+
+nextest_message() {
+	printf 'preflight: %s can change how nextest runs. Move it away while the checks run\n' "$1"
+}
+
+toolchain_message() {
+	printf 'preflight: rustup does not follow rust-toolchain.toml but says: %s. ' "$1"
+	printf 'Restore that file, or remove the override: rustup override unset\n'
+}
+
+plant_file() {
+	mkdir -p "${1%/*}" || fail 'cannot create the folder of a planted file'
+	: >"$1" || fail 'cannot plant a file'
+}
+
+refuses_file() {
+	plant_file "$2"
+	message=$("$1" "$2")
+	assert_preflight_refuses "$message"
+	mv -- "$2" "$case_dir/moved-away" || fail 'cannot move the planted file away'
+}
+
+temp_folders() {
+	printf '%s\n' "$TMPDIR"
+	if [ "$windows" = yes ]; then
+		printf '%s\n' "$TMP" "$TEMP"
+	fi
+}
+
+preflight_rejects_a_cargo_config() {
+	preflight_fixture
+	assert_preflight_passes 'without a config file'
+	temp_folders >"$case_dir/temp-folders"
+	for name in config config.toml; do
+		refuses_file cargo_config_message "$HOME/project/.cargo/$name"
+		refuses_file cargo_config_message "$HOME/.cargo/$name"
+		while IFS= read -r folder; do
+			refuses_file cargo_config_message "$folder/.cargo/$name"
+			refuses_file cargo_config_message "${folder%/*}/.cargo/$name"
+		done <"$case_dir/temp-folders"
+		refuses_file cargo_config_message "$CARGO_HOME/$name"
+	done
+	assert_preflight_passes 'after every config file was moved away'
+}
+
+preflight_rejects_a_cargo_config_in_the_default_home() {
+	preflight_fixture
+	own_folder HOME person
+	if [ "$windows" = yes ]; then
+		default=$USERPROFILE/.cargo
+	else
+		default=$HOME/.cargo
+	fi
+	export CARGO_HOME=''
+	assert_preflight_passes 'without a config file'
+	refuses_file cargo_config_message "$default/config.toml"
+	unset CARGO_HOME
+	refuses_file cargo_config_message "$default/config"
+}
+
+preflight_rejects_exceptions_for_cargo_deny() {
+	preflight_fixture
+	assert_preflight_passes 'without exceptions'
+	for name in deny.exceptions.toml .deny.exceptions.toml .cargo/deny.exceptions.toml .config/deny.exceptions.toml; do
+		refuses_file exceptions_message "$HOME/project/$name"
+		refuses_file exceptions_message "$HOME/$name"
+	done
+	assert_preflight_passes 'after every file with exceptions was moved away'
+}
+
+preflight_rejects_personal_nextest_settings() {
+	preflight_fixture
+	assert_preflight_passes 'without personal settings'
+	refuses_file nextest_message "$XDG_CONFIG_HOME/nextest/config.toml"
+	refuses_file nextest_message "$HOME/.config/nextest/config.toml"
+	if [ "$windows" = yes ]; then
+		refuses_file nextest_message "$APPDATA/nextest/config.toml"
+		refuses_file nextest_message "$USERPROFILE/.config/nextest/config.toml"
+	fi
+	unset XDG_CONFIG_HOME
+	refuses_file nextest_message "$HOME/.config/nextest/config.toml"
+	assert_preflight_passes 'after every settings file was moved away'
+}
+
+preflight_rejects_a_link_that_leads_nowhere() {
+	if [ "$windows" = yes ]; then
+		printf 'Windows needs special rights for symbolic links\n' >"$case_dir/skip" || fail 'cannot write the reason'
+		return
+	fi
+	preflight_fixture
+	assert_preflight_passes 'without a link'
+	for planted in "cargo_config_message $HOME/project/.cargo/config.toml" "cargo_config_message $CARGO_HOME/config" \
+		"exceptions_message $HOME/project/deny.exceptions.toml" "nextest_message $XDG_CONFIG_HOME/nextest/config.toml"; do
+		path=${planted#* }
+		mkdir -p "${path%/*}" || fail 'cannot create the folder of a link'
+		ln -s nowhere "$path" || fail 'cannot create the link'
+		message=$("${planted%% *}" "$path")
+		assert_preflight_refuses "$message"
+		mv -- "$path" "$case_dir/moved-away" || fail 'cannot move the link away'
+	done
+}
+
+preflight_climbs_the_windows_path_of_the_temp_folder() {
+	preflight_fixture
+	export shown="$case_dir/shown/tmp"
+	mkdir -p "$shown" "$case_dir/real/temp" || fail 'cannot create the temp folders'
+	real_temp=$(native "$case_dir/real/temp")
+	real_cygpath=$(command -v cygpath) || fail 'cannot find cygpath'
+	export real_temp real_cygpath TMPDIR="$shown"
+	cat >"$case_dir/bin/cygpath" <<'FAKE' || fail 'cannot write the fake cygpath'
+#!/bin/sh
+for path in "$@"; do :; done
+case $path in
+"$shown" | "$shown"/*) printf '%s\n' "$real_temp${path#"$shown"}" ;;
+*) exec "$real_cygpath" "$@" ;;
+esac
+FAKE
+	chmod +x "$case_dir/bin/cygpath" || fail 'cannot make the fake cygpath executable'
+	assert_preflight_passes 'without a config file'
+	refuses_file cargo_config_message "${real_temp%/*}/.cargo/config.toml"
+}
+
+preflight_climbs_the_path_behind_a_link() {
+	if [ "$windows" = yes ]; then
+		printf 'Windows needs special rights for symbolic links\n' >"$case_dir/skip" || fail 'cannot write the reason'
+		return
+	fi
+	preflight_fixture
+	own_folder TMPDIR target/tmp
+	target=$TMPDIR
+	mkdir "$case_dir/links" || fail 'cannot create the folder of the link'
+	ln -s "$target" "$case_dir/links/tmp" || fail 'cannot create the link'
+	export TMPDIR="$case_dir/links/tmp"
+	assert_preflight_passes 'without a config file'
+	refuses_file cargo_config_message "${target%/*}/.cargo/config.toml"
+}
+
+refuses_toolchain() {
+	rustup_says "$1"
+	message=$(toolchain_message "$2")
+	assert_preflight_refuses "$message"
+}
+
+preflight_rejects_another_source_of_the_toolchain() {
+	preflight_fixture
+	assert_preflight_passes 'with the file of the project'
+	carriage_return=$(printf '\r')
+	rustup_says "$good$carriage_return"
+	assert_preflight_passes 'with a line that ends in CRLF'
+
+	tab=$(printf '\t')
+	for line in "nightly-x86_64-unknown-linux-gnu (directory override for '$HOME/project')" \
+		"my${tab}tool (directory override for '$HOME/project')" \
+		"nightly (directory override for '$HOME/rust-toolchain.toml')" \
+		"1.2.3-x86_64-unknown-linux-gnu (directory override for '/a (overridden by 'b/rust-toolchain.toml')" \
+		'nightly-x86_64-unknown-linux-gnu (default)'; do
+		refuses_toolchain "$line" "$line"
+		refuses_toolchain "$line$carriage_return" "$line"
+	done
+
+	line="other (overridden by 'rust-toolchain.toml')"
+	second_line="tool (directory override for '$HOME/project')"
+	refuses_toolchain "$line
+$second_line" "$line"
+
+	printf 'nightly\n' >rust-toolchain || fail 'cannot plant the old toolchain file'
+	line="nightly-x86_64-unknown-linux-gnu (overridden by '$HOME/project/rust-toolchain')"
+	refuses_toolchain "$line" "$line"
+	mv rust-toolchain "$case_dir/moved-away" || fail 'cannot move the old toolchain file away'
+
+	mv rust-toolchain.toml "$HOME/rust-toolchain.toml" || fail 'cannot move the toolchain file up'
+	line="1.100.1-x86_64-unknown-linux-gnu (overridden by '$HOME/rust-toolchain.toml')"
+	refuses_toolchain "$line" "$line"
+}
+
+path_without_rustup() {
+	rest=$PATH:
+	kept=''
+	while [ -n "$rest" ]; do
+		folder=${rest%%:*}
+		rest=${rest#*:}
+		if [ -n "$folder" ] && [ ! -e "$folder/rustup" ] && [ ! -e "$folder/rustup.exe" ]; then
+			kept=${kept:+$kept:}$folder
+		fi
+	done
+	printf '%s\n' "$kept"
+}
+
+preflight_fails_when_rustup_cannot_answer() {
+	preflight_fixture
+	assert_preflight_passes 'with a rustup that answers'
+	message="preflight: 'rustup show active-toolchain' failed. Run sh scripts/setup.sh and add the folder that it prints to PATH"
+	tool_status=1
+	assert_preflight_refuses "$message"
+	tool_status=0
+	: >"$answer" || fail 'cannot empty the answer of rustup'
+	assert_preflight_refuses "$message"
+	printf '\n%s\n' "$good" >"$answer" || fail 'cannot write an empty first line'
+	assert_preflight_refuses "$message"
+	rustup_says "$good"
+	PATH=$(path_without_rustup)
+	export PATH
+	assert_preflight_refuses "$message"
+}
+
+preflight_never_installs_a_compiler() {
+	preflight_fixture
+	printf 'show active-toolchain, install 0\n' >"$case_dir/expected.args" || fail 'cannot write the expected call'
+	assert_preflight_passes 'without RUSTUP_AUTO_INSTALL'
+	same_or_show "$case_dir/expected.args" "$record" 'rustup was not called once with RUSTUP_AUTO_INSTALL=0'
+}
+
+preflight_fails_without_a_home_folder() {
+	preflight_fixture
+	assert_preflight_passes 'with a home folder'
+	set -- HOME
+	if [ "$windows" = yes ]; then
+		set -- HOME USERPROFILE
+	fi
+	for variable in "$@"; do
+		(
+			export "$variable="
+			message="preflight: $variable is not set, so personal settings cannot be found. Set it to your home folder"
+			assert_preflight_refuses "$message"
+		)
+	done
+}
+
+preflight_fails_when_a_temp_folder_cannot_be_entered() {
+	preflight_fixture
+	assert_preflight_passes 'with every temp folder'
+	set -- TMPDIR
+	if [ "$windows" = yes ]; then
+		set -- TMPDIR TMP TEMP
+	fi
+	for variable in "$@"; do
+		message="preflight: $variable names no folder. Create it or unset $variable"
+		(
+			export "$variable=$HOME/missing"
+			assert_preflight_refuses "$message"
+			export "$variable=$HOME/project/rust-toolchain.toml"
+			assert_preflight_refuses "$message"
+		)
+	done
+}
+
+preflight_reports_every_file_once_and_in_order() {
+	preflight_fixture
+	assert_preflight_passes 'without the files'
+	shared=${HOME%/*}
+	set --
+	for planted in "cargo_config_message $HOME/project/.cargo/config.toml" "cargo_config_message $shared/.cargo/config" \
+		"cargo_config_message $TMPDIR/.cargo/config" "cargo_config_message $CARGO_HOME/config.toml" \
+		"exceptions_message $HOME/project/.config/deny.exceptions.toml" "exceptions_message $HOME/deny.exceptions.toml" \
+		"nextest_message $XDG_CONFIG_HOME/nextest/config.toml"; do
+		plant_file "${planted#* }"
+		message=$("${planted%% *}" "${planted#* }")
+		set -- "$@" "$message"
+	done
+	rustup_says 'nightly (default)'
+	message=$(toolchain_message 'nightly (default)')
+	assert_preflight_refuses "$@" "$message"
+}
+
+preflight_passes_in_this_repository() {
+	export HOME="$original_home"
+	if [ -n "$original_config" ]; then
+		export XDG_CONFIG_HOME="$original_config"
+	else
+		unset XDG_CONFIG_HOME
+	fi
+	cd "$repo" || fail 'cannot enter the repository'
+	assert_preflight_passes 'in this repository'
 }
 
 recipes_that_start_cargo_stop_after_a_failed_preflight() {
@@ -1553,6 +1872,22 @@ run_case preflight_passes_in_a_clean_environment
 run_case preflight_ignores_names_inside_a_value
 run_case preflight_ignores_names_that_only_contain_a_refused_one
 run_case preflight_passes_with_the_variables_of_ci
+run_case preflight_rejects_a_cargo_config
+run_case preflight_rejects_a_cargo_config_in_the_default_home
+run_case preflight_rejects_exceptions_for_cargo_deny
+run_case preflight_rejects_personal_nextest_settings
+run_case preflight_rejects_a_link_that_leads_nowhere
+if [ "$windows" = yes ]; then
+	run_case preflight_climbs_the_windows_path_of_the_temp_folder
+fi
+run_case preflight_climbs_the_path_behind_a_link
+run_case preflight_rejects_another_source_of_the_toolchain
+run_case preflight_fails_when_rustup_cannot_answer
+run_case preflight_never_installs_a_compiler
+run_case preflight_fails_without_a_home_folder
+run_case preflight_fails_when_a_temp_folder_cannot_be_entered
+run_case preflight_reports_every_file_once_and_in_order
+run_case preflight_passes_in_this_repository rustup
 run_case recipes_that_start_cargo_stop_after_a_failed_preflight just
 run_case rustfmt_variable_does_not_pass_bad_formatting just
 run_case rustflags_do_not_pass_a_lint_finding just
