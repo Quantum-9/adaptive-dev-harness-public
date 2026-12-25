@@ -64,7 +64,7 @@ copy_tracked_judge() {
 		dest=$case_dir/repo/$relative
 		mkdir -p -- "${dest%/*}"
 		git_clean -C "$source" cat-file blob "${metadata##* }" >"$dest"
-		case "$metadata" in "100755 blob "*) chmod 700 -- "$dest" ;; esac
+		case "$metadata" in "100755 blob "*) chmod -- 700 "$dest" ;; esac
 	done <"$case_dir/entries"
 	stub=$case_dir/repo/tests/proof/m0_fake_engine.rs
 	if [ "$scenario" != missing-fixture ] && [ ! -f "$stub" ]; then
@@ -106,7 +106,7 @@ plant_recorders() {
 	cp -- "$real_just" "$case_dir/native-artifact"
 	mkdir -p -- "$case_dir/toolchain/bin"
 	cp -- "$real_just" "$case_dir/toolchain/bin/rustfmt$suffix"
-	chmod 700 -- "$case_dir/toolchain/bin/rustfmt$suffix"
+	chmod -- 700 "$case_dir/toolchain/bin/rustfmt$suffix"
 	printf '%s\n' "$scenario" >"$case_dir/case"
 	printf '%s\n' "$suffix" >"$case_dir/suffix"
 	printf '%s\n' "$windows" >"$case_dir/windows"
@@ -187,7 +187,7 @@ native_copy() {
 	inside "$1" "$base" || refuse "output escaped the case: $1"
 	mkdir -p -- "${1%/*}"
 	cp -- "$base/native-artifact" "$1"
-	chmod 700 -- "$1"
+	chmod -- 700 "$1"
 }
 
 one_line() {
@@ -452,10 +452,10 @@ RECORDER
 
 plant_recorder() {
 	cp -- "$case_dir/recorder" "$1"
-	chmod 700 -- "$1"
+	chmod -- 700 "$1"
 	if [ "$windows" = yes ]; then
 		cp -- "$root/native-recorder.exe" "$1.exe"
-		chmod 700 -- "$1.exe"
+		chmod -- 700 "$1.exe"
 	fi
 }
 
