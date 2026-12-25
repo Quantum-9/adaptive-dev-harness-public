@@ -31,6 +31,9 @@ jobs:
           persist-credentials: false
       - name: Fresh install folders
         run: sh scripts/ci-env.sh
+      - name: Linux sandbox
+        if: github.event_name != 'schedule' && runner.os == 'Linux'
+        run: sh scripts/ci-sandbox.sh
       - name: Setup
         run: sh scripts/setup.sh
       - name: Daily advisories and bans
@@ -89,6 +92,9 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha }}
       - name: Fresh install folders
         run: sh scripts/ci-env.sh
+      - name: Linux sandbox
+        if: runner.os == 'Linux'
+        run: sh scripts/ci-sandbox.sh
       - name: Setup
         run: sh scripts/setup.sh
       - name: Red-first tests
@@ -134,12 +140,15 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha }}
       - name: Fresh install folders
         run: sh scripts/ci-env.sh
+      - name: Linux sandbox
+        id: sandbox
+        run: sh scripts/ci-sandbox.sh
       - name: Setup
         run: sh scripts/setup.sh
       - name: Mutation tests
         run: just shell-case mutants
       - name: Mutation testing
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.sandbox.outcome == 'success' }}
         run: just mutants "$BASE"
 
   kani:
