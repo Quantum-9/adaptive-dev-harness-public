@@ -89,7 +89,7 @@ Q3: [ADR-0001](../adr/0001-hand-built-judge.md) covers initial supervised Judge 
 
 ### Round 58: environment checks and size accounting
 
-Q1, Q2, Q21, Q23 and Q24: keep installation minimal. Verify setup tools by full path, pinned release and checksum. The M0 Rust preflight must reject unexpected environment, configuration and override sources, check tool identity rather than version strings alone, validate host and compiler relationships and investigate per-user nextest configuration. See [pending controls](judge-bootstrap.md#cases-reserved-for-m0). Q19 counts nonblank lines separately for the Judge, shell and tests; exclude generated lockfiles and documentation. Q20 applies ShellCheck and shfmt to production and test scripts. Keep test-only findings on the Tester side. CI checks workflow syntax separately.
+Q1, Q2, Q21, Q23 and Q24: keep installation minimal. Verify setup tools by full path, pinned release and checksum. The M0 Rust preflight must reject unexpected environment, configuration and override sources, check tool identity rather than version strings alone, validate host and compiler relationships and investigate per-user nextest configuration. Since 2026-12-23 the environment part runs in `sh` instead of Rust, for the reason in [ADR-0032](../adr/0032-recurring-findings-become-checks.md#rule-2-is-not-written-in-rust). See [pending controls](judge-bootstrap.md#cases-reserved-for-m0). Q19 counts nonblank lines separately for the Judge, shell and tests; exclude generated lockfiles and documentation. Q20 applies ShellCheck and shfmt to production and test scripts. Keep test-only findings on the Tester side. CI checks workflow syntax separately.
 
 ### Round 59: supervision and test ownership
 

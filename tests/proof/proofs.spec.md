@@ -23,9 +23,10 @@ The proofs show that the Judge's config and hooks really do what the record says
 
 ## The proof runner `tests/proof/run.sh`
 
-- It runs the proofs in the order of one list, written once in the runner (good-code G13, one home per fact): `panic_safety`, `hooks`, `containment`. Each runs as `sh tests/proof/NAME.sh` with its output shown as it comes. Every proof runs, even after an earlier one failed.
+- It runs the proofs in the order of one list, written once in the runner (good-code G13, one home per fact): `panic_safety`, `hooks`, `containment`. Each runs as `sh tests/proof/NAME.sh`. Its stderr is shown as it comes, its stdout when it ends. Every proof runs, even after an earlier one failed.
 - Around each proof it takes a snapshot of the real repository (the parts above) before and after. For each part that differs it prints `proofs: NAME changed the real repository: PART` to stderr, where `PART` is one of `status`, `tracked`, `untracked`, `ignored`, `index`, `HEAD`, `refs`, `config`.
 - It exits 0 only if every proof exited 0 and every snapshot succeeded and matched. Otherwise it prints `proofs: failed: NAMES` (including proofs with snapshot errors, in list order, separated by single spaces) to stderr and exits 1. An unknown snapshot part must fail even though the runner's fixed list cannot supply one. Reviewers check that branch by inspection.
+- **No empty pass** (draft for rule 1 of [ADR-0032](../../docs/adr/0032-recurring-findings-become-checks.md), design review by another model family pending). The runner keeps each proof's stdout in a temporary file, shows it when the proof ends, and counts its lines that start with `ok `. A proof without one fails with `proofs: NAME shows no passed case. Check that it calls its cases` on stderr and is in the failed list. Success ends with `pass proofs: 3 proofs, N cases`. Cases in `containment.sh`, on all systems: `a_proof_without_a_passed_case_fails`, and the control `the_pass_line_counts_proofs_and_cases`. The harmless planted proofs there need an `ok ` line.
 
 ## `containment.sh` (this spec's containment rule)
 
