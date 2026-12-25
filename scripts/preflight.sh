@@ -44,7 +44,7 @@ preflight_deny() {
 preflight_form() {
 	preflight_path=$1
 	if [ -n "$preflight_windows" ]; then
-		preflight_path=$(cygpath -m "$1") || exit 1
+		preflight_path=$(cygpath -m -l "$1") || exit 1
 	fi
 	while [ "$preflight_path" != "${preflight_path%/}" ]; do
 		preflight_path=${preflight_path%/}
