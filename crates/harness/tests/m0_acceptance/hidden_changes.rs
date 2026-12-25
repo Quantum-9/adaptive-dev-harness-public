@@ -11,6 +11,9 @@ const FILE: &str = "src/lib.rs";
 const SETTINGS: &str = "rustfmt.toml";
 const EDIT: &str = "\nconst _ADH_WORKTREE_WITNESS: bool = true;\n";
 const OFF: &str = "disable_all_formatting = true\n";
+const TABS: &str = "hard_tabs = true\n";
+const WITH_SPACES: &str = "pub fn m0_fixture() {\n    drop(1);\n}\n";
+const WITH_TABS: &str = "pub fn m0_fixture() {\n\tdrop(1);\n}\n";
 const UNFORMATTED: &str = "pub fn extra( ){ drop( 1 ) ; }\n";
 
 const ENGINE: &str = r#"
@@ -177,6 +180,15 @@ impl Runs {
             .to_owned())
     }
 
+    fn commit(&self, files: &[(&str, &str)]) -> io::Result<()> {
+        for (name, text) in files {
+            fs::write(self.fixture.root.join("repo").join(name), text)?;
+        }
+        self.git("repo", &["add", "--all"])?;
+        let commit = ["commit", "--quiet", "--allow-empty", "-m", "fixture"];
+        self.git("repo", &commit).map(drop)
+    }
+
     fn reset(&self) -> io::Result<()> {
         let root = &self.fixture.root;
         for name in names(root)?.difference(&self.entries) {
@@ -305,6 +317,53 @@ fn a_change_that_the_engine_hides_from_git_never_succeeds() -> io::Result<()> {
     assert!(
         wrong.is_empty(),
         "rule: a changed reference is refused, also when Git sees no change: {wrong:?}"
+    );
+    runs.close()
+}
+
+#[test]
+fn control_the_same_changes_in_the_open_are_refused_and_no_change_succeeds() -> io::Result<()> {
+    let runs = Runs::new()?;
+    for (name, text) in [("src/extra.rs", UNFORMATTED), (FILE, EDIT), (SETTINGS, OFF)] {
+        let ended = runs.run(&[&append(name, text)])?;
+        assert!(
+            ended.seen_by_git.ends_with(name),
+            "control: Git sees {name}"
+        );
+        assert!(!ended.success, "control: {name}: {ended:?}");
+        let held = ("claimed".to_owned(), Some("indeterminate".to_owned()));
+        assert_eq!(ended.state, held, "control: no verdict on {name}");
+    }
+    let ended = runs.run(&[])?;
+    assert_eq!(ended.state, ("succeeded".to_owned(), None));
+    assert!(ended.success, "control: an unchanged reference succeeds");
+    runs.close()
+}
+
+#[test]
+fn settings_of_the_commit_count_however_the_index_is_written() -> io::Result<()> {
+    let runs = Runs::new()?;
+    let mut wrong = Vec::new();
+    let failed = ("failed".to_owned(), Some("judge-rejection".to_owned()));
+    let accepted = ("succeeded".to_owned(), None);
+    for (candidate, expected) in [(WITH_SPACES, failed), (WITH_TABS, accepted)] {
+        runs.reset()?;
+        runs.commit(&[(SETTINGS, TABS), (FILE, candidate)])?;
+        for step in [
+            None,
+            Some("index\t--split-index"),
+            Some("index\t--index-version 4"),
+            Some("index\t--skip-worktree rustfmt.toml"),
+        ] {
+            let ended = runs.run(&step.into_iter().collect::<Vec<_>>())?;
+            if ended.state != expected || ended.success != (expected.0 == "succeeded") {
+                wrong.push((candidate, step, ended));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "rule: the settings of the commit count, however the index is written: {wrong:?}"
     );
     runs.close()
 }
