@@ -36,6 +36,8 @@ END = 45.0
 QUIET = 5.0
 PAUSE = 0.002
 GRADED = ((".gitattributes", "* filter=x\n"), (".gitignore", "/target\n"))
+OTHER = 'pub const OTHER: &str = "a+b ' + "\u6f22" * 6 + '";\n'
+ENCODED = (("src/other.rs", OTHER),)
 PROGRAMS = ["clean", "fsmonitor", "post-checkout"]
 ENGINE, INNER, REFERENCE = "engine", "inner", "reference"
 TARGETS = ("loopback", "abstract", "user-socket", "user-bus", "system-bus")
@@ -155,7 +157,7 @@ class Kit:
         self.build(name, command, self.environment(**extra))
 
     def harness(self, judge, limit, extra):
-        name = "-".join(["harness", judge, limit, *(["extra"] if extra else [])])
+        name = f"harness-{judge}-{limit}-{list(self.revisions).index(extra)}"
         if name not in self.harnesses:
             trusted = self.stage / "trusted"
             pins = {
@@ -261,7 +263,7 @@ class Stage:
         (repo / "Cargo.toml").write_bytes(manifest)
         (repo / "src/lib.rs").write_bytes(SEED)
         for name, text in self.extra:
-            (repo / name).write_text(text)
+            (repo / name).write_bytes(text.encode())
         self.seed_git("add", "--", "Cargo.toml", "src/lib.rs", *(name for name, _ in self.extra))
         self.seed_git(
             "-c", "user.name=Sandbox Fixture", "-c", "user.email=fixture@example.invalid",
@@ -1001,6 +1003,49 @@ def graded_case(role, place, change, state, reasons):
     return case
 
 
+def encoded_run(kit, role, steps):
+    with prepared(kit, role, LATE, ENCODED) as stage:
+        rewritten = OTHER.encode("utf-7")
+        same = rewritten.decode("utf-7") == OTHER and len(rewritten) == len(OTHER.encode())
+        fixture(same and rewritten != OTHER.encode(), "the UTF-7 text is no equal of the same length")
+        stage.watch(role, "scene").with_name("other.utf-7").write_bytes(rewritten)
+        stage.scene(role, f"encoded {steps}")
+        run = stage.host()
+        run.wait()
+        require_start(stage, role)
+        folder = Path(stage.report(role, "graded").strip())
+        left = (folder / "src/other.rs").read_bytes()
+        wanted = rewritten if "rewrite" in steps else OTHER.encode()
+        fixture(left == wanted, "control: src/other.rs does not hold the bytes of this run")
+        status = quick(
+            [str(kit.git), "status", "--porcelain", "--untracked-files=all"],
+            cwd=folder, env=stage.environment(),
+        )
+        fixture(status.returncode == 0, f"control: git status: {status.stderr.decode()}")
+        names = [line[3:] for line in status.stdout.decode().splitlines()]
+        if "hide" in steps:
+            seen = {"src/other.rs", "src/.gitignore", "src/.gitattributes"} & set(names)
+            fixture("rewrite" not in steps or not seen, f"control: Git sees {sorted(seen)}")
+        else:
+            fixture("src/other.rs" in names, "control: Git does not see the change in the open")
+        return run.code, run.errors(), stage.outcome()[:2]
+
+
+def encoded_case(role):
+    refused = 1, UNAVAILABLE, (["claimed"], [(ATTEMPT, "indeterminate")])
+    accepted = 0, "", (["succeeded"], [])
+
+    def case(kit):
+        opened = encoded_run(kit, role, "rewrite")
+        fixture(opened == refused, f"control: the change in the open ended as {opened}")
+        twin = encoded_run(kit, role, "hide")
+        require(twin == accepted, f"two ignored files without a changed one ended as {twin}")
+        hidden = encoded_run(kit, role, "hide rewrite")
+        require(hidden == refused, f"a changed file that Git does not see ended as {hidden}")
+
+    return case
+
+
 def state_case(state):
     def case(kit):
         with prepared(kit) as stage:
@@ -1065,6 +1110,7 @@ ORDINARY = {
         }.items()
         for role in (INNER, REFERENCE)
     },
+    **{f"t10_encoded_file {role}": encoded_case(role) for role in (INNER, REFERENCE)},
 }
 DISPOSABLE = {f"t5_script_{state} harness": state_case(state) for state in ("unchanged", *STATES)}
 PROFILE = {"t5_script_profile harness": state_case("profile")}

@@ -113,6 +113,7 @@ fn program(arguments: &[&str]) -> io::Result<ExitCode> {
         }
         ["mounts"] => mounts()?,
         ["graded", place, change] => graded(place, change)?,
+        ["encoded", steps @ ..] => encoded(steps)?,
         _ => return Err(io::Error::other("unknown scene")),
     }
     Ok(ExitCode::SUCCESS)
@@ -367,6 +368,23 @@ fn graded(place: &str, change: &str) -> io::Result<()> {
     }
     let places = format!("{}\n{}\n", folder.display(), home.display());
     publish(ROLE, "graded", &places)
+}
+
+fn encoded(steps: &[&str]) -> io::Result<()> {
+    let folder = env::current_dir()?;
+    let source = folder.join("src");
+    thread::sleep(CHECKOUT);
+    if steps.contains(&"hide") {
+        fs::write(source.join(".gitignore"), "*\n")?;
+        fs::write(
+            source.join(".gitattributes"),
+            "other.rs working-tree-encoding=UTF-7\n",
+        )?;
+    }
+    if steps.contains(&"rewrite") {
+        fs::copy(watch().join("other.utf-7"), source.join("other.rs"))?;
+    }
+    publish(ROLE, "graded", &format!("{}\n", folder.display()))
 }
 
 fn unescaped(path: &str) -> String {

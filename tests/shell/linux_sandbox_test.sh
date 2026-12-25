@@ -56,6 +56,8 @@ t10_planted_home inner
 t10_planted_home reference
 t10_changed_file inner
 t10_changed_file reference
+t10_encoded_file inner
+t10_encoded_file reference
 t10_refreshed_index inner
 t10_refreshed_index reference'
 disposable='t5_script_unchanged harness
