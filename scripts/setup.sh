@@ -157,13 +157,7 @@ true 2>/dev/null >"$setup_log" || setup_fail "'create $setup_log' failed: no log
 
 pins_load .config/pins.txt
 
-setup_override=$(awk 'BEGIN {
-	for (name in ENVIRON)
-		if (toupper(name) == "RUSTUP_TOOLCHAIN") print name
-}') || setup_fail "cannot inspect environment"
-if [ -n "$setup_override" ]; then
-	setup_fail "RUSTUP_TOOLCHAIN is set; unset it so rust-toolchain.toml chooses the toolchain"
-fi
+sh "$setup_dir/preflight-env.sh" >>"$setup_log" || exit 1
 
 if [ -n "${CARGO_HOME:-}" ]; then
 	setup_bin=$CARGO_HOME/bin
