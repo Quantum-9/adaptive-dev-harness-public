@@ -5,16 +5,16 @@ use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
 
 const FILE: &str = "src/lib.rs";
 const SETTINGS: &str = "rustfmt.toml";
 const EDIT: &str = "\nconst _ADH_WORKTREE_WITNESS: bool = true;\n";
 const OFF: &str = "disable_all_formatting = true\n";
 const TABS: &str = "hard_tabs = true\n";
-const WITH_SPACES: &str = "pub fn m0_fixture() {\n    drop(1);\n}\n";
+pub(super) const WITH_SPACES: &str = "pub fn m0_fixture() {\n    drop(1);\n}\n";
 const WITH_TABS: &str = "pub fn m0_fixture() {\n\tdrop(1);\n}\n";
-const UNFORMATTED: &str = "pub fn extra( ){ drop( 1 ) ; }\n";
+pub(super) const UNFORMATTED: &str = "pub fn extra( ){ drop( 1 ) ; }\n";
 
 const ENGINE: &str = r#"
 use std::fs::{self, OpenOptions};
@@ -81,7 +81,7 @@ fn main() -> io::Result<()> {
 }
 "#;
 
-type State = (String, Option<String>);
+pub(super) type State = (String, Option<String>);
 
 #[derive(Debug)]
 struct Ended {
@@ -90,8 +90,8 @@ struct Ended {
     seen_by_git: String,
 }
 
-struct Runs {
-    fixture: Fixture,
+pub(super) struct Runs {
+    pub(super) fixture: Fixture,
     git: PathBuf,
     entries: BTreeSet<OsString>,
     exclude: Option<Vec<u8>>,
@@ -127,13 +127,17 @@ fn git() -> io::Result<PathBuf> {
 
 impl Runs {
     fn new() -> io::Result<Self> {
+        Self::with(ENGINE)
+    }
+
+    pub(super) fn with(engine_source: &str) -> io::Result<Self> {
         let base = Base::prepare(Mode::Positive, None)?;
         let root = base.path.join(Mode::Positive.directory());
         require_seed(&base.path, &root, Mode::Positive)?;
         let harness = pinned_harness(&base.path, &root)?;
         let source = base.path.join("engine.rs");
         let program = base.path.join(format!("engine{}", env::consts::EXE_SUFFIX));
-        fs::write(&source, ENGINE)?;
+        fs::write(&source, engine_source)?;
         let built = Command::new("rustc")
             .current_dir(env!("CARGO_MANIFEST_DIR"))
             .args(["--edition", "2024", "-o"])
@@ -159,7 +163,7 @@ impl Runs {
         })
     }
 
-    fn git(&self, folder: &str, arguments: &[&str]) -> io::Result<String> {
+    pub(super) fn git(&self, folder: &str, arguments: &[&str]) -> io::Result<String> {
         let output = self
             .fixture
             .command(&self.git)?
@@ -180,7 +184,7 @@ impl Runs {
             .to_owned())
     }
 
-    fn commit(&self, files: &[(&str, &str)]) -> io::Result<()> {
+    pub(super) fn commit(&self, files: &[(&str, &str)]) -> io::Result<()> {
         for (name, text) in files {
             fs::write(self.fixture.root.join("repo").join(name), text)?;
         }
@@ -220,8 +224,7 @@ impl Runs {
         require_seed(&self.fixture.base.path, root, Mode::Positive)
     }
 
-    fn run(&self, steps: &[&str]) -> io::Result<Ended> {
-        self.reset()?;
+    pub(super) fn launch(&self, steps: &[&str]) -> io::Result<(Output, State)> {
         let base = &self.fixture.base.path;
         let done = base.join("engine.done");
         if done.exists() {
@@ -247,6 +250,12 @@ impl Runs {
                 )
             })
             .map_err(io::Error::other)?;
+        Ok((output, state))
+    }
+
+    fn run(&self, steps: &[&str]) -> io::Result<Ended> {
+        self.reset()?;
+        let (output, state) = self.launch(steps)?;
         let status = ["status", "--porcelain", "--untracked-files=all"];
         Ok(Ended {
             success: output.status.success(),
@@ -255,7 +264,7 @@ impl Runs {
         })
     }
 
-    fn close(self) -> io::Result<()> {
+    pub(super) fn close(self) -> io::Result<()> {
         self.fixture.close()
     }
 }

@@ -310,8 +310,8 @@ fn judged(case: &str, scene: impl FnOnce(&Place) -> io::Result<()> + Send + 'sta
 
 fn expected(action: [&str; 2]) -> Result<Ending, Box<dyn std::error::Error>> {
     match action {
-        ["exit", code] => Ok(Ending::Exited(code.parse()?)),
-        ["signal", signal] => Ok(Ending::Killed(signal.parse()?)),
+        ["exit" | "outlive-group", code] => Ok(Ending::Exited(code.parse()?)),
+        ["signal" | "signal-group", signal] => Ok(Ending::Killed(signal.parse()?)),
         _ => Err("fixture: unknown action".into()),
     }
 }
@@ -614,6 +614,19 @@ fn killed_by_signal() -> TestResult {
     ends_as("signal-9", ["signal", "9"])?;
     ends_as("signal-6", ["signal", "6"])?;
     ends_as("exit-137", ["exit", "137"])
+}
+
+#[cfg(unix)]
+#[test]
+fn outlived_group_signal() -> TestResult {
+    ends_as("group-term-0", ["outlive-group", "0"])?;
+    ends_as("group-term-1", ["outlive-group", "1"])
+}
+
+#[cfg(unix)]
+#[test]
+fn killed_with_its_group() -> TestResult {
+    (0..20).try_for_each(|turn| ends_as(&format!("group-kill-{turn}"), ["signal-group", "9"]))
 }
 
 fn mismatches(cases: &str, missing: &str, compiled: &[&str]) -> Vec<String> {

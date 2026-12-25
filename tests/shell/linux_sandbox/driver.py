@@ -35,6 +35,8 @@ START = 30.0
 END = 45.0
 QUIET = 5.0
 PAUSE = 0.002
+GRADED = ((".gitattributes", "* filter=x\n"), (".gitignore", "/target\n"))
+PROGRAMS = ["clean", "fsmonitor", "post-checkout"]
 ENGINE, INNER, REFERENCE = "engine", "inner", "reference"
 TARGETS = ("loopback", "abstract", "user-socket", "user-bus", "system-bus")
 OUTER = ("--unshare-user", "--unshare-pid", "--die-with-parent")
@@ -126,7 +128,7 @@ class Kit:
         self.programs.mkdir()
         self.git = Path(shutil.which("git")).resolve()
         self.harnesses = {}
-        self.revision = None
+        self.revisions = {}
         self.used = 0
         for role in (ENGINE, INNER, REFERENCE):
             self.compile("stand_in.rs", role, ADH_SANDBOX_ROLE=role)
@@ -152,8 +154,8 @@ class Kit:
         command = ["rustc", "--edition", "2024", "-o", str(self.programs / name), str(SOURCES / source)]
         self.build(name, command, self.environment(**extra))
 
-    def harness(self, judge, limit):
-        name = f"harness-{judge}-{limit}"
+    def harness(self, judge, limit, extra):
+        name = "-".join(["harness", judge, limit, *(["extra"] if extra else [])])
         if name not in self.harnesses:
             trusted = self.stage / "trusted"
             pins = {
@@ -167,7 +169,7 @@ class Kit:
                 pins.update(
                     ADH_M0_BUILD_TRUSTED_JUST=trusted / "cargo/bin/just",
                     ADH_M0_BUILD_TRUSTED_SNAPSHOT=trusted / "snapshot",
-                    ADH_M0_BUILD_TRUSTED_JUDGE_REVISION=self.revision,
+                    ADH_M0_BUILD_TRUSTED_JUDGE_REVISION=self.revisions[extra],
                     ADH_M0_BUILD_TRUSTED_TOOLS="/usr/bin",
                     ADH_M0_BUILD_TRUSTED_CARGO_HOME=trusted / "cargo",
                     ADH_M0_BUILD_TRUSTED_RUSTUP_HOME=trusted / "rustup",
@@ -217,7 +219,7 @@ class Run:
 
 
 class Stage:
-    def __init__(self, kit, judge=REFERENCE, limit=LATE):
+    def __init__(self, kit, judge=REFERENCE, limit=LATE, extra=()):
         self.kit = kit
         self.judge = judge
         self.top = kit.stage
@@ -225,6 +227,7 @@ class Stage:
         self.evidence = self.top / "evidence"
         self.store = self.root / "attempts.sqlite3"
         self.limit = limit
+        self.extra = extra
         self.runs = []
         self.writer = None
 
@@ -244,7 +247,7 @@ class Stage:
         self.install(kit.programs / INNER, self.top / "tools/rustfmt")
         self.install(kit.programs / REFERENCE, self.top / "trusted/cargo/bin/just")
         self.install(kit.programs / "wrapper", self.top / "tools/wrapper")
-        self.install(kit.harness(self.judge, self.limit), self.top / "tools/harness")
+        self.install(kit.harness(self.judge, self.limit, self.extra), self.top / "tools/harness")
 
     def install(self, source, destination, mode=0o700):
         shutil.copyfile(source, destination)
@@ -257,14 +260,16 @@ class Stage:
         manifest = b'[package]\nname = "sandbox-seed"\nversion = "0.0.0"\nedition = "2024"\n'
         (repo / "Cargo.toml").write_bytes(manifest)
         (repo / "src/lib.rs").write_bytes(SEED)
-        self.seed_git("add", "--", "Cargo.toml", "src/lib.rs")
+        for name, text in self.extra:
+            (repo / name).write_text(text)
+        self.seed_git("add", "--", "Cargo.toml", "src/lib.rs", *(name for name, _ in self.extra))
         self.seed_git(
             "-c", "user.name=Sandbox Fixture", "-c", "user.email=fixture@example.invalid",
             "commit", "--quiet", "--no-gpg-sign", "-m", "Offline sandbox seed",
         )
         revision = self.seed_git("rev-parse", "--verify", "HEAD^{commit}")
-        fixture(self.kit.revision in (None, revision), "the seed has another revision")
-        self.kit.revision = revision
+        known = self.kit.revisions.setdefault(self.extra, revision)
+        fixture(known == revision, "the seed has another revision")
 
     def seed_git(self, *arguments):
         date = "2026-01-01T00:00:00 +0000"
@@ -938,6 +943,64 @@ def mounts_case(role):
     return case
 
 
+def planted_programs(stage, role):
+    programs, marks = stage.top / "planted", stage.top / "marks"
+    before = stage.watch(role, "graded").parent / "before"
+    answers = {
+        "clean": f'if [ -f "{before}/$1" ]; then cat "{before}/$1"; else cat; fi',
+        "fsmonitor": "printf '1\\0/\\0'",
+        "post-checkout": ":",
+    }
+    programs.mkdir(mode=0o700)
+    marks.mkdir(mode=0o700)
+    for name, answer in answers.items():
+        (programs / name).write_text(f'#!/bin/sh\n: >"{marks}/{name}"\n{answer}\n')
+        (programs / name).chmod(0o700)
+    return marks
+
+
+def taken(marks):
+    names = sorted(path.name for path in marks.iterdir())
+    for name in names:
+        (marks / name).unlink()
+    return names
+
+
+def host_git(stage, folder, home):
+    environment = stage.environment()
+    if home:
+        environment["GIT_CONFIG_GLOBAL"] = str(home / "m0-test.gitconfig")
+    for arguments in (("status",), ("checkout", "--detach")):
+        result = quick([str(stage.kit.git), *arguments], cwd=folder, env=environment)
+        fixture(result.returncode == 0, f"control: git {arguments[0]}: {result.stderr.decode()}")
+
+
+def graded_case(role, place, change, state, reasons):
+    def case(kit):
+        with prepared(kit, role, LATE, GRADED) as stage:
+            marks = planted_programs(stage, role)
+            stage.scene(role, f"graded {place} {change}")
+            run = stage.host()
+            run.wait()
+            require_start(stage, role)
+            folder, home = map(Path, stage.report(role, "graded").splitlines())
+            left = taken(marks)
+            if place == "none":
+                before = stage.watch(role, "graded").parent / "before/index"
+                changed = (folder / ".git/index").read_bytes() != before.read_bytes()
+                fixture(changed, "control: the index did not change")
+                fixture((folder / "target/left").exists(), "control: the file in target is gone")
+            else:
+                host_git(stage, folder, home if place == "home" else None)
+                started = taken(marks)
+                fixture(started == PROGRAMS, f"control: Git on the host starts only {started}")
+            seen = stage.outcome()
+            require(not left, f"Git on the host started {left}, and the run ended as {seen}")
+            require_end(stage, run, state, reasons)
+
+    return case
+
+
 def state_case(state):
     def case(kit):
         with prepared(kit) as stage:
@@ -992,6 +1055,16 @@ ORDINARY = {
     **{f"t7_links_in_tmp {role}": mounts_case(role) for role in (ENGINE, INNER, REFERENCE)},
     "t8_nested_empty_cover harness": nested_case(None),
     "t8_nested_false_cover harness": nested_case("/usr/bin/false"),
+    **{
+        f"t10_{name} {role}": graded_case(role, *row)
+        for name, row in {
+            "planted_settings": ("settings", "none", "succeeded", []),
+            "planted_home": ("home", "none", "succeeded", []),
+            "changed_file": ("settings", "byte", "claimed", ["indeterminate"]),
+            "refreshed_index": ("none", "refresh", "succeeded", []),
+        }.items()
+        for role in (INNER, REFERENCE)
+    },
 }
 DISPOSABLE = {f"t5_script_{state} harness": state_case(state) for state in ("unchanged", *STATES)}
 PROFILE = {"t5_script_profile harness": state_case("profile")}

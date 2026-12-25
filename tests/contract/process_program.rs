@@ -52,7 +52,19 @@ impl Actor<'_> {
             }
             ["signal", signal] => {
                 self.hold("go")?;
-                Err(end_by(signal, lock))
+                Err(end_by(&format!("kill -{signal} $$"), lock))
+            }
+            ["signal-group", signal] => {
+                self.hold("go")?;
+                Err(end_by(&format!("kill -{signal} 0"), lock))
+            }
+            ["outlive-group", code] => {
+                self.hold("go")?;
+                let script = format!(
+                    "sleep 60 & trap '' TERM; kill -TERM 0 || exit {FAILURE}; \
+                     wait $!; [ $? -eq 143 ] || exit {FAILURE}; exit {code}"
+                );
+                Err(end_by(&script, lock))
             }
             ["inspect"] => {
                 self.publish("descriptors", &inherited)?;
@@ -232,10 +244,10 @@ fn init() -> io::Result<String> {
 }
 
 #[cfg(unix)]
-fn end_by(signal: &str, lock: File) -> io::Error {
+fn end_by(script: &str, lock: File) -> io::Error {
     use std::os::unix::process::CommandExt;
     Command::new("/bin/sh")
-        .args(["-c", &format!("kill -{signal} $$")])
+        .args(["-c", script])
         .stdin(lock)
         .exec()
 }

@@ -9,6 +9,10 @@ use std::process::{Command, Output};
 #[path = "m0_acceptance/hidden_changes.rs"]
 mod hidden_changes;
 
+#[cfg(any(windows, target_os = "linux"))]
+#[path = "m0_acceptance/planted_programs.rs"]
+mod planted_programs;
+
 const TASK: &str = "offline acceptance task";
 
 #[test]

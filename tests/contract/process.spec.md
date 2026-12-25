@@ -36,6 +36,8 @@ A signal is never reported as a code such as `128+n`. When the system or the lau
 | 7. A crash of the controller | `controller_crash` | When the controller is killed without warning, no process of the run is alive 3 seconds later. |
 | 8. A second reservation | `second_reservation` | While a reservation is held, a second one for the same place is refused and starts nothing. The first run goes on. |
 | 9. Killed by a signal | `killed_by_signal` | A program that ends itself with signal 9 is reported as `Killed(9)`, one with signal 6 as `Killed(6)`. A program that exits with 137 is reported as `Exited(137)`. No process of the run is alive. |
+| 10. A group signal that the program outlives | `outlived_group_signal` | A program that ignores `TERM`, sends it to its whole process group and then exits is reported as `Exited` with its code, for 0 and 1. The signal ends another process of that group, so it did arrive. No process of the run is alive. |
+| 11. Killed with its group | `killed_with_its_group` | A program that sends signal 9 to its whole process group is reported as `Killed(9)`. No process of the run is alive. The case starts 20 runs, because a race can hide the fault in a single one. |
 
 When stop cannot prove that every process is gone, it returns an error and never success.
 
@@ -103,6 +105,6 @@ The suite cleans up after itself, also when a case fails: no test process surviv
 
 ## Which cases ran
 
-`tests/contract/process.cases` is the master list, one NAME from the table on each line. The suite has one test for each name, and no other tests. The test `every_case_ran_or_has_a_reason` compares the list with the tests that this system compiles. A case that a system cannot run stands in `tests/contract/process.SYSTEM.missing` as `NAME: REASON`, and the test prints it. The only one today is `killed_by_signal: Windows has no signals` in `process.windows.missing`. A missing case without a reason, a reason for a case that exists, and an unknown name each fail the test.
+`tests/contract/process.cases` is the master list, one NAME from the table on each line. The suite has one test for each name, and no other tests. The test `every_case_ran_or_has_a_reason` compares the list with the tests that this system compiles. A case that a system cannot run stands in `tests/contract/process.SYSTEM.missing` as `NAME: REASON`, and the test prints it. Today these are `killed_by_signal`, `outlived_group_signal` and `killed_with_its_group` in `process.windows.missing`, because Windows has no signals. A missing case without a reason, a reason for a case that exists, and an unknown name each fail the test.
 
 `tests/contract/` is a protected path. Only a Tester changes it.

@@ -23,6 +23,7 @@ const PAUSE: Duration = Duration::from_millis(5);
 const LIFE: Duration = Duration::from_secs(120);
 const START: Duration = Duration::from_secs(10);
 const CONNECT: Duration = Duration::from_secs(2);
+const CHECKOUT: Duration = Duration::from_millis(1100);
 const PLANTED: [&str; 6] = ["proc", "dev", "run", "tmp", "etc", ".cargo"];
 const SIGTERM: i32 = 15;
 const PR_SET_DUMPABLE: i32 = 4;
@@ -111,6 +112,7 @@ fn program(arguments: &[&str]) -> io::Result<ExitCode> {
             mounts()?;
         }
         ["mounts"] => mounts()?,
+        ["graded", place, change] => graded(place, change)?,
         _ => return Err(io::Error::other("unknown scene")),
     }
     Ok(ExitCode::SUCCESS)
@@ -316,6 +318,55 @@ fn plant(place: &Path) -> io::Result<()> {
     symlink(stage.join("second"), &link)?;
     let name = place.file_name().unwrap_or_default();
     fs::write(link.join(name), "through a link\n")
+}
+
+fn append(path: &Path, text: &str) -> io::Result<()> {
+    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    file.write_all(text.as_bytes())
+}
+
+fn graded(place: &str, change: &str) -> io::Result<()> {
+    let folder = env::current_dir()?;
+    let home = PathBuf::from(env::var_os("HOME").unwrap_or_default());
+    let before = watch().join("before");
+    fs::create_dir_all(before.join("src"))?;
+    for file in ["src/lib.rs", "Cargo.toml", ".git/index"] {
+        let name = file.trim_start_matches(".git/");
+        fs::copy(folder.join(file), before.join(name))?;
+    }
+    thread::sleep(CHECKOUT);
+    let programs = Path::new(STAGE).join("planted");
+    let programs = programs.display();
+    let plant = format!(
+        "\n[filter \"x\"]\n\tclean = {programs}/clean %f\n\
+         [core]\n\tfsmonitor = {programs}/fsmonitor\n\thooksPath = {programs}\n"
+    );
+    match place {
+        "settings" => append(&folder.join(".git/config"), &plant)?,
+        "home" => append(&home.join("m0-test.gitconfig"), &plant)?,
+        _ => {}
+    }
+    if change == "byte" {
+        let manifest = folder.join("Cargo.toml");
+        let text = fs::read_to_string(&manifest)?;
+        fs::write(&manifest, text.replacen("0.0.0", "0.0.1", 1))?;
+    } else {
+        let candidate = folder.join("src/lib.rs");
+        fs::write(&candidate, fs::read(&candidate)?)?;
+    }
+    if change == "refresh" {
+        fs::create_dir(folder.join("target"))?;
+        fs::write(folder.join("target/left"), "left\n")?;
+        let refreshed = Command::new("/usr/bin/git")
+            .args(["update-index", "--refresh"])
+            .stdout(Stdio::null())
+            .status()?;
+        if !refreshed.success() {
+            return Err(io::Error::other(format!("update-index: {refreshed}")));
+        }
+    }
+    let places = format!("{}\n{}\n", folder.display(), home.display());
+    publish(ROLE, "graded", &places)
 }
 
 fn unescaped(path: &str) -> String {

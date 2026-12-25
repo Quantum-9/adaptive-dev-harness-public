@@ -49,7 +49,15 @@ t7_links_in_tmp engine
 t7_links_in_tmp inner
 t7_links_in_tmp reference
 t8_nested_empty_cover harness
-t8_nested_false_cover harness'
+t8_nested_false_cover harness
+t10_planted_settings inner
+t10_planted_settings reference
+t10_planted_home inner
+t10_planted_home reference
+t10_changed_file inner
+t10_changed_file reference
+t10_refreshed_index inner
+t10_refreshed_index reference'
 disposable='t5_script_unchanged harness
 t5_script_missing harness
 t5_script_user harness
@@ -69,7 +77,7 @@ for argument in "$@"; do
 	--disposable)
 		expected=$disposable
 		restriction=0
-		if [ -f "$restriction_file" ]; then IFS= read -r restriction <"$restriction_file"; fi
+		if [ -f "$restriction_file" ]; then restriction=$(cat "$restriction_file"); fi
 		if [ "$restriction" = 1 ]; then
 			expected="$expected
 t5_script_profile harness"
