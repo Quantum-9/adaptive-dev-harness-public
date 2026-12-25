@@ -1,17 +1,13 @@
 use super::{check, size_u32};
-use std::ffi::c_void;
 use std::fs::File;
 use std::io;
-use std::mem::size_of_val;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr::{NonNull, null_mut};
 use std::slice;
-use windows_sys::Win32::Foundation::{HANDLE, LocalFree};
-use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
+use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::Security::{
-    DACL_SECURITY_INFORMATION, GetLengthSid, GetSecurityDescriptorControl,
-    GetSecurityDescriptorLength, GetTokenInformation, OWNER_SECURITY_INFORMATION, SE_SELF_RELATIVE,
-    TOKEN_QUERY, TOKEN_USER, TokenUser,
+    DACL_SECURITY_INFORMATION, GetKernelObjectSecurity, GetLengthSid, GetTokenInformation,
+    OWNER_SECURITY_INFORMATION, TOKEN_QUERY, TOKEN_USER, TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FILE_ID_INFO,
@@ -42,10 +38,7 @@ pub fn inspect(file: &File, kind: PathKind) -> io::Result<(u64, [u8; 16])> {
         || state.NumberOfLinks == 0
         || (kind == PathKind::SingleLinkFile && state.NumberOfLinks != 1)
     {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "not an ordinary node",
-        ));
+        return Err(io::ErrorKind::PermissionDenied.into());
     }
     let id: FILE_ID_INFO = query(handle, FileIdInfo)?;
     Ok((id.VolumeSerialNumber, id.FileId.Identifier))
@@ -86,53 +79,15 @@ fn query<T: Default>(handle: HANDLE, class: i32) -> io::Result<T> {
     Ok(value)
 }
 
-struct Descriptor(NonNull<c_void>);
-
-impl Drop for Descriptor {
-    fn drop(&mut self) {
-        // SAFETY: GetSecurityInfo allocated this descriptor with LocalAlloc.
-        let _freed = unsafe { LocalFree(self.0.as_ptr()) };
-    }
-}
-
 pub fn security(file: &File) -> io::Result<(Vec<u8>, Vec<u8>)> {
-    let mut raw = null_mut();
-    // SAFETY: the handle and descriptor output are live; unused optional outputs are null.
-    let status = unsafe {
-        GetSecurityInfo(
-            file.as_raw_handle(),
-            SE_FILE_OBJECT,
-            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-            null_mut(),
-            null_mut(),
-            null_mut(),
-            null_mut(),
-            &raw mut raw,
-        )
-    };
-    if status != 0 {
-        return Err(io::Error::from_raw_os_error(
-            i32::try_from(status).map_err(io::Error::other)?,
-        ));
-    }
-    let descriptor = Descriptor(NonNull::new(raw).ok_or(io::ErrorKind::InvalidData)?);
-    let (mut control, mut revision) = (0, 0);
-    // SAFETY: this allocated descriptor and both writable outputs are live.
-    check(unsafe {
-        GetSecurityDescriptorControl(descriptor.0.as_ptr(), &raw mut control, &raw mut revision)
-    })?;
-    if control & SE_SELF_RELATIVE == 0 {
-        return Err(io::ErrorKind::InvalidData.into());
-    }
-    // SAFETY: this valid OS descriptor remains owned and live.
-    let size = usize::try_from(unsafe { GetSecurityDescriptorLength(descriptor.0.as_ptr()) })
-        .map_err(io::Error::other)?;
-    if !(20..=65_800).contains(&size) {
-        return Err(io::ErrorKind::InvalidData.into());
-    }
-    // SAFETY: a self-relative descriptor occupies a single allocation of the reported size.
-    let bytes = unsafe { slice::from_raw_parts(descriptor.0.as_ptr().cast::<u8>(), size) };
-    Ok((bytes.to_vec(), current_user_sid()?))
+    let wanted = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+    let handle = file.as_raw_handle();
+    let mut bytes = vec![0; 65_800];
+    let (data, mut size) = (bytes.as_mut_ptr().cast(), 0);
+    // SAFETY: the handle is live and the writable buffer has the stated size.
+    check(unsafe { GetKernelObjectSecurity(handle, wanted, data, 65_800, &raw mut size) })?;
+    bytes.truncate(usize::try_from(size).map_err(io::Error::other)?);
+    Ok((bytes, current_user_sid()?))
 }
 
 fn current_user_sid() -> io::Result<Vec<u8>> {

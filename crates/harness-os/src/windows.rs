@@ -1,6 +1,5 @@
 use super::Outcome;
 use std::io;
-use std::mem::size_of;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr::{null, null_mut};
 use std::time::Duration;
@@ -16,12 +15,7 @@ use windows_sys::Win32::System::JobObjects::{
     QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
 };
 use windows_sys::Win32::System::Threading::{
-    CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
-    DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
-    GetExitCodeProcess, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
-    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_INFORMATION,
-    ResumeThread, STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute as set_attribute,
-    WaitForSingleObject,
+    self as threads, UpdateProcThreadAttribute as set_attribute,
 };
 
 #[path = "inspection.rs"]
@@ -68,15 +62,15 @@ pub fn start_windows_wide(
         .and_then(|()| permit())
         .and_then(|()| {
             // SAFETY: launch returned this live primary thread suspended.
-            let count = unsafe { ResumeThread(thread.as_raw_handle()) };
+            let count = unsafe { threads::ResumeThread(thread.as_raw_handle()) };
             check(i32::from(count == 1))
         })
     {
         let handle = process.as_raw_handle();
         // SAFETY: the unadmitted suspended child is owned and its process handle remains live.
-        check(unsafe { TerminateProcess(handle, 1) })?;
+        check(unsafe { threads::TerminateProcess(handle, 1) })?;
         // SAFETY: this bounded wait borrows the same live process handle.
-        if unsafe { WaitForSingleObject(handle, 2000) } != WAIT_OBJECT_0 {
+        if unsafe { threads::WaitForSingleObject(handle, 2000) } != WAIT_OBJECT_0 {
             return Err(io::ErrorKind::TimedOut.into());
         }
         return Err(error);
@@ -94,11 +88,11 @@ impl WindowsJob {
         let millis = timeout_millis(timeout)?;
         let handle = self.process.as_raw_handle();
         // SAFETY: the process handle remains open throughout this bounded wait.
-        match unsafe { WaitForSingleObject(handle, millis) } {
+        match unsafe { threads::WaitForSingleObject(handle, millis) } {
             WAIT_OBJECT_0 => {
                 let mut exit = 0;
                 // SAFETY: the handle stays live and exit is writable.
-                check(unsafe { GetExitCodeProcess(handle, &raw mut exit) })?;
+                check(unsafe { threads::GetExitCodeProcess(handle, &raw mut exit) })?;
                 Ok(Outcome::Exited(exit))
             }
             WAIT_TIMEOUT => Ok(Outcome::TimedOut),
@@ -153,7 +147,7 @@ impl Job {
 }
 
 struct Attributes<'a> {
-    list: LPPROC_THREAD_ATTRIBUTE_LIST,
+    list: threads::LPPROC_THREAD_ATTRIBUTE_LIST,
     _allocation: Vec<usize>,
     handles: &'a mut [HANDLE; 3],
 }
@@ -162,14 +156,15 @@ impl<'a> Attributes<'a> {
     fn new(handles: &'a mut [HANDLE; 3]) -> io::Result<Self> {
         let mut bytes = 0;
         // SAFETY: a null first argument requests the necessary allocation size.
-        let result = unsafe { InitializeProcThreadAttributeList(null_mut(), 2, 0, &raw mut bytes) };
+        let result =
+            unsafe { threads::InitializeProcThreadAttributeList(null_mut(), 2, 0, &raw mut bytes) };
         if result != 0 || bytes == 0 {
             return Err(io::Error::last_os_error());
         }
         let mut allocation = vec![0_usize; bytes.div_ceil(size_of::<usize>())];
         let list = allocation.as_mut_ptr().cast();
         // SAFETY: the allocation is aligned, large enough, and remains stable until deletion.
-        check(unsafe { InitializeProcThreadAttributeList(list, 2, 0, &raw mut bytes) })?;
+        check(unsafe { threads::InitializeProcThreadAttributeList(list, 2, 0, &raw mut bytes) })?;
         let attributes = Self {
             list,
             _allocation: allocation,
@@ -181,12 +176,12 @@ impl<'a> Attributes<'a> {
             _ => inherited,
         };
         for (key, values) in [
-            (PROC_THREAD_ATTRIBUTE_JOB_LIST, job),
-            (PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handles),
+            (threads::PROC_THREAD_ATTRIBUTE_JOB_LIST, job),
+            (threads::PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handles),
         ] {
             let key = key as usize;
             let data = values.as_mut_ptr().cast();
-            let size = std::mem::size_of_val(values);
+            let size = size_of_val(values);
             // SAFETY: both borrowed slices remain live through attribute list deletion.
             check(unsafe { set_attribute(list, 0, key, data, size, null_mut(), null_mut()) })?;
         }
@@ -197,13 +192,13 @@ impl<'a> Attributes<'a> {
 impl Drop for Attributes<'_> {
     fn drop(&mut self) {
         // SAFETY: list was initialized and neither its storage nor its payload has been dropped.
-        unsafe { DeleteProcThreadAttributeList(self.list) };
+        unsafe { threads::DeleteProcThreadAttributeList(self.list) };
     }
 }
 
 fn inherit_lease(handle: HANDLE) -> io::Result<OwnedHandle> {
     // SAFETY: this pseudo-handle represents our process and needs no close.
-    let owner = unsafe { GetCurrentProcess() };
+    let owner = unsafe { threads::GetCurrentProcess() };
     let mut lease = null_mut();
     // SAFETY: the caller holds the file open, and the new handle has no data access.
     check(unsafe { DuplicateHandle(owner, handle, owner, &raw mut lease, 0, 1, 0) })?;
@@ -218,27 +213,27 @@ fn launch(
     environment: &[u16],
     attributes: &mut Attributes<'_>,
 ) -> io::Result<(OwnedHandle, OwnedHandle)> {
-    let mut startup = STARTUPINFOEXW::default();
-    startup.StartupInfo.cb = size_u32::<STARTUPINFOEXW>()?;
+    let mut startup = threads::STARTUPINFOEXW::default();
+    startup.StartupInfo.cb = size_u32::<threads::STARTUPINFOEXW>()?;
     startup.lpAttributeList = attributes.list;
     let [_, _, output] = *attributes.handles;
     if !output.is_null() {
-        startup.StartupInfo.dwFlags = windows_sys::Win32::System::Threading::STARTF_USESTDHANDLES;
+        startup.StartupInfo.dwFlags = threads::STARTF_USESTDHANDLES;
         startup.StartupInfo.hStdOutput = output;
     }
-    let mut information = PROCESS_INFORMATION::default();
+    let mut information = threads::PROCESS_INFORMATION::default();
     // SAFETY: strings are terminated, the line writable, the environment double-terminated, and job attributes live.
     check(unsafe {
-        CreateProcessW(
+        threads::CreateProcessW(
             application.as_ptr(),
             line.as_mut_ptr(),
             null(),
             null(),
             1,
-            CREATE_SUSPENDED
-                | CREATE_NO_WINDOW
-                | CREATE_UNICODE_ENVIRONMENT
-                | EXTENDED_STARTUPINFO_PRESENT,
+            threads::CREATE_SUSPENDED
+                | threads::CREATE_NO_WINDOW
+                | threads::CREATE_UNICODE_ENVIRONMENT
+                | threads::EXTENDED_STARTUPINFO_PRESENT,
             environment.as_ptr().cast(),
             cwd.as_ptr(),
             &raw const startup.StartupInfo,
@@ -252,8 +247,8 @@ fn launch(
     Ok((process, thread))
 }
 
-fn check(result: i32) -> io::Result<()> {
-    (result != 0)
+fn check(raw: i32) -> io::Result<()> {
+    (raw != 0)
         .then_some(())
         .ok_or_else(io::Error::last_os_error)
 }
