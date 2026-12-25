@@ -949,6 +949,24 @@ package_outside_the_workspace_fails() {
 	assert_refused "$build_code_message" "$excluded" "$separate"
 }
 
+metadata_in_a_manifest_fails() {
+	rust_workspace
+	run_gate packages
+	assert_pass 'packages: 2 packages'
+	message='FAIL packages: a Cargo.toml of ours has a metadata table, which can imitate the list of packages. Remove [package.metadata] and [workspace.metadata]'
+	for planted in 'crates/a/Cargo.toml [package.metadata.x]' 'Cargo.toml [workspace.metadata.x]'; do
+		manifest=${planted%% *}
+		cp "$manifest" "$case_dir/manifest" || fail 'cannot keep the manifest'
+		printf '\n%s\n' "${planted#* }" >>"$manifest" || fail 'cannot plant the metadata'
+		cargo metadata --locked --no-deps --format-version 1 >"$case_dir/control" 2>&1 || fail 'cargo rejected the metadata'
+		run_gate packages
+		assert_refused "$message"
+		cp "$case_dir/manifest" "$manifest" || fail 'cannot restore the manifest'
+	done
+	run_gate packages
+	assert_pass 'packages: 2 packages'
+}
+
 workspace_with_every_package_passes() {
 	rust_project
 	printf '[workspace]\nmembers = ["crates/a", "crates/é b"]\nresolver = "3"\n' >Cargo.toml ||
@@ -1215,7 +1233,7 @@ preflight_rejects_a_mixed_case_name_of_every_kind() {
 	preflight_fixture
 	assert_both_pass 'without the variables'
 	set --
-	for variable in Cargo_Build_Jobs Clippy_Args Kani_Home Nextest_Retries Proptest_Cases Rust_Log Rustc_Wrapper \
+	for variable in Cargo_Incremental Clippy_Args Kani_Home Nextest_Retries Proptest_Cases Rust_Log Rustc_Wrapper \
 		Rustdocflags Rustflags Rustfmt Rustup_Dist_Server Shellcheck_Opts Sysroot; do
 		message=$(unset_message "$variable")
 		set -- "$@" "$message"
@@ -1250,7 +1268,7 @@ preflight_rejects_an_allowed_name_in_other_letters() {
 	fi
 	preflight_fixture
 	assert_both_pass 'without the variable'
-	for assignment in cargo_net_offline=true Cargo_Home=/cargo rustup_home=/rustup Rustup_Auto_Install=0; do
+	for assignment in cargo_net_offline=true cargo_build_jobs=2 Cargo_Home=/cargo rustup_home=/rustup Rustup_Auto_Install=0; do
 		message=$(unset_message "${assignment%%=*}")
 		export "${assignment?}"
 		assert_both_refuse "$message"
@@ -1342,17 +1360,17 @@ preflight_fails_when_uname_cannot_answer() {
 
 preflight_passes_in_a_clean_environment() {
 	preflight_fixture
-	export CARGO_NET_OFFLINE=true RUSTUP_AUTO_INSTALL=0
+	export CARGO_NET_OFFLINE=true CARGO_BUILD_JOBS=2 RUSTUP_AUTO_INSTALL=0
 	assert_both_pass 'with every allowed variable'
-	export CARGO_HOME='' RUSTUP_HOME='' CARGO_NET_OFFLINE=''
+	export CARGO_HOME='' RUSTUP_HOME='' CARGO_NET_OFFLINE='' CARGO_BUILD_JOBS=''
 	assert_both_pass 'with empty homes'
-	unset CARGO_HOME RUSTUP_HOME CARGO_NET_OFFLINE RUSTUP_AUTO_INSTALL
+	unset CARGO_HOME RUSTUP_HOME CARGO_NET_OFFLINE CARGO_BUILD_JOBS RUSTUP_AUTO_INSTALL
 	assert_both_pass 'without any allowed variable'
 }
 
 preflight_ignores_names_inside_a_value() {
 	preflight_fixture
-	UNRELATED_SETTING=$(printf 'x\nRUSTFLAGS=x\nCARGO_BUILD_JOBS=1\nSYSROOT=')
+	UNRELATED_SETTING=$(printf 'x\nRUSTFLAGS=x\nCARGO_INCREMENTAL=1\nSYSROOT=')
 	export UNRELATED_SETTING
 	assert_both_pass 'with the names in a value'
 }
@@ -1646,6 +1664,31 @@ preflight_fails_when_a_temp_folder_cannot_be_entered() {
 	done
 }
 
+fake_system() {
+	printf '#!/bin/sh\nprintf "%%s\\n" %s\n' "$1" >"$case_dir/bin/uname" || fail 'cannot write the fake uname'
+	chmod +x "$case_dir/bin/uname" || fail 'cannot make the fake uname executable'
+}
+
+preflight_rejects_macos_without_a_temp_folder() {
+	preflight_fixture
+	windows=no
+	own_folder HOME home
+	own_folder XDG_CONFIG_HOME config
+	own_folder TMPDIR above-tmpdir/tmpdir
+	own_folder CARGO_HOME cargo
+	own_folder RUSTUP_HOME rustup
+	fake_system Darwin
+	assert_preflight_passes 'on macOS with a temp folder'
+	message="preflight: TMPDIR is not set, so the temp folder cannot be found. Set it: export TMPDIR=\"\$(getconf DARWIN_USER_TEMP_DIR)\""
+	unset TMPDIR
+	assert_preflight_refuses "$message"
+	export TMPDIR=''
+	assert_preflight_refuses "$message"
+	unset TMPDIR
+	fake_system Linux
+	assert_preflight_passes 'on Linux without TMPDIR'
+}
+
 preflight_reports_every_file_once_and_in_order() {
 	preflight_fixture
 	assert_preflight_passes 'without the files'
@@ -1839,6 +1882,7 @@ run_case build_script_that_changes_the_tests_fails cargo-nextest
 run_case build_script_with_another_name_fails cargo
 run_case proc_macro_package_fails cargo
 run_case package_outside_the_workspace_fails cargo
+run_case metadata_in_a_manifest_fails cargo
 run_case workspace_with_every_package_passes cargo
 run_case recipes_that_compile_stop_after_failed_packages just
 
@@ -1886,6 +1930,7 @@ run_case preflight_fails_when_rustup_cannot_answer
 run_case preflight_never_installs_a_compiler
 run_case preflight_fails_without_a_home_folder
 run_case preflight_fails_when_a_temp_folder_cannot_be_entered
+run_case preflight_rejects_macos_without_a_temp_folder
 run_case preflight_reports_every_file_once_and_in_order
 run_case preflight_passes_in_this_repository rustup
 run_case recipes_that_start_cargo_stop_after_a_failed_preflight just
