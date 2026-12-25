@@ -5,6 +5,11 @@ runner_dir=$(dirname -- "$0")
 repo=$(CDPATH='' cd -- "$runner_dir/../.." && pwd)
 : "${CARGO_HOME:=$HOME/.cargo}" "${RUSTUP_HOME:=$HOME/.rustup}"
 export CARGO_HOME RUSTUP_HOME
+system=$(uname -s)
+case $system in
+MINGW* | MSYS* | CYGWIN*) windows=yes ;;
+*) windows=no ;;
+esac
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
 passed=0
@@ -789,8 +794,7 @@ assert_refused() {
 }
 
 rust_project() {
-	unset CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR CARGO_BUILD_BUILD_DIR CARGO_ENCODED_RUSTFLAGS RUSTFLAGS \
-		RUSTUP_TOOLCHAIN CLIPPY_CONF_DIR CLIPPY_ARGS PROPTEST_CASES
+	clear_refused_variables
 	export RUSTUP_AUTO_INSTALL=0 CARGO_NET_OFFLINE=true
 	cp "$repo/rust-toolchain.toml" rust-toolchain.toml || fail 'cannot copy the toolchain file'
 	printf '/target\n' >.gitignore || fail 'cannot write the ignore file'
@@ -962,14 +966,19 @@ recipe_fakes() {
 	cat >"$case_dir/bin/cargo" <<'FAKE' || fail 'cannot write the fake tool'
 #!/bin/sh
 printf '%s\n' "${0##*/}${*:+ $*}" >>"$record"
-[ "${0##*/} $*" != "gate.sh ${refused:-}" ]
+[ "${0##*/}${*:+ $*}" != "${refused:-}" ]
 FAKE
 	chmod +x "$case_dir/bin/cargo" || fail 'cannot make the fake tool executable'
-	for path in "$case_dir/bin/rustup" scripts/gate.sh scripts/audit.sh scripts/red-first.sh scripts/mutants.sh \
+	for path in "$case_dir/bin/rustup" scripts/gate.sh scripts/preflight.sh scripts/audit.sh scripts/red-first.sh scripts/mutants.sh \
 		scripts/kani.sh scripts/tla.sh scripts/shell-tests.sh tests/proof/run.sh tests/shell/gate_test.sh; do
 		cp "$case_dir/bin/cargo" "$path" || fail 'cannot copy the fake tool'
 	done
 	export PATH="$case_dir/bin:$PATH" record="$case_dir/args"
+}
+
+run_just() {
+	status=0
+	just --justfile "$repo/justfile" --working-directory . "$@" >"$case_dir/stdout" 2>"$case_dir/stderr" || status=$?
 }
 
 run_recipe() {
@@ -978,21 +987,27 @@ run_recipe() {
 	audit | mutants | red-first | red-matrix) set -- "$1" HEAD ;;
 	shell-case) set -- "$1" gate ;;
 	esac
-	status=0
-	just --justfile "$repo/justfile" --working-directory . "$@" >"$case_dir/stdout" 2>"$case_dir/stderr" || status=$?
+	run_just "$@"
 }
 
-recipes_that_compile_stop_after_failed_packages() {
-	recipe_fakes
-	compile='audit check ci judge-tools kani lint mutants proofs red-first red-matrix shell-case shell-tests'
-	for recipe in $compile deny no-skips tla; do
+known_recipes() {
+	for recipe in "$@"; do
 		printf '%s\n' "$recipe"
 	done >"$case_dir/known" || fail 'cannot write the known recipes'
 	sort "$case_dir/known" >"$case_dir/known.sorted" || fail 'cannot sort the known recipes'
 	just --justfile "$repo/justfile" --summary >"$case_dir/summary" || fail 'just cannot list the recipes'
 	awk '{ sub(/\r$/, ""); for (i = 1; i <= NF; i++) print $i }' "$case_dir/summary" >"$case_dir/recipes" || fail 'cannot split the recipes'
 	sort "$case_dir/recipes" >"$case_dir/recipes.sorted" || fail 'cannot sort the recipes'
-	same_or_show "$case_dir/known.sorted" "$case_dir/recipes.sorted" 'decide for each recipe here whether it compiles'
+	same_or_show "$case_dir/known.sorted" "$case_dir/recipes.sorted" 'decide for each recipe here what it starts'
+}
+
+recipes_that_compile_stop_after_failed_packages() {
+	recipe_fakes
+	compile='audit check ci judge-tools kani lint mutants proofs red-first red-matrix shell-case shell-tests'
+	for recipe in $compile deny no-skips tla; do
+		set -- "$@" "$recipe"
+	done
+	known_recipes "$@"
 
 	printf 'gate.sh packages\n' >"$case_dir/only" || fail 'cannot write the expected call'
 	wrong=''
@@ -1000,21 +1015,433 @@ recipes_that_compile_stop_after_failed_packages() {
 		unset refused
 		run_recipe "$recipe"
 		[ "$status" -eq 0 ] || fail "$recipe failed although every fake passed"
-		calls=$(wc -l <"$record") || fail 'cannot count the calls'
+		sed '/^preflight\.sh$/d' "$record" >"$case_dir/calls" || fail 'cannot read the calls'
+		calls=$(wc -l <"$case_dir/calls") || fail 'cannot count the calls'
 		[ "$calls" -ge 1 ] || fail "$recipe started nothing"
-		first=$(sed -n '1p' "$record") || fail 'cannot read the first call'
+		first=$(sed -n '1p' "$case_dir/calls") || fail 'cannot read the first call'
 		repeated=$(grep -Fxc 'gate.sh packages' "$record") || repeated=0
 		if [ "$first" != 'gate.sh packages' ] || [ "$repeated" -ne 1 ] || [ "$calls" -lt 2 ]; then
 			wrong="$wrong $recipe"
 			continue
 		fi
-		export refused=packages
+		export refused='gate.sh packages'
+		run_recipe "$recipe"
+		sed '/^preflight\.sh$/d' "$record" >"$case_dir/calls" || fail 'cannot read the calls'
+		if [ "$status" -eq 0 ] || ! cmp -s "$case_dir/only" "$case_dir/calls"; then
+			wrong="$wrong $recipe"
+		fi
+	done
+	[ -z "$wrong" ] || fail "these recipes do not start with the packages check or go on after it failed:$wrong"
+}
+
+native() {
+	case $windows in
+	yes) cygpath -m "$1" ;;
+	*) printf '%s\n' "$1" ;;
+	esac
+}
+
+clear_refused_variables() {
+	inherited=$(awk 'BEGIN {
+		for (key in ENVIRON) {
+			upper = toupper(key)
+			if (key ~ /^[A-Za-z_][A-Za-z0-9_]*$/ && key != "CARGO_HOME" && key != "RUSTUP_HOME" &&
+				upper ~ /^(CARGO|RUST_|RUSTC|RUSTDOC|RUSTFLAGS|RUSTFMT|RUSTUP|CLIPPY|NEXTEST|PROPTEST|KANI|SHELLCHECK_OPTS$|SYSROOT$)/)
+				print key
+		}
+	}') || fail 'cannot list the inherited variables'
+	for variable in $inherited; do
+		unset "$variable"
+	done
+}
+
+own_folder() {
+	mkdir -p "$case_dir/$2" || fail "cannot create the folder for $1"
+	folder=$(native "$case_dir/$2")
+	export "$1=$folder"
+}
+
+preflight_fixture() {
+	clear_refused_variables
+	own_folder HOME home
+	own_folder XDG_CONFIG_HOME config
+	own_folder TMPDIR above-tmpdir/tmpdir
+	own_folder CARGO_HOME cargo
+	own_folder RUSTUP_HOME rustup
+	if [ "$windows" = yes ]; then
+		own_folder USERPROFILE profile
+		own_folder APPDATA roaming
+		own_folder TMP above-tmp/tmp
+		own_folder TEMP above-temp/temp
+	fi
+	printf '[toolchain]\nchannel = "1.100.1"\n' >rust-toolchain.toml || fail 'cannot write the toolchain file'
+	mkdir "$case_dir/bin" || fail 'cannot create the fake tool directory'
+	cat >"$case_dir/bin/rustup" <<'FAKE' || fail 'cannot write the fake rustup'
+#!/bin/sh
+printf '%s, install %s\n' "$*" "${RUSTUP_AUTO_INSTALL-unset}" >>"$record"
+printf '%s\n' "$toolchain_line"
+exit "$tool_status"
+FAKE
+	chmod +x "$case_dir/bin/rustup" || fail 'cannot make the fake rustup executable'
+	export PATH="$case_dir/bin:$PATH" record="$case_dir/calls" tool_status=0
+	export toolchain_line="1.100.1-x86_64-unknown-linux-gnu (overridden by '$HOME/project/rust-toolchain.toml')"
+	: >"$record" || fail 'cannot clear the calls'
+}
+
+run_preflight() {
+	script=$1
+	shift
+	status=0
+	sh "$repo/scripts/$script" "$@" >"$case_dir/stdout" 2>"$case_dir/stderr" || status=$?
+}
+
+assert_environment_passes() {
+	run_preflight preflight-env.sh
+	first=$(sed -n '1p' "$case_dir/stderr") || fail 'cannot read stderr'
+	[ "$status" -eq 0 ] || fail "$1: expected exit 0 from preflight-env.sh, got $status; stderr starts: $first"
+	[ ! -s "$case_dir/stderr" ] || fail "$1: expected empty stderr, got: $first"
+	sed 's/^pass environment: [1-9][0-9]* variables$/pass/' "$case_dir/stdout" >"$case_dir/line" || fail 'cannot read stdout'
+	printf 'pass\n' >"$case_dir/expected.out" || fail 'cannot write expected stdout'
+	same_or_show "$case_dir/expected.out" "$case_dir/line" "$1: stdout differs from the pass line"
+}
+
+unset_message() {
+	printf 'preflight: %s is set and can change what the checks do. Unset it: unset %s\n' "$1" "$1"
+}
+
+path_message() {
+	printf 'preflight: %s is not a full path. Give the full path or unset it\n' "$1"
+}
+
+assert_both_refuse() {
+	for script_name in preflight-env.sh preflight.sh; do
+		run_preflight "$script_name"
+		assert_refused "$@"
+	done
+	[ ! -s "$record" ] || fail 'preflight.sh went on to rustup after a refused variable'
+}
+
+refuses_variable() {
+	preflight_fixture
+	assert_environment_passes 'without the variable'
+	message=$(unset_message "$1")
+	export "$1=$2"
+	assert_both_refuse "$message"
+}
+
+preflight_rejects_rustflags_because_cap_lints_lets_unwrap_through() {
+	refuses_variable RUSTFLAGS --cap-lints=allow
+}
+
+preflight_rejects_lowercase_rustflags_because_windows_env_names_ignore_case() {
+	refuses_variable rustflags --cap-lints=allow
+}
+
+preflight_rejects_cargo_encoded_rustflags_because_it_overrides_lint_flags() {
+	refuses_variable CARGO_ENCODED_RUSTFLAGS --cap-lints=allow
+}
+
+preflight_rejects_rustc_wrapper_because_a_wrapper_can_rewrite_the_compile() {
+	refuses_variable RUSTC_WRAPPER wrapper
+}
+
+preflight_rejects_shellcheck_opts_because_it_injects_shellcheck_options() {
+	refuses_variable SHELLCHECK_OPTS --exclude=SC2086
+}
+
+preflight_rejects_rustfmt_because_cargo_fmt_runs_the_binary_it_names() {
+	refuses_variable RUSTFMT true
+}
+
+preflight_rejects_sysroot_because_clippy_driver_takes_its_sysroot_from_it() {
+	refuses_variable SYSROOT /elsewhere
+}
+
+preflight_rejects_proptest_cases_because_zero_cases_pass_every_property() {
+	refuses_variable PROPTEST_CASES 0
+}
+
+preflight_rejects_nextest_retries_because_a_retry_hides_a_failure() {
+	refuses_variable NEXTEST_RETRIES 1
+}
+
+preflight_rejects_cargo_target_dir_because_a_foreign_folder_can_hold_a_ready_result() {
+	refuses_variable CARGO_TARGET_DIR /elsewhere
+}
+
+preflight_rejects_rustup_toolchain_because_it_overrides_the_pin() {
+	refuses_variable RUSTUP_TOOLCHAIN nightly
+}
+
+preflight_rejects_clippy_conf_dir_because_it_replaces_the_settings() {
+	refuses_variable CLIPPY_CONF_DIR /elsewhere
+}
+
+preflight_rejects_kani_variables_because_they_steer_the_proofs() {
+	refuses_variable KANI_HOME /elsewhere
+	unset KANI_HOME
+	message=$(unset_message KANIFLAGS)
+	export KANIFLAGS=--only-codegen
+	assert_both_refuse "$message"
+}
+
+preflight_rejects_a_mixed_case_name_of_every_kind() {
+	preflight_fixture
+	assert_environment_passes 'without the variables'
+	set --
+	for variable in Cargo_Build_Jobs Clippy_Args Kani_Home Nextest_Retries Proptest_Cases Rust_Log Rustc_Wrapper \
+		Rustdocflags Rustflags Rustfmt Rustup_Dist_Server Shellcheck_Opts Sysroot; do
+		message=$(unset_message "$variable")
+		set -- "$@" "$message"
+		export "$variable=x"
+	done
+	assert_both_refuse "$@"
+}
+
+preflight_rejects_an_empty_variable() {
+	refuses_variable RUSTFLAGS ''
+	unset RUSTFLAGS
+	message=$(unset_message SYSROOT)
+	export SYSROOT=''
+	assert_both_refuse "$message"
+}
+
+preflight_rejects_automatic_installs() {
+	preflight_fixture
+	export RUSTUP_AUTO_INSTALL=0
+	assert_environment_passes 'with RUSTUP_AUTO_INSTALL=0'
+	message=$(unset_message RUSTUP_AUTO_INSTALL)
+	for value in 1 '' 00; do
+		export RUSTUP_AUTO_INSTALL="$value"
+		assert_both_refuse "$message"
+	done
+}
+
+preflight_rejects_an_allowed_name_in_other_letters() {
+	if [ "$windows" = yes ]; then
+		printf 'Windows keeps one spelling per name\n' >"$case_dir/skip" || fail 'cannot write the reason'
+		return
+	fi
+	preflight_fixture
+	assert_environment_passes 'without the variable'
+	for assignment in cargo_net_offline=true Cargo_Home=/cargo rustup_home=/rustup Rustup_Auto_Install=0; do
+		message=$(unset_message "${assignment%%=*}")
+		export "${assignment?}"
+		assert_both_refuse "$message"
+		unset "${assignment%%=*}"
+	done
+}
+
+preflight_rejects_a_longer_form_of_an_allowed_name() {
+	refuses_variable CARGO_HOME_OTHER /elsewhere
+}
+
+preflight_rejects_a_home_that_is_not_a_full_path() {
+	preflight_fixture
+	assert_environment_passes 'with full paths'
+	set -- cargo ./cargo ../cargo
+	if [ "$windows" = yes ]; then
+		set -- "$@" 'cargo\home' 'C:cargo' '\cargo'
+	else
+		set -- "$@" 'C:\cargo'
+	fi
+	for variable in CARGO_HOME RUSTUP_HOME; do
+		message=$(path_message "$variable")
+		for value in "$@"; do
+			(
+				export "$variable=$value"
+				assert_both_refuse "$message"
+			)
+		done
+	done
+	cargo_message=$(path_message CARGO_HOME)
+	rustup_message=$(path_message RUSTUP_HOME)
+	export CARGO_HOME=cargo RUSTUP_HOME=rustup
+	assert_both_refuse "$cargo_message" "$rustup_message"
+}
+
+preflight_accepts_a_home_on_a_network_share() {
+	preflight_fixture
+	for value in '\\server\share\c' 'C:\cargo' C:/cargo /c/cargo; do
+		export CARGO_HOME="$value" RUSTUP_HOME="$value"
+		assert_environment_passes "with both homes in $value"
+	done
+}
+
+preflight_reports_every_variable_in_order_and_no_value() {
+	preflight_fixture
+	assert_environment_passes 'without the variables'
+	mkdir -p "$XDG_CONFIG_HOME/nextest" || fail 'cannot create the settings folder'
+	: >"$XDG_CONFIG_HOME/nextest/config.toml" || fail 'cannot plant the settings'
+	export CARGO_HOME=marker CARGO_REGISTRY_TOKEN=marker SHELLCHECK_OPTS=marker rustflags=marker LC_ALL=en_US.UTF-8
+	home=$(path_message CARGO_HOME)
+	token=$(unset_message CARGO_REGISTRY_TOKEN)
+	options=$(unset_message SHELLCHECK_OPTS)
+	flags=$(unset_message rustflags)
+	assert_both_refuse "$home" "$token" "$options" "$flags"
+}
+
+preflight_accepts_no_arguments() {
+	preflight_fixture
+	printf 'preflight: expected no arguments\n' >"$case_dir/usage" || fail 'cannot write the usage message'
+	for script_name in preflight-env.sh preflight.sh; do
+		for argument in x ''; do
+			run_preflight "$script_name" "$argument"
+			[ "$status" -eq 2 ] || fail "$script_name: expected exit 2, got $status"
+			[ ! -s "$case_dir/stdout" ] || fail "$script_name: expected empty stdout"
+			same_or_show "$case_dir/usage" "$case_dir/stderr" "$script_name: stderr differs from the message"
+		done
+	done
+}
+
+preflight_fails_when_awk_cannot_read_the_environment() {
+	preflight_fixture
+	assert_environment_passes 'with the real awk'
+	for exit_status in 0 1; do
+		printf '#!/bin/sh\nexit %s\n' "$exit_status" >"$case_dir/bin/awk" || fail 'cannot write the fake awk'
+		chmod +x "$case_dir/bin/awk" || fail 'cannot make the fake awk executable'
+		assert_both_refuse 'preflight: cannot read the environment. Check that awk works'
+	done
+}
+
+preflight_fails_when_uname_cannot_answer() {
+	preflight_fixture
+	assert_environment_passes 'with the real uname'
+	for answer in 'printf "Linux\n"; exit 1' 'exit 0'; do
+		printf '#!/bin/sh\n%s\n' "$answer" >"$case_dir/bin/uname" || fail 'cannot write the fake uname'
+		chmod +x "$case_dir/bin/uname" || fail 'cannot make the fake uname executable'
+		assert_both_refuse 'preflight: cannot tell which system this is. Check that uname works'
+	done
+}
+
+preflight_passes_in_a_clean_environment() {
+	preflight_fixture
+	export CARGO_NET_OFFLINE=true RUSTUP_AUTO_INSTALL=0
+	assert_environment_passes 'with every allowed variable'
+	export CARGO_HOME='' RUSTUP_HOME='' CARGO_NET_OFFLINE=''
+	assert_environment_passes 'with empty homes'
+	unset CARGO_HOME RUSTUP_HOME CARGO_NET_OFFLINE RUSTUP_AUTO_INSTALL
+	assert_environment_passes 'without any allowed variable'
+}
+
+preflight_ignores_names_inside_a_value() {
+	preflight_fixture
+	UNRELATED_SETTING=$(printf 'x\nRUSTFLAGS=x\nCARGO_BUILD_JOBS=1\nSYSROOT=')
+	export UNRELATED_SETTING
+	assert_environment_passes 'with the names in a value'
+}
+
+preflight_ignores_names_that_only_contain_a_refused_one() {
+	preflight_fixture
+	export MY_CARGO_X=1 RUNNER_OS=Linux RUSTICL_ENABLE=1 SYSROOT_X=1 SHELLCHECK_OPTS_X=1
+	assert_environment_passes 'with names that only contain a refused one'
+}
+
+preflight_passes_with_the_variables_of_ci() {
+	preflight_fixture
+	unset CARGO_HOME RUSTUP_HOME
+	mkdir "$case_dir/runner" || fail 'cannot create the runner folder'
+	RUNNER_TEMP=$case_dir/runner
+	if [ "$windows" = yes ]; then
+		RUNNER_TEMP=$(cygpath -w "$RUNNER_TEMP") || fail 'cannot convert the runner folder'
+	fi
+	export RUNNER_TEMP GITHUB_ENV="$case_dir/github-env" GITHUB_PATH="$case_dir/github-path"
+	: >"$GITHUB_ENV" || fail 'cannot create the environment file'
+	: >"$GITHUB_PATH" || fail 'cannot create the path file'
+	sh "$repo/scripts/ci-env.sh" >"$case_dir/ci.out" 2>&1 || fail 'ci-env.sh failed'
+	[ -s "$GITHUB_ENV" ] || fail 'ci-env.sh wrote no variable'
+	while IFS= read -r assignment; do
+		export "${assignment?}"
+	done <"$GITHUB_ENV"
+	assert_environment_passes 'with the variables of CI'
+}
+
+recipes_that_start_cargo_stop_after_a_failed_preflight() {
+	recipe_fakes
+	start='audit check ci deny judge-tools kani lint mutants proofs red-first red-matrix shell-case shell-tests'
+	for recipe in $start no-skips tla; do
+		set -- "$@" "$recipe"
+	done
+	known_recipes "$@"
+
+	printf 'preflight.sh\n' >"$case_dir/only" || fail 'cannot write the expected call'
+	wrong=''
+	for recipe in $start; do
+		unset refused
+		run_recipe "$recipe"
+		[ "$status" -eq 0 ] || fail "$recipe failed although every fake passed"
+		calls=$(wc -l <"$record") || fail 'cannot count the calls'
+		first=$(sed -n '1p' "$record") || fail 'cannot read the first call'
+		repeated=$(grep -Fxc preflight.sh "$record") || repeated=0
+		if [ "$first" != preflight.sh ] || [ "$repeated" -ne 1 ] || [ "$calls" -lt 2 ]; then
+			wrong="$wrong $recipe"
+			continue
+		fi
+		export refused=preflight.sh
 		run_recipe "$recipe"
 		if [ "$status" -eq 0 ] || ! cmp -s "$case_dir/only" "$record"; then
 			wrong="$wrong $recipe"
 		fi
 	done
-	[ -z "$wrong" ] || fail "these recipes do not start with the packages check or go on after it failed:$wrong"
+	[ -z "$wrong" ] || fail "these recipes do not start with the preflight or go on after it failed:$wrong"
+}
+
+forwarded_scripts() {
+	mkdir -p scripts || fail 'cannot create the script folder'
+	export checkout="$repo"
+	for path in "$@"; do
+		cat >"$path" <<'FORWARD' || fail 'cannot write a forwarding script'
+exec sh "$checkout/scripts/${0##*/}" "$@"
+FORWARD
+	done
+}
+
+variable_hides_no_fault() {
+	check=$1
+	forwarded_scripts scripts/gate.sh scripts/preflight.sh
+	run_just gate "$check"
+	[ "$status" -ne 0 ] || fail "the $check check missed the planted fault without $2"
+	first=$(sed -n '1p' "$case_dir/stderr") || fail 'cannot read stderr'
+	[ -f "target/gate/$check.log" ] || fail "$check did not start without $2; stderr starts: $first"
+	grep -F -e "$4" "target/gate/$check.log" >/dev/null || fail "the log of $check does not name the planted fault"
+	printf '0\n' >runs || fail 'cannot reset the planted fault'
+	export "$2=$3"
+	run_just gate "$check"
+	got=$(tr '\n' ' ' <"$case_dir/stdout") || fail 'cannot read stdout'
+	[ "$status" -ne 0 ] || fail "$2=$3 hides the planted fault: $got"
+	message=$(unset_message "$2")
+	grep -Fx -e "$message" "$case_dir/stderr" >/dev/null || fail "$2=$3 is not refused by name"
+	if grep -e '^pass ' "$case_dir/stdout" >/dev/null; then
+		fail "a check passed under $2=$3: $got"
+	fi
+}
+
+rustfmt_variable_does_not_pass_bad_formatting() {
+	single_package
+	printf 'newline_style = "Unix"\n' >rustfmt.toml || fail 'cannot write the settings'
+	printf 'pub   fn a( ) {}\n' >src/lib.rs || fail 'cannot write the badly formatted file'
+	variable_hides_no_fault fmt RUSTFMT true 'Diff in '
+}
+
+rustflags_do_not_pass_a_lint_finding() {
+	single_package
+	printf 'too-many-arguments-threshold = 7\n' >clippy.toml || fail 'cannot write the settings'
+	printf 'pub fn a() -> bool {\n    let x = true;\n    return x;\n}\n' >src/lib.rs || fail 'cannot write the finding'
+	variable_hides_no_fault clippy RUSTFLAGS --cap-lints=allow needless_return
+}
+
+nextest_retries_do_not_pass_a_test_that_fails_first() {
+	single_package
+	printf '0\n' >runs || fail 'cannot count the runs'
+	cat >src/lib.rs <<'RUST' || fail 'cannot write the test'
+#[test]
+fn fails_first() {
+    let runs = std::fs::read_to_string("runs").expect("read the count");
+    std::fs::write("runs", "1\n").expect("write the count");
+    assert_eq!(runs, "1\n");
+}
+RUST
+	variable_hides_no_fault nextest NEXTEST_RETRIES 1 fails_first
 }
 
 run_case() {
@@ -1095,6 +1522,41 @@ run_case proc_macro_package_fails cargo
 run_case package_outside_the_workspace_fails cargo
 run_case workspace_with_every_package_passes cargo
 run_case recipes_that_compile_stop_after_failed_packages just
+
+run_case preflight_rejects_rustflags_because_cap_lints_lets_unwrap_through
+run_case preflight_rejects_lowercase_rustflags_because_windows_env_names_ignore_case
+run_case preflight_rejects_cargo_encoded_rustflags_because_it_overrides_lint_flags
+run_case preflight_rejects_rustc_wrapper_because_a_wrapper_can_rewrite_the_compile
+run_case preflight_rejects_shellcheck_opts_because_it_injects_shellcheck_options
+run_case preflight_rejects_rustfmt_because_cargo_fmt_runs_the_binary_it_names
+run_case preflight_rejects_sysroot_because_clippy_driver_takes_its_sysroot_from_it
+run_case preflight_rejects_proptest_cases_because_zero_cases_pass_every_property
+run_case preflight_rejects_nextest_retries_because_a_retry_hides_a_failure
+run_case preflight_rejects_cargo_target_dir_because_a_foreign_folder_can_hold_a_ready_result
+run_case preflight_rejects_rustup_toolchain_because_it_overrides_the_pin
+run_case preflight_rejects_clippy_conf_dir_because_it_replaces_the_settings
+run_case preflight_rejects_kani_variables_because_they_steer_the_proofs
+run_case preflight_rejects_a_mixed_case_name_of_every_kind
+run_case preflight_rejects_an_empty_variable
+run_case preflight_rejects_automatic_installs
+run_case preflight_rejects_an_allowed_name_in_other_letters
+run_case preflight_rejects_a_longer_form_of_an_allowed_name
+run_case preflight_rejects_a_home_that_is_not_a_full_path
+if [ "$windows" = yes ]; then
+	run_case preflight_accepts_a_home_on_a_network_share
+fi
+run_case preflight_reports_every_variable_in_order_and_no_value
+run_case preflight_accepts_no_arguments
+run_case preflight_fails_when_awk_cannot_read_the_environment
+run_case preflight_fails_when_uname_cannot_answer
+run_case preflight_passes_in_a_clean_environment
+run_case preflight_ignores_names_inside_a_value
+run_case preflight_ignores_names_that_only_contain_a_refused_one
+run_case preflight_passes_with_the_variables_of_ci
+run_case recipes_that_start_cargo_stop_after_a_failed_preflight just
+run_case rustfmt_variable_does_not_pass_bad_formatting just
+run_case rustflags_do_not_pass_a_lint_finding just
+run_case nextest_retries_do_not_pass_a_test_that_fails_first just
 
 printf 'Summary: %s passed, %s failed, %s skipped\n' "$passed" "$failed" "$skipped"
 [ "$failed" -eq 0 ]
