@@ -28,7 +28,7 @@ preflight_count=$(awk -v windows="$preflight_windows" '
 		for (name in ENVIRON) {
 			count++
 			upper = toupper(name)
-			if (upper !~ /^(CARGO|RUST_|RUSTC|RUSTDOC|RUSTFLAGS|RUSTFMT|RUSTUP|CLIPPY|NEXTEST|PROPTEST|KANI)/ && upper != "SHELLCHECK_OPTS" && upper != "SYSROOT") continue
+			if (upper !~ /^(CARGO|RUST_|RUSTC|RUSTDOC|RUSTFLAGS|RUSTFMT|RUSTUP|CLIPPY|NEXTEST|PROPTEST|KANI|JUST)/ && upper != "SHELLCHECK_OPTS" && upper != "SYSROOT") continue
 			if (name == "CARGO_NET_OFFLINE" || name == "CARGO_BUILD_JOBS" || name == "RUSTUP_AUTO_INSTALL" && ENVIRON[name] == "0") continue
 			why = " is set and can change what the checks do. Unset it: unset " name
 			if (name == "CARGO_HOME" || name == "RUSTUP_HOME") {
