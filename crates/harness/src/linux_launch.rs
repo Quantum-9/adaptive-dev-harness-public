@@ -43,6 +43,11 @@ pub(super) fn exit(child: LinuxProcess) -> io::Result<Outcome> {
     Ok(Outcome::Exited(code))
 }
 
+pub(super) fn vanished(error: &io::Error) -> bool {
+    const NO_PROCESS: i32 = 3;
+    error.kind() == io::ErrorKind::NotFound || error.raw_os_error() == Some(NO_PROCESS)
+}
+
 pub(super) fn live_group(group: i32) -> io::Result<bool> {
     use std::fs;
     for entry in fs::read_dir("/proc")? {
@@ -57,7 +62,7 @@ pub(super) fn live_group(group: i32) -> io::Result<bool> {
         }
         let status = match fs::read(entry.path().join("stat")) {
             Ok(value) => value,
-            Err(error) if LinuxProcess::vanished(&error) => continue,
+            Err(error) if vanished(&error) => continue,
             Err(error) => return Err(error),
         };
         let end = status
