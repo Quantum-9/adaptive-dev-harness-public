@@ -4,6 +4,9 @@ export LC_ALL
 
 repo=$(CDPATH='' cd "$(dirname "$0")/../.." && pwd -P)
 work=$(mktemp -d)
+case $(uname -s) in
+MINGW* | MSYS* | CYGWIN*) work=$(cygpath -u "$work") ;;
+esac
 trap 'rm -rf "$work"' EXIT
 passed=0
 failed=0
