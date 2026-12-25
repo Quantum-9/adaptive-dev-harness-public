@@ -123,6 +123,7 @@ All of them go to stderr, with exit 1 and nothing on stdout. Those marked * are 
 |---|---|
 | a build script or proc-macro of ours | `FAIL packages: a package of ours runs code during the build. Remove its build script (build.rs, or build = in Cargo.toml) or its proc-macro` |
 | a package outside the workspace | `FAIL packages: PATH is not in the workspace, so no check sees it. Add its folder to members in Cargo.toml` |
+| a manifest with metadata. This row replaces the one about a missing number | `FAIL packages: a Cargo.toml of ours has a metadata table, which can imitate the list of packages. Remove [package.metadata] and [workspace.metadata]` |
 | `TESTS` is empty | `FAIL NAME: tests lint: no test scripts. Track at least one .sh file under tests/shell or tests/proof` |
 | N is zero | `FAIL NAME: 0 UNIT checked. See target/gate/NAME.log for what hides them`, with UNIT from the pass line. For `fmt`: `FAIL fmt: 0 files checked. Remove disable_all_formatting and ignore from rustfmt.toml` |
 | a number is missing or a count command failed | `FAIL NAME: cannot read how much was checked. Compare the pinned tool's output with this spec: last 40 lines of LOG` * |
@@ -148,6 +149,7 @@ All cases are in `tests/shell/gate_test.sh` and run on Linux, macOS and Windows.
 | `build_script_with_another_name_fails`: real, `build = "tool.rs"` | violation |
 | `proc_macro_package_fails`: real | violation |
 | `package_outside_the_workspace_fails`: real, a member moved to `exclude`, and a new `tools/x` with its own `[workspace]` | violation |
+| `metadata_in_a_manifest_fails`: real, once `[package.metadata.x]` and once `[workspace.metadata.x]` | violation |
 | `workspace_with_every_package_passes`: real, two members, one with `é` and a space in its folder | control |
 | `recipes_that_compile_stop_after_failed_packages`: the real justfile with fakes. Every recipe that compiles | violation |
 | `empty_list_of_test_scripts_fails`: a clean script and no test script, for `shellcheck` and for `shfmt` | violation |
@@ -220,6 +222,7 @@ These are allowed, spelled exactly like this:
 |---|---|---|
 | `CARGO_HOME`, `RUSTUP_HOME` | empty or a full path | `scripts/ci-env.sh` sets both for every later CI step. A full path starts with `/`, on Windows also with a drive such as `C:\` or `C:/`, or with `\\` for a network folder such as `\\server\share`. Any other path would mean another folder in the Judge's copies |
 | `CARGO_NET_OFFLINE` | any | It can only stop a download |
+| `CARGO_BUILD_JOBS` | any | Cargo reads only the number of parallel jobs from it, and stops at a value that it cannot read |
 | `RUSTUP_AUTO_INSTALL` | `0` | It stops rustup from installing a compiler on its own |
 
 The list needs no other entry. This is every other variable of these names that our own files set, and why the preflight never sees it:
@@ -237,7 +240,7 @@ A later script that sets such a variable before it calls `just` must add its exa
 
 Refuse each of these that exists, also as a link that leads nowhere:
 
-- `.cargo/config` and `.cargo/config.toml` in the root of the repository, in the temp folder, and in every folder above either. The Judge builds its copies in the temp folder, and Cargo reads the configuration of every folder above. The temp folder is `TMPDIR`, or `/tmp` without it. On Windows it is also `TMP` and `TEMP`, which the Judge reads there.
+- `.cargo/config` and `.cargo/config.toml` in the root of the repository, in the temp folder, and in every folder above either. The Judge builds its copies in the temp folder, and Cargo reads the configuration of every folder above. The temp folder is `TMPDIR`, or `/tmp` without it. On macOS refuse a `TMPDIR` that is unset or empty, because [Rust](https://doc.rust-lang.org/std/env/fn.temp_dir.html) then takes the user's own temp folder and not `/tmp`. On Windows it is also `TMP` and `TEMP`, which the Judge reads there.
 - `config` and `config.toml` in `CARGO_HOME`, or, when that is unset or empty, in `.cargo` under `HOME`, on Windows under `USERPROFILE`.
 - `deny.exceptions.toml`, `.deny.exceptions.toml`, `.cargo/deny.exceptions.toml` and `.config/deny.exceptions.toml` in the root and in every folder above. cargo-deny adds the licences in them to those of `deny.toml`.
 - `nextest/config.toml` under `XDG_CONFIG_HOME`, under `.config` of `HOME`, and on Windows also under `APPDATA` and under `.config` of `USERPROFILE`.
@@ -250,8 +253,8 @@ Run `rustup show active-toolchain` with `RUSTUP_AUTO_INSTALL=0`, because without
 
 - Success: `preflight-env.sh` prints `pass environment: V variables`, and `preflight.sh` then prints `pass preflight: P paths`, both on stdout, exit 0. V is the number of variables that it read, and P the number of different files that it looked for. Both depend on the computer, so a test asks only for numbers above zero. V = 0 fails. P always counts the files in the root.
 - Failure: every problem on stderr, one line each, exit 1. A script that fails never prints its own pass line, so `pass environment` stands on stdout when only a file or the toolchain is refused. `preflight.sh` stops after a refused variable, because variables decide where it would look next. Never print a value: it can be a password, such as `CARGO_REGISTRY_TOKEN`.
-- Order: variables by name, in byte order. Then the files in the order of the list above, each climb from the bottom upwards. The toolchain comes last.
-- FILE is the path that was looked for: the folder in the form that the climb uses, `/` and the name. The same FILE appears once, also when two climbs find it.
+- Order: variables by name, in byte order. Then the files in the order of the list above, each climb from the bottom upwards. On Windows the climb of the path without links comes before that of the path as given. The toolchain comes last.
+- FILE is the path that was looked for: the folder in the form that the climb uses, on Windows always that of `cygpath -m`, such as `C:/…`, then `/` and the name. The same FILE appears once, also when two climbs find it.
 - Any argument to either script: `preflight: expected no arguments`, exit 2.
 
 | When | Message |
@@ -264,13 +267,14 @@ Run `rustup show active-toolchain` with `RUSTUP_AUTO_INSTALL=0`, because without
 | another reason for the toolchain | `preflight: rustup does not follow rust-toolchain.toml but says: LINE. Restore that file, or remove the override: rustup override unset` |
 | rustup is missing or exits non-zero | `preflight: 'rustup show active-toolchain' failed. Run sh scripts/setup.sh and add the folder that it prints to PATH` |
 | `HOME` is empty, or on Windows `USERPROFILE` | `preflight: NAME is not set, so personal settings cannot be found. Set it to your home folder` |
+| `TMPDIR` is unset or empty on macOS | `preflight: TMPDIR is not set, so the temp folder cannot be found. Set it: export TMPDIR="$(getconf DARWIN_USER_TEMP_DIR)"` |
 | a temp folder that cannot be entered | `preflight: NAME names no folder. Create it or unset NAME` |
 | V is zero | `preflight: cannot read the environment. Check that awk works` |
 | `uname -s` fails or prints nothing | `preflight: cannot tell which system this is. Check that uname works` |
 
 ### Planted violations and controls
 
-The cases are in `tests/shell/gate_test.sh`. Each has its own `HOME`, `TMPDIR`, `CARGO_HOME` and, on Windows, `USERPROFILE`, `APPDATA`, `TMP` and `TEMP`. A fake `rustup` prints a chosen line, except in the real case. Each violation is the only difference to a control that passes, and the test compares the whole message. The cases about variables run both scripts.
+The cases are in `tests/shell/gate_test.sh`. Each has its own `HOME`, `TMPDIR`, `CARGO_HOME` and, on Windows, `USERPROFILE`, `APPDATA`, `TMP` and `TEMP`. A fake `rustup` prints a chosen line, except in the real case. Each violation is the only difference to a control that passes, and the test compares the whole message. The cases about variables run both scripts. Under a fake `uname` of Linux or macOS, here and in the setup suite, a test on Windows gives `CARGO_HOME` and `RUSTUP_HOME` as `/c/…`, because `C:/…` is a full path only on Windows.
 
 | Case | Systems |
 |---|---|
@@ -288,6 +292,7 @@ The cases are in `tests/shell/gate_test.sh`. Each has its own `HOME`, `TMPDIR`, 
 | `preflight_rejects_a_home_that_is_not_a_full_path` (both variables) | all |
 | `preflight_rejects_a_cargo_config` (both file names, each in the root, above the root, in the temp folder, above it and in `CARGO_HOME`, and as a link that leads nowhere) | all. The link: Linux, macOS |
 | `preflight_accepts_a_home_on_a_network_share` (`\\server\share\c` for both variables) | Windows. It is a control and runs `preflight-env.sh` only |
+| `preflight_rejects_macos_without_a_temp_folder` (a fake `uname` that prints `Darwin`, and `TMPDIR` unset and empty) | all |
 | `preflight_rejects_exceptions_for_cargo_deny` (four names, in the root and above it) | all |
 | `preflight_climbs_the_windows_path_of_the_temp_folder` (the config file is above the folder that Git Bash shows as `/tmp`) | Windows |
 | `preflight_climbs_the_path_behind_a_link` (the temp folder is a link, and the file is above its target) | Linux, macOS |
@@ -299,7 +304,7 @@ The cases are in `tests/shell/gate_test.sh`. Each has its own `HOME`, `TMPDIR`, 
 | `preflight_reports_every_variable_in_order_and_no_value` (two variables with a marker as value, and a file that is not reported) | all |
 | `preflight_reports_every_file_once_and_in_order` (two files, one of them on both climbs, and a wrong toolchain) | all |
 | `recipes_that_start_cargo_stop_after_a_failed_preflight` (the real justfile with fake scripts and a fake `cargo` that record each call. Every recipe except `tla`, `no-skips` and the private ones) | all |
-| Control: `preflight_passes_in_a_clean_environment` with `CARGO_HOME`, `RUSTUP_HOME`, `CARGO_NET_OFFLINE=true` and `RUSTUP_AUTO_INSTALL=0`, both pass lines with numbers above zero | all |
+| Control: `preflight_passes_in_a_clean_environment` with `CARGO_HOME`, `RUSTUP_HOME`, `CARGO_NET_OFFLINE=true`, `CARGO_BUILD_JOBS=2` and `RUSTUP_AUTO_INSTALL=0`, both pass lines with numbers above zero | all |
 | Control: `preflight_ignores_names_inside_a_value` (a line break and `RUSTFLAGS=x` in another variable) | all |
 | Control: `preflight_ignores_names_that_only_contain_a_refused_one` (`MY_CARGO_X`, `RUNNER_OS`, `RUSTICL_ENABLE`, `SYSROOT_X`) | all |
 | Control: `preflight_passes_with_the_variables_of_ci` (it runs the real `scripts/ci-env.sh` with its own `GITHUB_ENV` and passes on every line that it wrote) | all |
@@ -309,7 +314,6 @@ The cases are in `tests/shell/gate_test.sh`. Each has its own `HOME`, `TMPDIR`, 
 
 - `justfile:49`: `gate` starts Cargo without a preflight.
 - `scripts/setup.sh:160-166` and `:210-234`: [setup](setup.spec.md#what-setup-does-in-this-order) uses the shared files instead.
-- `docs/shell.md:55` says that the gate does not yet reject inherited tool options. `docs/grill/judge-bootstrap.md:7` and `:32` still speak of checks in Rust.
 - No script, recipe or workflow step sets a variable that the preflight refuses before it calls `just`.
 
 ### Limits
@@ -330,7 +334,7 @@ The cases are in `tests/shell/gate_test.sh`. Each has its own `HOME`, `TMPDIR`, 
 - Cases, on all systems: `preflight_rejects_just_variables_because_they_can_skip_every_check` (the three names, and `Just_Dry_Run`), `hooks_refuse_just_variables_before_just_starts` (both hooks, and a fake `just` that records no call), and the control `hooks_start_just_in_a_clean_environment`.
 - The [hooks contract](../proof/proofs.spec.md#hookssh-round-58-q4b-no-lefthook) then says that both hooks run `sh scripts/preflight-env.sh` before `just`.
 - It is a slice of its own, about 5 production lines, after slice 5.
-- Limit: `JUST_DRY_RUN=true just check` typed by hand still exits 0. If this section goes, this sentence moves to [Limits](#limits-1).
+- Limit: `JUST_DRY_RUN=true just check` typed by hand still exits 0. If this section goes, this sentence moves to [Limits](#limits-1), and the link in `docs/shell.md` points there.
 
 ## Test conventions
 
