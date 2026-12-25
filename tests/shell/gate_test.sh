@@ -1066,7 +1066,7 @@ clear_refused_variables() {
 		for (key in ENVIRON) {
 			upper = toupper(key)
 			if (key ~ /^[A-Za-z_][A-Za-z0-9_]*$/ && key != "CARGO_HOME" && key != "RUSTUP_HOME" &&
-				upper ~ /^(CARGO|RUST_|RUSTC|RUSTDOC|RUSTFLAGS|RUSTFMT|RUSTUP|CLIPPY|NEXTEST|PROPTEST|KANI|SHELLCHECK_OPTS$|SYSROOT$)/)
+				upper ~ /^(CARGO|RUST_|RUSTC|RUSTDOC|RUSTFLAGS|RUSTFMT|RUSTUP|CLIPPY|NEXTEST|PROPTEST|KANI|JUST|SHELLCHECK_OPTS$|SYSROOT$)/)
 				print key
 		}
 	}') || fail 'cannot list the inherited variables'
@@ -1806,6 +1806,109 @@ RUST
 	variable_hides_no_fault nextest NEXTEST_RETRIES 1 fails_first
 }
 
+preflight_rejects_just_variables_because_they_can_skip_every_check() {
+	preflight_fixture
+	assert_both_pass 'without the variables'
+	for variable in JUST_DRY_RUN JUST_NO_DEPS JUST_JUSTFILE Just_Dry_Run; do
+		message=$(unset_message "$variable")
+		export "$variable=true"
+		assert_both_refuse "$message"
+		unset "$variable"
+	done
+}
+
+hook_project() {
+	clear_refused_variables
+	forwarded_scripts scripts/preflight-env.sh
+	export GIT_AUTHOR_NAME=fixture GIT_AUTHOR_EMAIL=fixture@example.invalid
+	export GIT_COMMITTER_NAME=fixture GIT_COMMITTER_EMAIL=fixture@example.invalid
+	export record="$case_dir/calls" remote="$case_dir/remote.git"
+	: >"$record" || fail 'cannot clear the calls'
+	git init -q --template= --bare "$remote" || fail 'cannot create the remote'
+	git commit -q --allow-empty -m 'Start' || fail 'cannot create the first commit'
+	git config --local core.hooksPath "$repo/.githooks" || fail 'cannot select the hooks'
+	start=$(git rev-parse HEAD) || fail 'cannot read the first commit'
+}
+
+start_hook() {
+	status=0
+	case $1 in
+	pre-commit) git commit -q --allow-empty -m 'Next' -m 'Why: the fixture needs a commit.' ;;
+	*) git push -q "$remote" HEAD:refs/heads/pushed ;;
+	esac >"$case_dir/stdout" 2>"$case_dir/stderr" || status=$?
+	head=$(git rev-parse HEAD) || fail 'cannot read the last commit'
+	pushed=$(git -C "$remote" for-each-ref) || fail 'cannot read the remote'
+	moved=no
+	if [ "$head" != "$start" ] || [ -n "$pushed" ]; then
+		moved=yes
+	fi
+}
+
+assert_hook_refuses() {
+	start_hook "$1"
+	[ "$status" -ne 0 ] || fail "$1 succeeded with $2"
+	[ "$moved" = no ] || fail "$1 failed with $2, but the commit or the push went through"
+	message=$(unset_message "${2%%=*}")
+	grep -Fx -e "$message" "$case_dir/stderr" >/dev/null || fail "$1 does not refuse $2 by name"
+}
+
+fake_just() {
+	mkdir "$case_dir/bin" || fail 'cannot create the fake tool directory'
+	cat >"$case_dir/bin/just" <<'FAKE' || fail 'cannot write the fake just'
+#!/bin/sh
+printf 'just %s\n' "$*" >>"$record"
+FAKE
+	chmod +x "$case_dir/bin/just" || fail 'cannot make the fake just executable'
+	export PATH="$case_dir/bin:$PATH"
+}
+
+hooks_refuse_just_variables_before_just_starts() {
+	hook_project
+	fake_just
+	for hook in pre-commit pre-push; do
+		for assignment in JUST_DRY_RUN=true JUST_NO_DEPS=true JUST_JUSTFILE=other Just_Dry_Run=true; do
+			export "${assignment?}"
+			assert_hook_refuses "$hook" "$assignment"
+			unset "${assignment%%=*}"
+			[ ! -s "$record" ] || fail "$hook started just under $assignment"
+		done
+	done
+}
+
+hooks_start_just_in_a_clean_environment() {
+	hook_project
+	fake_just
+	start_hook pre-commit
+	[ "$status" -eq 0 ] || fail "the commit failed with exit $status"
+	start_hook pre-push
+	[ "$status" -eq 0 ] || fail "the push failed with exit $status"
+	[ -n "$pushed" ] || fail 'the push did not reach the remote'
+	printf 'just lint\njust check\n' >"$case_dir/expected.args" || fail 'cannot write the expected calls'
+	same_or_show "$case_dir/expected.args" "$record" 'the hooks started something else'
+}
+
+just_variables_do_not_let_unchecked_work_through() {
+	hook_project
+	checkout_justfile=$(native "$repo/justfile")
+	printf "import '%s'\n" "$checkout_justfile" >justfile || fail 'cannot write the justfile'
+	printf ':\n' >scripts/preflight.sh || fail 'cannot write the fake preflight'
+	printf "printf 'planted failure of %%s\\\\n' \"\$1\" >&2\nexit 1\n" >scripts/gate.sh || fail 'cannot write the failing gate'
+	printf 'lint:\n\ncheck:\n' >"$case_dir/other.just" || fail 'cannot write the other justfile'
+	other=$(native "$case_dir/other.just")
+	for hook in pre-commit pre-push; do
+		start_hook "$hook"
+		[ "$status" -ne 0 ] || fail "$hook accepted a failing check"
+		grep -F 'planted failure of ' "$case_dir/stderr" >/dev/null || fail "$hook failed before the planted failure"
+	done
+	for hook in pre-push pre-commit; do
+		for assignment in JUST_NO_DEPS=true JUST_DRY_RUN=true "JUST_JUSTFILE=$other"; do
+			export "${assignment?}"
+			assert_hook_refuses "$hook" "$assignment"
+			unset "${assignment%%=*}"
+		done
+	done
+}
+
 run_case() {
 	name=$1
 	tool=${2:-}
@@ -1937,6 +2040,11 @@ run_case recipes_that_start_cargo_stop_after_a_failed_preflight just
 run_case rustfmt_variable_does_not_pass_bad_formatting just
 run_case rustflags_do_not_pass_a_lint_finding just
 run_case nextest_retries_do_not_pass_a_test_that_fails_first just
+
+run_case preflight_rejects_just_variables_because_they_can_skip_every_check
+run_case hooks_refuse_just_variables_before_just_starts
+run_case hooks_start_just_in_a_clean_environment
+run_case just_variables_do_not_let_unchecked_work_through just
 
 printf 'Summary: %s passed, %s failed, %s skipped\n' "$passed" "$failed" "$skipped"
 [ "$failed" -eq 0 ]
