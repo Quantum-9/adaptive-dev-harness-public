@@ -5,6 +5,7 @@ use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::mpsc;
@@ -120,6 +121,7 @@ impl Order {
         Command::new(&self.program)
             .args(&self.arguments)
             .env_remove("PWD")
+            .process_group(0)
             .stdin(Stdio::null())
             .stderr(errors)
             .spawn()
