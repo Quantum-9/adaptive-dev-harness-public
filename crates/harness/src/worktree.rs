@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -22,13 +23,29 @@ struct Git<'a> {
     hooks: PathBuf,
 }
 
+#[derive(Clone, Copy)]
+struct Place<'a> {
+    tree: &'a Path,
+    folder: Option<&'a Path>,
+}
+
+impl<'a, P: AsRef<Path> + ?Sized> From<&'a P> for Place<'a> {
+    fn from(tree: &'a P) -> Self {
+        Self {
+            tree: tree.as_ref(),
+            folder: None,
+        }
+    }
+}
+
 impl Git<'_> {
-    fn run(&self, directory: &Path, arguments: &[&OsStr]) -> io::Result<Vec<u8>> {
+    fn run<'a>(&self, place: impl Into<Place<'a>>, arguments: &[&OsStr]) -> io::Result<Vec<u8>> {
+        let place = place.into();
         let mut command = Command::new(self.executable);
         let mut hooks = OsString::from("core.hooksPath=");
         hooks.push(&self.hooks);
         command
-            .current_dir(directory)
+            .current_dir(place.tree)
             .env_clear()
             .env("HOME", self.home)
             .env("USERPROFILE", self.home)
@@ -52,7 +69,12 @@ impl Git<'_> {
                 "core.untrackedCache=false",
                 "-c",
                 "core.attributesFile=",
-            ])
+            ]);
+        if let Some(folder) = place.folder {
+            command.arg("--git-dir").arg(folder);
+            command.arg("--work-tree").arg(place.tree);
+        }
+        command
             .args(arguments)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -66,9 +88,9 @@ impl Git<'_> {
         Ok(output)
     }
 
-    fn text(&self, directory: &Path, arguments: &[&str]) -> io::Result<String> {
+    fn text<'a>(&self, place: impl Into<Place<'a>>, arguments: &[&str]) -> io::Result<String> {
         let arguments = arguments.iter().map(OsStr::new).collect::<Vec<_>>();
-        let bytes = self.run(directory, &arguments)?;
+        let bytes = self.run(place, &arguments)?;
         let mut text = String::from_utf8(bytes).map_err(io::Error::other)?;
         if !text.ends_with('\n') {
             return Err(invalid("Git returned no complete line"));
@@ -83,8 +105,8 @@ impl Git<'_> {
         Ok(text)
     }
 
-    fn revision(&self, directory: &Path) -> io::Result<String> {
-        let revision = self.text(directory, &["rev-parse", "--verify", "HEAD^{commit}"])?;
+    fn revision<'a>(&self, place: impl Into<Place<'a>>) -> io::Result<String> {
+        let revision = self.text(place, &["rev-parse", "--verify", "HEAD^{commit}"])?;
         if !matches!(revision.len(), 40 | 64) || !revision.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(invalid("Git returned an invalid commit identity"));
         }
@@ -105,16 +127,17 @@ impl Git<'_> {
         Ok(())
     }
 
-    fn clean(&self, directory: &Path) -> io::Result<()> {
+    fn clean<'a>(&self, place: impl Into<Place<'a>>) -> io::Result<()> {
+        let place = place.into();
         let attributes = [
             "rev-parse",
             "--path-format=absolute",
             "--git-path",
             "info/attributes",
         ];
-        absent(Path::new(&self.text(directory, &attributes)?))?;
+        absent(Path::new(&self.text(place, &attributes)?))?;
         let output = self.run(
-            directory,
+            place,
             &[
                 OsStr::new("status"),
                 OsStr::new("--porcelain=v1"),
@@ -215,15 +238,16 @@ pub(crate) fn prepare(
             "worktree preparation changed the seed or returned the wrong revision",
         ));
     }
-    let capture = option_env!("ADH_M0_BUILD_CANDIDATE_FILE")
-        .map(|witness| Capture::seal(&client, &path, &seed, &home, witness))
-        .transpose()?;
+    let capture = match option_env!("ADH_M0_BUILD_CANDIDATE_FILE") {
+        Some(witness) => Capture::seal(&client, &path, &seed, &home, witness),
+        None => Capture::read(&client, &path),
+    }?;
     Ok(Worktree {
         lifecycle: lifecycle.clone(),
         path,
         base_revision: revision.clone(),
         revision,
-        capture,
+        capture: Some(capture),
         witness: None,
     })
 }
@@ -373,16 +397,21 @@ pub(crate) fn verify_frozen(
         temp,
         hooks: home.join("hooks"),
     };
-    if client.revision(&target.path)? != target.revision {
-        return Err(invalid("offline Judge reference revision changed"));
+    let sealed = target.sealed(&client)?;
+    for (path, expected) in &sealed.heads {
+        if !same_file(path, expected)? {
+            return Err(invalid("HEAD of the graded folder changed"));
+        }
     }
-    client.clean(&target.path)?;
-    if let Some((path, expected)) = &target.witness
-        && ordinary_bytes(&target.path.join(path))? != *expected
-    {
-        return Err(invalid("replayed witness bytes changed"));
-    }
-    Ok(())
+    let own = new_private_directory(&home.join("sealed"))?;
+    let verdict = sealed.compare(&client, target, &own);
+    drop(fs::remove_dir_all(&own));
+    verdict
+}
+
+fn same_file(path: &Path, expected: &[u8]) -> io::Result<bool> {
+    let length = u64::try_from(expected.len()).map_err(io::Error::other)?;
+    Ok(fs::symlink_metadata(path)?.len() == length && ordinary_bytes(path)? == expected)
 }
 
 const GREEN_WITNESS: &[u8] = b"\nconst _ADH_WORKTREE_WITNESS: bool = true;\n";
@@ -390,7 +419,7 @@ const RED_WITNESS: &[u8] = b"\nconst _ADH_WORKTREE_WITNESS:bool=true;\n";
 const MAX_FIXTURE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_FIXTURE_ENTRIES: usize = 16_384;
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum Entry {
     Directory(u32),
     File(u32, Vec<u8>),
@@ -398,7 +427,11 @@ enum Entry {
 
 type Inventory = BTreeMap<PathBuf, Entry>;
 
+#[derive(Clone, Default)]
 struct Capture {
+    folder: PathBuf,
+    files: Inventory,
+    heads: Vec<(PathBuf, Vec<u8>)>,
     seed: PathBuf,
     witness: &'static str,
     seed_files: Inventory,
@@ -406,7 +439,78 @@ struct Capture {
     worktree_files: Inventory,
 }
 
+impl Worktree {
+    fn sealed(&self, git: &Git<'_>) -> io::Result<Cow<'_, Capture>> {
+        match &self.capture {
+            Some(capture) => Ok(Cow::Borrowed(capture)),
+            None => Capture::read(git, &self.path).map(Cow::Owned),
+        }
+    }
+}
+
 impl Capture {
+    fn read(git: &Git<'_>, path: &Path) -> io::Result<Self> {
+        let named = |argument| {
+            let folder = git.text(path, &["rev-parse", "--path-format=absolute", argument])?;
+            ordinary_directory(Path::new(&folder))
+        };
+        let folder = named("--absolute-git-dir")?;
+        let common = named("--git-common-dir")?;
+        let mut heads = vec![folder.join("HEAD")];
+        let link = path.join(".git");
+        if fs::symlink_metadata(&link)?.is_file() {
+            heads.push(link);
+        }
+        Ok(Self {
+            files: inventory(&common)?,
+            heads: heads
+                .into_iter()
+                .map(|head| ordinary_bytes(&head).map(|bytes| (head, bytes)))
+                .collect::<io::Result<_>>()?,
+            folder: folder
+                .strip_prefix(&common)
+                .map_err(io::Error::other)?
+                .to_path_buf(),
+            ..Self::default()
+        })
+    }
+
+    fn compare(&self, git: &Git<'_>, target: &Worktree, own: &Path) -> io::Result<()> {
+        let folder = self.write(&own.join("git"))?;
+        let new_home = new_private_directory(&own.join("home"))?;
+        let client = Git {
+            home: &new_home,
+            hooks: new_home.join("hooks"),
+            ..*git
+        };
+        let place = Place {
+            tree: &target.path,
+            folder: Some(&folder),
+        };
+        if client.revision(place)? != target.revision {
+            return Err(invalid("offline Judge reference revision changed"));
+        }
+        client.clean(place)?;
+        if let Some((path, expected)) = &target.witness
+            && !same_file(&target.path.join(path), expected)?
+        {
+            return Err(invalid("replayed witness bytes changed"));
+        }
+        Ok(())
+    }
+
+    fn write(&self, destination: &Path) -> io::Result<PathBuf> {
+        for (name, entry) in &self.files {
+            write_entry(&destination.join(name), entry)?;
+        }
+        let folder = destination.join(&self.folder);
+        fs::File::options()
+            .write(true)
+            .open(folder.join("index"))?
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1))?;
+        Ok(folder)
+    }
+
     fn seal(
         git: &Git<'_>,
         path: &Path,
@@ -456,6 +560,7 @@ impl Capture {
             seed_files: inventory(seed)?,
             home_files: inventory(home)?,
             worktree_files: inventory(path)?,
+            ..Self::read(git, path)?
         })
     }
 
@@ -582,12 +687,13 @@ pub(crate) fn replay_candidate(
     }
     fs::write(&file, &bytes)?;
     let revision = commit_witness(&client, &path, capture.witness, base_revision, &bytes)?;
+    let sealed = Capture::read(&client, &path)?;
     Ok(Worktree {
         lifecycle: source.lifecycle.clone(),
         path,
         revision,
         base_revision: base_revision.clone(),
-        capture: None,
+        capture: Some(sealed),
         witness: Some((PathBuf::from(capture.witness), bytes)),
     })
 }
@@ -623,28 +729,21 @@ pub(crate) fn judge_folder(source: &Worktree, git: &Path) -> io::Result<JudgeFol
         temp: &temp,
         hooks: home.join("hooks"),
     };
-    let bundle = folder.join("commit.bundle");
-    let mut create = ["bundle", "create", "--quiet"].map(OsStr::new).to_vec();
-    create.extend([bundle.as_os_str(), OsStr::new("HEAD")]);
-    client.run(&source.path, &create)?;
-    let path = new_repository(&client, &source.path, &folder.join("work"))?;
-    let unbundle = [
-        OsStr::new("bundle"),
-        OsStr::new("unbundle"),
-        bundle.as_os_str(),
-    ];
-    client.run(&path, &unbundle)?;
+    let sealed = source.sealed(&client)?;
+    let path = new_repository(&client, &source.revision, &folder.join("work"))?;
+    copy_sealed_objects(&sealed.files, &path.join(".git").join("objects"))?;
     let checkout = ["checkout", "--detach", &source.revision];
     client.run(&path, &checkout.map(OsStr::new))?;
     if checkout_files(&source.path)? != checkout_files(&path)? {
         return Err(invalid("graded folder differs from its commit"));
     }
+    let capture = Capture::read(&client, &path)?;
     let copy = Worktree {
         lifecycle: source.lifecycle.clone(),
         path,
         revision: source.revision.clone(),
         base_revision: source.base_revision.clone(),
-        capture: None,
+        capture: Some(capture),
         witness: source.witness.clone(),
     };
     verify_frozen(&copy, git, &home, &temp)?;
@@ -674,34 +773,31 @@ fn independent_checkout(
     destination: &Path,
     base_revision: &str,
 ) -> io::Result<PathBuf> {
-    let path = new_repository(git, &capture.seed, destination)?;
+    let path = new_repository(git, base_revision, destination)?;
     let common = ordinary_directory(&path.join(".git"))?;
-    copy_sealed_objects(&capture.seed_files, &common.join("objects"))?;
+    copy_sealed_objects(&capture.files, &common.join("objects"))?;
     let args = ["checkout", "--detach", base_revision];
     git.run(&path, &args.map(OsStr::new))?;
     verify_seed(git, &path, &common)?;
     Ok(path)
 }
 
-fn new_repository(git: &Git<'_>, source: &Path, destination: &Path) -> io::Result<PathBuf> {
-    let format = git.text(source, &["rev-parse", "--show-object-format"])?;
-    if !matches!(format.as_str(), "sha1" | "sha256") {
-        return Err(invalid("unknown private Git object format"));
-    }
-    let format = format!("--object-format={format}");
+fn new_repository(git: &Git<'_>, revision: &str, destination: &Path) -> io::Result<PathBuf> {
+    let format = match revision.len() {
+        40 => "--object-format=sha1",
+        64 => "--object-format=sha256",
+        _ => return Err(invalid("unknown private Git object format")),
+    };
     fs::create_dir(destination)?;
     let path = ordinary_directory(destination)?;
-    let args = ["init", "--quiet", "--template=", &format];
+    let args = ["init", "--quiet", "--template=", format];
     git.run(&path, &args.map(OsStr::new))?;
     Ok(path)
 }
 
 fn copy_sealed_objects(sealed: &Inventory, objects: &Path) -> io::Result<()> {
-    use std::io::Write as _;
-
-    let prefix = Path::new(".git").join("objects");
     for (name, entry) in sealed {
-        let Ok(relative) = name.strip_prefix(&prefix) else {
+        let Ok(relative) = name.strip_prefix("objects") else {
             continue;
         };
         let Some(component) = relative.iter().next().and_then(OsStr::to_str) else {
@@ -712,17 +808,21 @@ fn copy_sealed_objects(sealed: &Inventory, objects: &Path) -> io::Result<()> {
         {
             continue;
         }
-        let destination = objects.join(relative);
-        match entry {
-            Entry::Directory(_) => fs::create_dir_all(destination)?,
-            Entry::File(_, bytes) => fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(destination)?
-                .write_all(bytes)?,
-        }
+        write_entry(&objects.join(relative), entry)?;
     }
     Ok(())
+}
+
+fn write_entry(destination: &Path, entry: &Entry) -> io::Result<()> {
+    use std::io::Write as _;
+    match entry {
+        Entry::Directory(_) => fs::create_dir_all(destination),
+        Entry::File(_, bytes) => fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(destination)?
+            .write_all(bytes),
+    }
 }
 
 fn commit_witness(
