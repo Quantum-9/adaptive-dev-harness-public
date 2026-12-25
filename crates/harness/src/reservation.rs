@@ -24,31 +24,53 @@ impl Reservation {
     pub(super) fn acquire(engine: &Path, git: &Path, run: &Lifecycle) -> io::Result<(Self, bool)> {
         let boundary = crate::native_boundary::NativeBoundary::verify(engine, git)?;
         let id = option_env!("ADH_M0_BUILD_NATIVE_EPOCH").ok_or(io::ErrorKind::InvalidInput)?;
-        let mut slot = crate::native_epoch::NativeEpoch::open(&boundary.root, id)?;
-        let fresh = slot.spend_if(|| run.remaining().map(drop))?;
-        Ok((
-            Self {
-                epoch: id.to_owned(),
-                db: boundary.root.join("attempts.sqlite3"),
-                slot,
-                boundary,
-            },
-            fresh,
-        ))
+        let mut pinned = crate::native_epoch::NativeEpoch::open(&boundary.root, id)?;
+        if pinned.fresh()? {
+            run.remaining()?;
+        }
+        drop(pinned);
+        let (mut reservation, fresh) = Self::open(&boundary.root)?;
+        if reservation.epoch != id {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        reservation.boundary = boundary;
+        Ok((reservation, fresh))
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn open(folder: &Path) -> io::Result<(Self, bool)> {
+        let (mut slot, epoch) = crate::native_epoch::NativeEpoch::place(folder)?;
+        let fresh = slot.spend_if(|| Ok(()))?;
+        let reservation = Self {
+            epoch,
+            db: folder.join("attempts.sqlite3"),
+            slot,
+            boundary: crate::native_boundary::NativeBoundary::unpinned(folder),
+        };
+        Ok((reservation, fresh))
     }
 
     #[cfg(target_os = "linux")]
     pub(super) fn acquire(engine: &Path, _git: &Path, run: &Lifecycle) -> io::Result<(Self, bool)> {
+        let root = validate_boundary(engine)?;
+        if !root.join("attempt.reserved").try_exists()? {
+            run.remaining()?;
+        }
+        let reservation = Self::open(root)?;
+        if validate_boundary(engine)? != root {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(reservation)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn open(root: &Path) -> io::Result<(Self, bool)> {
         use std::io::{Read, Write};
         use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-        let root = validate_boundary(engine)?;
         let directory = File::open(root)?;
         directory.try_lock().map_err(io::Error::other)?;
         let info = directory.metadata()?;
         let path = root.join("attempt.reserved");
-        if !path.try_exists()? {
-            run.remaining()?;
-        }
         let fresh = match OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -74,7 +96,6 @@ impl Reservation {
             || &bytes != b"offline-m0\n"
             || now.dev() != info.dev()
             || now.ino() != info.ino()
-            || validate_boundary(engine)? != root
         {
             return Err(io::ErrorKind::InvalidData.into());
         }

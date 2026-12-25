@@ -1,13 +1,10 @@
+use crate::containment::{Ending, Request, Run};
+use crate::fixture_stream::{FixtureStream, monitor};
 use crate::lifecycle::Lifecycle;
-#[cfg(target_os = "linux")]
-use crate::linux_launch::run_policy;
-#[cfg(windows)]
-use crate::native_launch::run_policy;
 use crate::reservation::Reservation;
 use crate::storage::{Claim, Store};
 use crate::supervisor::Decision;
 use crate::worktree;
-use harness_os::Outcome;
 use std::ffi::OsStr;
 use std::io;
 use std::path::Path;
@@ -24,6 +21,8 @@ pub(super) fn execute(task: &OsStr, lifecycle: &Lifecycle) -> io::Result<bool> {
     };
     let engine = Path::new(engine_pin);
     let git = Path::new(git_pin);
+    #[cfg(target_os = "linux")]
+    preflight(engine, lifecycle)?;
     let (reservation, fresh) = Reservation::acquire(engine, git, lifecycle)?;
     if !fresh {
         reservation.recover(crate::storage::HoldReason::Indeterminate)?;
@@ -46,13 +45,13 @@ pub(super) fn execute(task: &OsStr, lifecycle: &Lifecycle) -> io::Result<bool> {
     #[cfg(windows)]
     let _engine = reservation.boundary.confirm_engine(engine)?;
     lifecycle.remaining()?;
-    match run_policy(engine, task, &target.path, &home, &temp, lifecycle)? {
-        Outcome::Exited(0) => (),
-        Outcome::Exited(code) => {
+    match run_engine(engine, task, root, &reservation, lifecycle)? {
+        Ending::Exited(0) => (),
+        Ending::Exited(code) => {
             return lifecycle
                 .record_failure(Decision::EngineExit(code), || store.finish(ATTEMPT, false));
         }
-        Outcome::TimedOut => return Err(invalid("Engine end is unconfirmed")),
+        Ending::Killed(_) | Ending::Stopped => return Err(invalid("Engine end is unconfirmed")),
     }
     let replay;
     let grading_target = if option_env!("ADH_M0_BUILD_CANDIDATE_FILE").is_some() {
@@ -71,6 +70,39 @@ pub(super) fn execute(task: &OsStr, lifecycle: &Lifecycle) -> io::Result<bool> {
     lifecycle.remaining()?;
     let revision = &grading_target.revision;
     publish(&mut store, &reservation.epoch, revision, lifecycle)
+}
+
+#[cfg(target_os = "linux")]
+fn preflight(engine: &Path, lifecycle: &Lifecycle) -> io::Result<()> {
+    let root = engine
+        .ancestors()
+        .nth(2)
+        .ok_or(io::ErrorKind::InvalidInput)?;
+    if root.join("attempt.reserved").symlink_metadata().is_ok() {
+        return Ok(());
+    }
+    crate::sandbox::preflight(Path::new(crate::sandbox::BWRAP), lifecycle.wall())
+}
+
+fn run_engine(
+    engine: &Path,
+    task: &OsStr,
+    root: &Path,
+    reservation: &Arc<Reservation>,
+    lifecycle: &Lifecycle,
+) -> io::Result<Ending> {
+    let stream = FixtureStream::create(&root.join("engine.events"), lifecycle)?;
+    let stop = root.join("engine.stop");
+    let request = Request {
+        program: engine,
+        arguments: &[task.to_owned()],
+        folder: root,
+        stop: &stop,
+    };
+    let run = lifecycle.launch(None, |limit| {
+        Run::start(&request, Arc::clone(reservation), limit)
+    })?;
+    monitor(stream, run, lifecycle)
 }
 
 fn publish(

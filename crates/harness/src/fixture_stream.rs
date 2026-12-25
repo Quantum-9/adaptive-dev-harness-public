@@ -1,7 +1,10 @@
 use super::timeout_policy::{Budget, Event};
+use crate::containment::{Ending, Run};
+use crate::supervisor::Contained;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const MAX_STREAM_BYTES: usize = 1_048_576;
@@ -94,35 +97,28 @@ fn invalid(message: &str) -> io::Error {
 
 pub(super) fn monitor(
     mut stream: FixtureStream,
-    child: std::sync::Arc<crate::supervisor::Process>,
+    run: Arc<Run>,
     lifecycle: &crate::lifecycle::Lifecycle,
-) -> io::Result<harness_os::Outcome> {
+) -> io::Result<Ending> {
     loop {
-        #[cfg(windows)]
-        let quiet = child.active()? == 0;
-        #[cfg(target_os = "linux")]
-        let quiet = child.exited()? && !crate::linux_launch::live_group(child.group_id()?)?;
+        let ended = run.ended()?;
         let before = stream.seen;
         lifecycle.engine_done()?;
         for event in stream.sample()? {
             stream.budget.event(event, stream.looked)?;
         }
         lifecycle.engine_limit(stream.clock, &stream.budget)?;
-        if quiet {
+        if let Some(ending) = ended {
             if stream.seen != before {
                 continue;
             }
-            let process = lifecycle.quiet(child)?;
+            Arc::new(lifecycle.quiet(run)?).release()?;
             lifecycle.engine_done()?;
-            #[cfg(windows)]
-            let outcome = process.wait(Duration::from_millis(1))?;
-            #[cfg(target_os = "linux")]
-            let outcome = crate::linux_launch::exit(process)?;
             let unfinished = !stream.frame.is_empty() || !stream.budget.idle();
-            if unfinished && outcome == harness_os::Outcome::Exited(0) {
+            if unfinished && ending == Ending::Exited(0) {
                 return Err(invalid("incomplete inert command transcript"));
             }
-            return Ok(outcome);
+            return Ok(ending);
         }
         std::thread::sleep(Duration::from_millis(10));
     }

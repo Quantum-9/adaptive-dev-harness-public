@@ -1,5 +1,5 @@
+use crate::containment::Ending;
 use crate::native_boundary::plain_path;
-use harness_os::Outcome;
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::windows::ffi::OsStrExt;
@@ -18,15 +18,6 @@ fn wide_z(value: &OsStr) -> io::Result<Vec<u16>> {
     }
     words.push(0);
     Ok(words)
-}
-
-fn command_line(executable: &OsStr, argument: &OsStr) -> io::Result<Vec<u16>> {
-    let mut line = Vec::new();
-    quote(executable, &mut line)?;
-    line.push(u16::from(b' '));
-    quote(argument, &mut line)?;
-    line.push(0);
-    Ok(line)
 }
 
 fn quote(value: &OsStr, output: &mut Vec<u16>) -> io::Result<()> {
@@ -86,36 +77,34 @@ fn private_environment(home: &Path, temp: &Path) -> io::Result<Vec<u16>> {
     Ok(block)
 }
 
-pub(super) fn run_policy(
+pub(super) fn start(
     executable: &Path,
-    task: &OsStr,
+    arguments: &[OsString],
     cwd: &Path,
-    home: &Path,
-    temp: &Path,
-    lifecycle: &crate::lifecycle::Lifecycle,
-) -> io::Result<Outcome> {
-    use crate::fixture_stream::FixtureStream;
-    let root = home
-        .parent()
-        .ok_or_else(|| io::Error::other("missing native fixture root"))?;
-    let stream = FixtureStream::create(&root.join("engine.events"), lifecycle)?;
-    let executable_z = wide_z(executable.as_os_str())?;
-    let cwd = plain_path(cwd)?;
-    let cwd_z = wide_z(cwd.as_os_str())?;
-    let mut arguments = command_line(executable.as_os_str(), task)?;
+    [home, temp]: [&Path; 2],
+    output: Option<OwnedHandle>,
+    epoch: &std::fs::File,
+    permit: impl FnOnce() -> io::Result<()>,
+) -> io::Result<harness_os::WindowsJob> {
+    let mut line = Vec::new();
+    quote(executable.as_os_str(), &mut line)?;
+    for argument in arguments {
+        line.push(u16::from(b' '));
+        quote(argument, &mut line)?;
+    }
+    line.push(0);
+    let executable = wide_z(executable.as_os_str())?;
+    let cwd = wide_z(plain_path(cwd)?.as_os_str())?;
     let environment = private_environment(home, temp)?;
-    let job = lifecycle.launch(Some(root.join("engine.stop")), |_| {
-        harness_os::start_windows_wide(
-            &executable_z,
-            &mut arguments,
-            &cwd_z,
-            &environment,
-            None,
-            lifecycle.epoch_file()?,
-            || lifecycle.remaining().map(drop),
-        )
-    })?;
-    crate::fixture_stream::monitor(stream, job, lifecycle)
+    harness_os::start_windows_wide(
+        &executable,
+        &mut line,
+        &cwd,
+        &environment,
+        output,
+        epoch,
+        permit,
+    )
 }
 
 pub(super) fn run_judge_process(
@@ -126,29 +115,18 @@ pub(super) fn run_judge_process(
     temp: &Path,
     output: Option<OwnedHandle>,
     stage: &crate::lifecycle::Stage<'_>,
-) -> io::Result<u32> {
-    let mut line = Vec::new();
-    quote(executable.as_os_str(), &mut line)?;
-    for argument in arguments {
-        line.push(u16::from(b' '));
-        quote(argument, &mut line)?;
-    }
-    line.push(0);
-    let executable = wide_z(executable.as_os_str())?;
-    let cwd = plain_path(cwd)?;
-    let cwd = wide_z(cwd.as_os_str())?;
-    let environment = private_environment(home, temp)?;
+) -> io::Result<Ending> {
     let marker = temp.join("judge.stop");
     if marker.symlink_metadata().is_ok() {
         return Err(io::Error::other("Judge stop path is already occupied"));
     }
     stage.check()?;
     let job = stage.run.launch(Some(marker), |_| {
-        harness_os::start_windows_wide(
-            &executable,
-            &mut line,
-            &cwd,
-            &environment,
+        start(
+            executable,
+            arguments,
+            cwd,
+            [home, temp],
             output,
             stage.run.epoch_file()?,
             || stage.check(),
@@ -160,15 +138,12 @@ pub(super) fn run_judge_process(
 fn wait(
     job: std::sync::Arc<harness_os::WindowsJob>,
     stage: &crate::lifecycle::Stage<'_>,
-) -> io::Result<u32> {
+) -> io::Result<Ending> {
     while job.active()? != 0 {
         stage.check()?;
         thread::sleep(Duration::from_millis(5));
     }
-    match stage.run.quiet(job)?.wait(Duration::from_millis(1))? {
-        Outcome::Exited(code) => Ok(code),
-        Outcome::TimedOut => Err(io::Error::other("quiet job had no terminal receipt")),
-    }
+    Ending::of(&stage.run.quiet(job)?)
 }
 
 pub(super) fn git(
@@ -213,7 +188,7 @@ pub(super) fn git(
         )
     })?;
     let bytes = crate::worktree::drain(reader)?;
-    if wait(child, stage)? != 0 {
+    if wait(child, stage)? != Ending::Exited(0) {
         return Err(io::Error::other("private Git command refused"));
     }
     Ok(bytes)

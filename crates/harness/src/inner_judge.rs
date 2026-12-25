@@ -1,10 +1,10 @@
+use crate::containment::Ending;
 use crate::worktree::{self, Worktree};
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
-use std::process::ExitStatus;
 use std::time::Duration;
 
 #[cfg(any(windows, target_os = "linux"))]
@@ -59,20 +59,21 @@ pub(super) fn accepts(
     verdict(status, &mut output)
 }
 
-fn verdict(status: ExitStatus, output: &mut File) -> io::Result<bool> {
-    if status.success() {
-        return Ok(true);
-    }
-    if status.code() == Some(1) {
-        const DIFF_HEADER: &[u8] = b"Diff in ";
-        output.rewind()?;
-        let mut prefix = Vec::new();
-        output
-            .take(DIFF_HEADER.len() as u64)
-            .read_to_end(&mut prefix)?;
-        if prefix == DIFF_HEADER {
-            return Ok(false);
+fn verdict(ending: Ending, output: &mut File) -> io::Result<bool> {
+    const DIFF_HEADER: &[u8] = b"Diff in ";
+    match ending {
+        Ending::Exited(0) => return Ok(true),
+        Ending::Exited(1) => {
+            output.rewind()?;
+            let mut prefix = Vec::new();
+            output
+                .take(DIFF_HEADER.len() as u64)
+                .read_to_end(&mut prefix)?;
+            if prefix == DIFF_HEADER {
+                return Ok(false);
+            }
         }
+        Ending::Exited(_) | Ending::Killed(_) | Ending::Stopped => (),
     }
     Err(io::Error::other(
         "inner Judge did not return a conclusive verdict",
@@ -140,19 +141,18 @@ fn run(
     temp: &Path,
     output: File,
     stage: &crate::lifecycle::Stage<'_>,
-) -> io::Result<ExitStatus> {
-    use std::process::Stdio;
-    let mut command = crate::linux_grade::command(formatter, temp);
-    command
-        .current_dir(cwd)
-        .env_clear()
-        .env("HOME", home)
-        .env("TMPDIR", temp)
-        .args(arguments(cwd, temp)?)
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(output))
-        .stderr(Stdio::null());
-    crate::linux_grade::wait(command, stage, temp)
+) -> io::Result<Ending> {
+    let plan = crate::sandbox::Plan {
+        program: formatter,
+        arguments: &arguments(cwd, temp)?,
+        folder: cwd,
+        environment: vec![("HOME", home.into()), ("TMPDIR", temp.into())],
+        output: Some(output),
+        logged: false,
+        network: false,
+        places: crate::sandbox::host_places(),
+    };
+    crate::sandbox::judge(plan, stage)
 }
 
 #[cfg(windows)]
@@ -163,8 +163,7 @@ fn run(
     temp: &Path,
     output: File,
     stage: &crate::lifecycle::Stage<'_>,
-) -> io::Result<ExitStatus> {
-    use std::os::windows::process::ExitStatusExt;
+) -> io::Result<Ending> {
     crate::native_launch::run_judge_process(
         formatter,
         &arguments(cwd, temp)?,
@@ -174,7 +173,6 @@ fn run(
         Some(output.into()),
         stage,
     )
-    .map(ExitStatus::from_raw)
 }
 
 #[cfg(not(any(target_os = "linux", windows)))]
@@ -184,7 +182,7 @@ fn run(
     _home: &Path,
     _temp: &Path,
     _output: File,
-) -> io::Result<ExitStatus> {
+) -> io::Result<Ending> {
     let _ceiling = Duration::from_secs(15);
     Err(io::ErrorKind::Unsupported.into())
 }
