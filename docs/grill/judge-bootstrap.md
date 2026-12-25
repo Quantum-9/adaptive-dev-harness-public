@@ -4,7 +4,7 @@ This record preserves pending cases and engineering lessons. See the [design dig
 
 ## Cases reserved for M0
 
-These names describe reproduced bypasses. They are pending work for the Rust preflight and tool verification. Pair each rejection with a clean control and require a diagnostic naming the rejecting check.
+These names describe reproduced bypasses. The [preflight](../../tests/shell/gate.spec.md#the-preflight), a shell script, covers those under Environment. Those under Tool identity are pending work. Pair each rejection with a clean control and require a diagnostic naming the rejecting check.
 
 ### Environment
 
@@ -29,7 +29,7 @@ Round 58 Q1 (environment), Q2 (pinned tools), Q23 (ShellCheck and shfmt) and Q24
 
 ### Cases already in S1
 
-The version-command exit check belongs to the [setup spec](../../tests/shell/setup.spec.md). The ShellCheck rc and shfmt EditorConfig controls belong to the [gate spec](../../tests/shell/gate.spec.md). Keep those controls when moving the other checks to Rust.
+The version-command exit check belongs to the [setup spec](../../tests/shell/setup.spec.md). The ShellCheck rc and shfmt EditorConfig controls belong to the [gate spec](../../tests/shell/gate.spec.md). Keep those controls when the tool identity checks are added.
 
 ## Open Judge bugs
 
