@@ -204,7 +204,7 @@ Only the bans are planted on every run of the gate. One wrong letter in `clippy.
 sh scripts/preflight.sh
 ```
 
-What must be true: no Cargo command of a check starts while a variable, a config file or an override that the project does not control could change its result. It has three files. `scripts/preflight-env.sh` holds the [variables](#variables) alone. `scripts/toolchain.sh` holds the [check of the toolchain](#files-and-overrides), and [setup](setup.spec.md#what-setup-does-in-this-order) sources it too. `scripts/preflight.sh` runs the first and then does the rest. They need only `sh`, `awk`, `sort`, `rustup` and, on Windows, `cygpath`. The root of the repository is the current folder, as for the gate. The preflight refuses, and it never cleans up silently: a user must learn that the environment was wrong. The scripts that clear variables for themselves keep doing so: `GIT_*` in [every script that calls Git](audit.spec.md#git-settings), and the copies of [Kani](proof-tools.spec.md#what-it-runs) and of the [mutation tests](mutants.spec.md#shell-suites-as-rust-tests).
+What must be true: no Cargo command of a check starts while a variable, a config file or an override that the project does not control could change its result. It has three files. `scripts/preflight-env.sh` holds the [variables](#variables) alone. `scripts/toolchain.sh` holds the [check of the toolchain](#files-and-overrides), and [setup](setup.spec.md#what-setup-does-in-this-order) sources it too. `scripts/preflight.sh` runs the first and then does the rest. They need only `sh`, `awk`, `sort`, `uname`, `rustup` and, on Windows, `cygpath`. The system is Windows when `uname -s` says so by the [table of setup](setup.spec.md#platforms). The root of the repository is the current folder, as for the gate. The preflight refuses, and it never cleans up silently: a user must learn that the environment was wrong. The scripts that clear variables for themselves keep doing so: `GIT_*` in [every script that calls Git](audit.spec.md#git-settings), and the copies of [Kani](proof-tools.spec.md#what-it-runs) and of the [mutation tests](mutants.spec.md#shell-suites-as-rust-tests).
 
 ### Where it runs
 
@@ -244,12 +244,12 @@ Refuse each of these that exists, also as a link that leads nowhere:
 
 Climb from the path without links (`pwd -P`), which is the one that Cargo gets from the system on Linux and macOS. On Windows climb from the path as given too, and convert each path with `cygpath -m` first. Git Bash shows the temp folder as `/tmp`, and the folder above that is not the one that Windows sees. A climb ends at `/`, at the drive or at the network share.
 
-Run `rustup show active-toolchain` with `RUSTUP_AUTO_INSTALL=0`, because without it that command can install a compiler. Its first line on stdout, without a final CR, must end in `rust-toolchain.toml')` and contain ` (overridden by '`. The root must hold `rust-toolchain.toml` itself, because rustup would otherwise take one from a folder above. So rustup itself says that the project's file made the choice. A directory override and the old file `rust-toolchain` read differently.
+Run `rustup show active-toolchain` with `RUSTUP_AUTO_INSTALL=0`, because without it that command can install a compiler. Its first line on stdout, without a final CR, must end in `rust-toolchain.toml')` and contain ` (overridden by '`. Its whole stdout must not contain ` (directory override for '`, because the path or the toolchain's name in such a line can imitate the rest. A first line that is missing or empty counts as a failed command, in setup too. The root must hold `rust-toolchain.toml` itself, because rustup would otherwise take one from a folder above. So rustup itself says that the project's file made the choice. Without it the message is the one for another reason, with rustup's line. A directory override and the old file `rust-toolchain` read differently.
 
 ### Output
 
-- Success: `preflight-env.sh` prints `pass environment: V variables`, and `preflight.sh` then prints `pass preflight: P paths`, both on stdout, exit 0. V is the number of variables that it read, and P the number of different files that it looked for. Both depend on the computer, so a test asks only for numbers above zero. Zero fails.
-- Failure: every problem on stderr, one line each, exit 1. `preflight.sh` stops after a refused variable, because variables decide where it would look next. Never print a value: it can be a password, such as `CARGO_REGISTRY_TOKEN`.
+- Success: `preflight-env.sh` prints `pass environment: V variables`, and `preflight.sh` then prints `pass preflight: P paths`, both on stdout, exit 0. V is the number of variables that it read, and P the number of different files that it looked for. Both depend on the computer, so a test asks only for numbers above zero. V = 0 fails. P always counts the files in the root.
+- Failure: every problem on stderr, one line each, exit 1. A script that fails never prints its own pass line, so `pass environment` stands on stdout when only a file or the toolchain is refused. `preflight.sh` stops after a refused variable, because variables decide where it would look next. Never print a value: it can be a password, such as `CARGO_REGISTRY_TOKEN`.
 - Order: variables by name, in byte order. Then the files in the order of the list above, each climb from the bottom upwards. The toolchain comes last.
 - FILE is the path that was looked for: the folder in the form that the climb uses, `/` and the name. The same FILE appears once, also when two climbs find it.
 - Any argument to either script: `preflight: expected no arguments`, exit 2.
@@ -265,7 +265,8 @@ Run `rustup show active-toolchain` with `RUSTUP_AUTO_INSTALL=0`, because without
 | rustup is missing or exits non-zero | `preflight: 'rustup show active-toolchain' failed. Run sh scripts/setup.sh and add the folder that it prints to PATH` |
 | `HOME` is empty, or on Windows `USERPROFILE` | `preflight: NAME is not set, so personal settings cannot be found. Set it to your home folder` |
 | a temp folder that cannot be entered | `preflight: NAME names no folder. Create it or unset NAME` |
-| V or P is zero | `preflight: cannot read the environment. Check that awk works` |
+| V is zero | `preflight: cannot read the environment. Check that awk works` |
+| `uname -s` fails or prints nothing | `preflight: cannot tell which system this is. Check that uname works` |
 
 ### Planted violations and controls
 
@@ -291,8 +292,9 @@ The cases are in `tests/shell/gate_test.sh`. Each has its own `HOME`, `TMPDIR`, 
 | `preflight_climbs_the_windows_path_of_the_temp_folder` (the config file is above the folder that Git Bash shows as `/tmp`) | Windows |
 | `preflight_climbs_the_path_behind_a_link` (the temp folder is a link, and the file is above its target) | Linux, macOS |
 | `preflight_rejects_personal_nextest_settings` (each place) | all. `APPDATA` and `USERPROFILE`: Windows |
-| `preflight_rejects_another_source_of_the_toolchain` (a directory override, an override whose toolchain name has a tab, the old file `rust-toolchain` beside the new one, and a root without the file below a folder that has one) | all |
-| `preflight_fails_when_rustup_cannot_answer` (missing, and exit 1 after a good line) | all |
+| `preflight_rejects_another_source_of_the_toolchain` (a directory override, one whose toolchain name has a tab, one whose path contains ` (overridden by '` and ends in `rust-toolchain.toml`, one whose toolchain name has ` (overridden by 'rust-toolchain.toml')` followed by a line break, the old file `rust-toolchain` beside the new one, and a root without the file below a folder that has one) | all |
+| `preflight_fails_when_rustup_cannot_answer` (missing, exit 1 after a good line, and exit 0 without a line) | all |
+| `preflight_fails_when_uname_cannot_answer` (both scripts: exit 1, and exit 0 without a line) | all |
 | `preflight_never_installs_a_compiler` (the fake records `RUSTUP_AUTO_INSTALL`) | all |
 | `preflight_reports_every_variable_in_order_and_no_value` (two variables with a marker as value, and a file that is not reported) | all |
 | `preflight_reports_every_file_once_and_in_order` (two files, one of them on both climbs, and a wrong toolchain) | all |
