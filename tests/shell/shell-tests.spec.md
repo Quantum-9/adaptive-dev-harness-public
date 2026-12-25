@@ -25,7 +25,17 @@ Checks every runner's log, in list order, and does not stop at the first problem
 - a log that is missing or cannot be read: print `shell-tests: cannot read target/shell/NAME.out` to stderr;
 - a log with lines starting with `skip ` (at the very start of the line): print each such line to stderr as `target/shell/NAME.out: LINE`.
 
-If any log was missing, unreadable or had a skip line, exit 1; otherwise print nothing and exit 0. CI runs this mode on Linux and macOS only (Windows cannot produce an unreadable file).
+If any log was missing, unreadable or had a skip line, exit 1; otherwise exit 0 with the [pass line](#no-empty-pass). CI runs this mode on Linux and macOS only (Windows cannot produce an unreadable file).
+
+## No empty pass
+
+**Draft, design review by another model family pending.** Rule 1 of [ADR-0032](../../docs/adr/0032-recurring-findings-become-checks.md).
+
+- Both modes count the lines of each log that start with `ok `. A log without one fails with `shell-tests: target/shell/NAME.out shows no passed case. Check that its runner calls its cases` on stderr, exit 1. In `run` this comes after all runners and before the line of failed runners. A runner that exits 0 without a case is not in that line.
+- On success, `run` ends with `pass shell-tests: 4 runners, N cases`, and `no-skips` prints `pass no-skips: 4 logs, N cases` instead of nothing. N is the sum.
+- Cases, on Linux, macOS and Windows: `runner_without_a_passed_case_fails` (an empty log, and a log with only a summary line, in both modes) and the control `pass_line_counts_runners_and_cases` (exact line, in both modes).
+- Fix in the same change: `scripts/shell-tests.sh:17-30` and its last line. For the Tester: every fake runner and log that expects a pass needs an `ok ` line.
+- Limit: `just shell-case NAME` runs one runner without this count. Its summary line shows the number.
 
 ## Usage errors
 

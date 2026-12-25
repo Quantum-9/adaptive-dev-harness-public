@@ -58,7 +58,29 @@ Each value is `pass` or `not compiled`. Run `sh scripts/red-first.sh --combine B
 4. At introduction a red test requires [exit 100 (test run failed)](https://docs.rs/nextest-metadata/latest/nextest_metadata/enum.NextestExitCode.html) **and** its own `type: test`, `event: failed` result. Exit 101 is build failure, 4 means no tests ran, and any other status fails this red assertion. A control requires exit 0 and its own `event: ok`. When the exit status or a status line is wrong, the problem names the exit status that nextest returned. A nonzero exit alone proves nothing.
 5. Recheck every applicable selected pair at HEAD. Each must still be runnable, return exit 0 and report `ok`. Follow declared renames in commit order. Reject an unaccounted rename, removal or still failing selection.
 
-Log per revision in `target/red-first/`, replacing old results. Report problems on stderr in commit and rule order with SHA, cause and affected pair. Exit 1 with `FAIL red-first: N problems` on any violation. Exit 2 for invalid arguments or Git/clone errors, naming the operation, such as `git failed: clone`, also when Git fails while the tests of a revision are being listed. Otherwise exit 0 with `pass red-first`, including a range without additions or markers. Leave the real working tree, index, refs and config unchanged.
+Log per revision in `target/red-first/`, replacing old results. Report problems on stderr in commit and rule order with SHA, cause and affected pair. Exit 1 with `FAIL red-first: N problems` on any violation. Exit 2 for invalid arguments or Git/clone errors, naming the operation, such as `git failed: clone`, also when Git fails while the tests of a revision are being listed. Otherwise exit 0 with the [pass line](#no-empty-pass), including a range without additions or markers. Leave the real working tree, index, refs and config unchanged.
+
+### No empty pass
+
+**Draft, design review by another model family pending.** Rule 1 of [ADR-0032](../../docs/adr/0032-recurring-findings-become-checks.md).
+
+What must be true: the check says how many commits and tests it judged, and a range without a commit never passes.
+
+- The pass line is `pass red-first: N commits, T tests`. T counts the selections that passed here at both revisions. When K selections are not compiled on this runner, `, K not compiled here` follows, if K is above 0.
+- `--combine` prints `pass red-first: N commits, T tests`, where T counts the selections that it checked.
+- **No commit.** When the range from the merge base to HEAD is empty, also because BASE is ahead of HEAD, exit 2 with `red-first: no commits between BASE and HEAD. Commit the change, or name an older base`, with BASE as given. This holds for `--combine` too. The [audit](audit.spec.md#no-empty-pass) shares the code.
+- **The one case with zero tests.** A range with commits but without a new test or marker passes with `0 tests`, for example a change to documents. A new test without a marker is already an [error](#results), so zero cannot hide one. A runner on which no selection is compiled passes with `0 tests, K not compiled here`. The combined check fails when that is so on every runner.
+
+| Case, in `tests/shell/red_first_test.sh`, on Linux, macOS and Windows | Kind |
+|---|---|
+| `range_without_commits_fails`: BASE is HEAD, BASE is ahead of HEAD, and both with `--combine` | violation |
+| `pass_line_counts_commits_and_tests`: exact line for one red test and one control over three commits | control |
+| `tests_not_compiled_here_are_counted_apart` | control |
+| `range_without_tests_or_markers_passes`: the present case, now with the exact line and `0 tests` | control |
+
+Fix in the same change: `crates/judge/src/history.rs:68-85` accepts an empty range, and `crates/judge/src/red.rs:233` prints no count. For the Tester: `tests/shell/red_first_test.sh:304` and `:305` name the old line.
+
+Limit: the count says how many tests were judged, not whether their markers make sense. Reviewers judge that.
 
 ## Library interface
 
