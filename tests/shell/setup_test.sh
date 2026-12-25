@@ -46,6 +46,20 @@ else
 	ZIP_PYTHON=python
 fi
 export ZIP_PYTHON
+host_system=$(uname -s)
+bwrap=/usr/bin/bwrap
+trial_line=
+if "$bwrap" --unshare-user --unshare-pid --unshare-net --as-pid-1 --die-with-parent --cap-drop ALL \
+	--bind / / --dev /dev --proc /proc -- /usr/bin/true >"$work/trial" 2>&1; then
+	host_sandbox=usable
+elif [ -e "$bwrap" ]; then
+	host_sandbox=broken
+	IFS= read -r trial_line <"$work/trial" || :
+else
+	host_sandbox=missing
+fi
+awk '/^## /{ section = $0; next } section != "## The Linux sandbox" { next }
+	/^```/{ inside = !inside; next } inside' "$repo/README.md" >"$work/steps"
 
 make_fakes() {
 	cat >"$fakes/dispatch" <<'FAKE'
@@ -624,6 +638,30 @@ prepare_hooks_variable() {
 	"$REAL_CP" "$named" "$FIXTURE/named-before"
 }
 
+require_host_sandbox() {
+	[ -s "$work/steps" ] || complain 'README.md has no steps for the sandbox'
+	[ "$host_sandbox" != usable ] || return 0
+	[ "$host_system" = Linux ] || skip_case "$host_system has no bubblewrap"
+	complain "the sandbox of this host does not work: ${trial_line:-$bwrap is $host_sandbox}"
+}
+
+expect_sandbox_lines() {
+	[ "$SYSTEM" = Linux ] || return 0
+	if [ "$sandbox" = usable ]; then
+		printf 'sandbox: ok\n'
+		return 0
+	fi
+	printf 'sandbox: not available\n'
+	case $sandbox in
+	broken) [ -z "$trial_line" ] || printf '%s\n' "$trial_line" ;;
+	missing)
+		awk -v name="$bwrap" 'NR == 2 { print index($0, name) ? $0 : "the first line of the trial, which names " name }' \
+			"$FIXTURE/stderr"
+		;;
+	esac
+	cat "$work/steps"
+}
+
 run_setup_child() {
 	status=0
 	(
@@ -650,7 +688,12 @@ run_setup_child() {
 		if [ -n "$hooks_variable" ]; then
 			export "${hooks_variable?}"
 		fi
-		exec sh "$setup_script" </dev/null
+		set -- sh "$setup_script"
+		if [ "$MODE" = unusable-sandbox ]; then
+			set -- "$bwrap" --unshare-user --unshare-pid --die-with-parent \
+				--bind / / --dev /dev --proc /proc --ro-bind "$no_sandbox" "$bwrap" -- "$@"
+		fi
+		exec "$@" </dev/null
 	) \
 		>"$FIXTURE/stdout" 2>"$FIXTURE/stderr" || status=$?
 }
@@ -662,8 +705,15 @@ check_case() {
 	fi
 	prepare "$@"
 	hooks_variable=
+	sandbox=$host_sandbox
 	case $MODE in
 	git-config | git-dir | git-common-dir) prepare_hooks_variable ;;
+	usable-sandbox) require_host_sandbox ;;
+	unusable-sandbox)
+		require_host_sandbox
+		sandbox=broken
+		no_sandbox=$(readlink -f /usr/bin/false)
+		;;
 	esac
 	clear_refused_variables
 	case $MODE in
@@ -721,7 +771,7 @@ check_case() {
 	export RUSTUP_AUTO_INSTALL EXPECTED_PATH
 	run_setup_child
 	case $MODE in
-	success | home-fallback | profile-fallback | tmpdir-space | toolchain-in-value | preflight-log | auto-install | curl-config | mac-mutants-pin | git-config | git-dir | git-common-dir) expected_status=0 ;;
+	success | home-fallback | profile-fallback | tmpdir-space | toolchain-in-value | preflight-log | auto-install | curl-config | mac-mutants-pin | git-config | git-dir | git-common-dir | usable-sandbox | unusable-sandbox) expected_status=0 ;;
 	*) expected_status=1 ;;
 	esac
 	first=
@@ -919,7 +969,11 @@ check_case() {
 	if [ "$expected_status" -eq 0 ]; then
 		printf 'setup ok: add %s to PATH\n' "$BIN_DIR" >"$FIXTURE/expected-stdout"
 		cmp -s "$FIXTURE/expected-stdout" "$FIXTURE/stdout" || complain 'stdout differs from success line'
-		[ ! -s "$FIXTURE/stderr" ] || complain "unexpected stderr: $first"
+		expect_sandbox_lines >"$FIXTURE/expected-stderr"
+		if ! diff "$FIXTURE/expected-stderr" "$FIXTURE/stderr" >"$FIXTURE/stderr-diff"; then
+			difference=$(sed -n '/^[<>]/{p;q;}' "$FIXTURE/stderr-diff")
+			complain "stderr differs from the sandbox lines: $difference"
+		fi
 		hooks=$("$REAL_GIT" -C "$PROJECT" config --local --get core.hooksPath) || complain 'core.hooksPath is missing'
 		[ "$hooks" = .githooks ] || complain "core.hooksPath is $hooks"
 		for installed in rustup rustc cargo just cargo-nextest cargo-deny shellcheck shfmt actionlint; do
@@ -1355,6 +1409,8 @@ run_case setup_fails_on_an_installed_windows_cargo_mutants_version_near_miss mut
 run_case setup_fails_on_an_installed_cargo_mutants_version_with_a_suffix mutants-suffix linux
 run_case setup_fails_when_cargo_mutants_prints_its_version_then_exits_nonzero mutants-exit linux
 run_case setup_sets_the_hooks_path_whatever_the_git_variables hooks-variables linux
+run_case usable_sandbox_is_reported usable-sandbox linux
+run_case unusable_sandbox_prints_the_steps unusable-sandbox linux
 
 printf '%s passed, %s failed, %s skipped\n' "$passed" "$failed" "$skipped"
 [ "$failed" -eq 0 ]
