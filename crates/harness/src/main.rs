@@ -62,3 +62,8 @@ fn main() -> io::Result<ExitCode> {
     writeln!(io::stderr().lock(), "usage: harness run <task>")?;
     Ok(ExitCode::from(2))
 }
+
+#[cfg(all(test, any(target_os = "linux", windows)))]
+mod containment;
+#[cfg(all(test, target_os = "linux"))]
+mod sandbox;
