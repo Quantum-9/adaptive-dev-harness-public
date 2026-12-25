@@ -113,7 +113,7 @@ Validating the pin file (that is `pins.sh`), any check of the environment beyond
 
 ## Test conventions
 
-- `setup_refuses_a_directory_override_before_a_compiler_runs`: the fake `show active-toolchain` names a directory override, also with a tab in the toolchain's name. The fake `rustc` and `cargo` record no call. Control: `setup_accepts_the_project_file`.
+- `setup_refuses_a_directory_override_before_a_compiler_runs`: the fake `show active-toolchain` names a directory override, also with a tab in the toolchain's name, and with a path that contains ` (overridden by '` and ends in `rust-toolchain.toml`. The fake `rustc` and `cargo` record no call. Control: `setup_accepts_the_project_file`.
 - `setup_refuses_the_variables_of_the_preflight_before_rustup_runs`: `RUSTUP_DIST_SERVER`, `RUSTUP_TOOLCHAIN` in mixed case and `RUSTFLAGS`. The fake `curl` records no call. Control: a variable whose value contains a line break and `RUSTUP_TOOLCHAIN=nightly`.
 - Exercise both early failures with a regular file at `target` and a directory at `target/setup/setup.log`, respectively. Check the first diagnostic, exit status and absence of downloads.
 
