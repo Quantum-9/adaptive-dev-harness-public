@@ -1,24 +1,12 @@
 use super::verdict;
+use crate::containment::Ending;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
-use std::process::ExitStatus;
 
 #[path = "inner_judge_settings_tests.rs"]
 mod settings;
 
-#[cfg(windows)]
-fn exited(code: u8) -> ExitStatus {
-    use std::os::windows::process::ExitStatusExt;
-    ExitStatus::from_raw(u32::from(code))
-}
-
-#[cfg(unix)]
-fn exited(code: u8) -> ExitStatus {
-    use std::os::unix::process::ExitStatusExt;
-    ExitStatus::from_raw(i32::from(code) << 8)
-}
-
-fn judged(case: &str, code: u8, output: &str) -> io::Result<Option<bool>> {
+fn judged(case: &str, code: u32, output: &str) -> io::Result<Option<bool>> {
     let name = format!("adh-inner-judge-{case}-{}", std::process::id());
     let path = std::env::temp_dir().join(name);
     let mut file = OpenOptions::new()
@@ -27,7 +15,7 @@ fn judged(case: &str, code: u8, output: &str) -> io::Result<Option<bool>> {
         .create_new(true)
         .open(&path)?;
     let written = file.write_all(output.as_bytes());
-    let result = verdict(exited(code), &mut file).ok();
+    let result = verdict(Ending::Exited(code), &mut file).ok();
     drop(file);
     fs::remove_file(path)?;
     written.map(|()| result)

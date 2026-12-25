@@ -1,6 +1,6 @@
 use super::timeout_policy::{Deadline, Policy};
 use crate::reservation::Reservation;
-use crate::supervisor::{Family, Process, State};
+use crate::supervisor::{Contained, Family, State};
 use std::fmt;
 use std::io;
 use std::path::PathBuf;
@@ -88,11 +88,11 @@ impl Lifecycle {
         i64::try_from(now.duration_since(self.started).as_nanos()).map_err(io::Error::other)
     }
 
-    pub(super) fn launch(
+    pub(super) fn launch<P: Contained + 'static>(
         &self,
         stop: Option<PathBuf>,
-        spawn: impl FnOnce(Instant) -> io::Result<Process>,
-    ) -> io::Result<Arc<Process>> {
+        spawn: impl FnOnce(Instant) -> io::Result<P>,
+    ) -> io::Result<Arc<P>> {
         let deadline = {
             let mut state = self.state();
             state.remaining(Instant::now())?;
@@ -106,23 +106,19 @@ impl Lifecycle {
         let mut state = self.state();
         state.launching = false;
         let child = Arc::new(result?);
-        state.family = Some(Family {
-            child: Arc::clone(&child),
-            stop,
-            #[cfg(target_os = "linux")]
-            domain: None,
-        });
+        let owned: Arc<dyn Contained> = Arc::<P>::clone(&child);
+        state.family = Some(Family::new(owned, stop.or_else(|| child.marker())));
         state.remaining(Instant::now())?;
         Ok(child)
     }
 
-    pub(super) fn quiet(&self, child: Arc<Process>) -> io::Result<Process> {
+    pub(super) fn quiet<P>(&self, child: Arc<P>) -> io::Result<P> {
         let mut state = self.state();
         state.remaining(Instant::now())?;
-        if !state
+        if state
             .family
             .as_ref()
-            .is_some_and(|f| Arc::ptr_eq(&f.child, &child))
+            .is_none_or(|f| Arc::as_ptr(&f.child).cast::<()>() != Arc::as_ptr(&child).cast())
         {
             return Err(io::ErrorKind::InvalidData.into());
         }

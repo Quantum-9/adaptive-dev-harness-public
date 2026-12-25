@@ -1,3 +1,4 @@
+use crate::containment::Ending;
 use crate::worktree::{self, JudgeFolder, Worktree};
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
@@ -60,9 +61,9 @@ fn judge(
     worktree::verify_frozen(&copy, git, &home, &temp)?;
     stage.check()?;
     match verdict {
-        0 => Ok(true),
-        3 => Ok(false),
-        _ => Err(io::Error::other(
+        Ending::Exited(0) => Ok(true),
+        Ending::Exited(3) => Ok(false),
+        Ending::Exited(_) | Ending::Killed(_) | Ending::Stopped => Err(io::Error::other(
             "Windows Judge did not return a conclusive verdict",
         )),
     }

@@ -53,10 +53,10 @@ impl Clock {
     }
 }
 
-type Helper = Box<dyn FnOnce() + Send>;
-type StartHelper = fn(Helper) -> io::Result<()>;
+pub(crate) type Helper = Box<dyn FnOnce() + Send>;
+pub(crate) type StartHelper = fn(Helper) -> io::Result<()>;
 
-fn start_helper(helper: Helper) -> io::Result<()> {
+pub(crate) fn start_helper(helper: Helper) -> io::Result<()> {
     thread::Builder::new().spawn(helper).map(drop)
 }
 
@@ -141,30 +141,62 @@ fn timeout(reason: Deadline) -> HoldReason {
     }
 }
 
-pub(super) struct Family {
-    pub(super) child: Arc<Process>,
-    pub(super) stop: Option<PathBuf>,
+pub(crate) trait Contained: Send + Sync {
+    fn quiet(&self) -> io::Result<bool>;
+    fn terminate(&self) -> io::Result<()>;
+    fn ask(&self) -> io::Result<()> {
+        Ok(())
+    }
+    fn marker(&self) -> Option<PathBuf> {
+        None
+    }
     #[cfg(target_os = "linux")]
-    pub(super) domain: Option<PathBuf>,
+    fn release(self: Arc<Self>) -> io::Result<()>;
+    #[cfg(not(target_os = "linux"))]
+    fn release(self: Arc<Self>) -> io::Result<()> {
+        drop(self);
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+impl Contained for Process {
+    fn quiet(&self) -> io::Result<bool> {
+        Ok(self.active()? == 0)
+    }
+
+    fn terminate(&self) -> io::Result<()> {
+        Self::terminate(self)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Contained for Process {
+    fn quiet(&self) -> io::Result<bool> {
+        Ok(self.exited()? && !crate::process_group::live(self.group_id()?)?)
+    }
+
+    fn terminate(&self) -> io::Result<()> {
+        Self::terminate(self)
+    }
+
+    fn release(self: Arc<Self>) -> io::Result<()> {
+        Arc::into_inner(self).map_or(Ok(()), |process| process.reap().map(drop))
+    }
+}
+
+pub(crate) struct Family {
+    pub(super) child: Arc<dyn Contained>,
+    pub(super) stop: Option<PathBuf>,
 }
 
 impl Family {
-    fn quiet(&self) -> io::Result<bool> {
-        #[cfg(windows)]
-        return Ok(self.child.active()? == 0);
-        #[cfg(target_os = "linux")]
-        {
-            if !self.child.exited()? || crate::linux_launch::live_group(self.child.group_id()?)? {
-                return Ok(false);
-            }
-            if let Some(domain) = &self.domain {
-                return crate::linux_grade::domain_active(domain).map(|live| !live);
-            }
-            Ok(true)
-        }
+    pub(crate) fn new(child: Arc<dyn Contained>, stop: Option<PathBuf>) -> Self {
+        Self { child, stop }
     }
 
     fn ask(&mut self, start: StartHelper) -> io::Result<()> {
+        drop(self.child.ask());
         self.stop.take().map_or(Ok(()), |marker| {
             start(Box::new(move || {
                 drop(crate::fixture_stream::request_stop(&marker));
@@ -174,7 +206,7 @@ impl Family {
 
     fn settles(&self, within: Duration) -> bool {
         let began = Instant::now();
-        while !self.quiet().unwrap_or(false) {
+        while !self.child.quiet().unwrap_or(false) {
             if began.elapsed() >= within {
                 return false;
             }
@@ -183,7 +215,7 @@ impl Family {
         true
     }
 
-    fn shutdown(mut self, grace: Duration, start: StartHelper) -> io::Result<()> {
+    pub(crate) fn shutdown(mut self, grace: Duration, start: StartHelper) -> io::Result<()> {
         let asked = self.ask(start);
         if !self.settles(grace) {
             let termination = self.child.terminate();
@@ -199,9 +231,7 @@ impl Family {
             {
                 thread::sleep(POLL);
             }
-            if let Some(process) = Arc::into_inner(self.child) {
-                process.reap()?;
-            }
+            self.child.release()?;
         }
         asked
     }
@@ -244,7 +274,7 @@ fn run_with(worker: Lifecycle, task: std::ffi::OsString, start: StartHelper) -> 
     }));
     let result = supervise(&run, &receive);
     let pending_writer_completion = result.is_none().then_some(receive);
-    let (claim, reason, success) = {
+    let (claim, reason, success, expired) = {
         let mut state = run.state();
         let now = state.now();
         let allowed = !state.allowance(now).is_zero();
@@ -253,9 +283,16 @@ fn run_with(worker: Lifecycle, task: std::ffi::OsString, start: StartHelper) -> 
         } else {
             HoldReason::Indeterminate
         };
+        let expired = matches!(state.failure, Some(Decision::Expired(_)));
         let success = allowed && state.decision.is_some() && matches!(result, Some(Ok(true)));
-        (state.claim.take(), reason, success)
+        (state.claim.take(), reason, success, expired)
     };
+    #[cfg(target_os = "linux")]
+    let refusal = result
+        .and_then(Result::err)
+        .filter(|error| !expired && crate::sandbox::refused(error));
+    #[cfg(not(target_os = "linux"))]
+    drop((result, expired));
     let outcome = cleanup(
         &run,
         claim,
@@ -266,6 +303,10 @@ fn run_with(worker: Lifecycle, task: std::ffi::OsString, start: StartHelper) -> 
     );
     drop(release);
     started?;
+    #[cfg(target_os = "linux")]
+    if let Some(refusal) = refusal {
+        return Err(refusal);
+    }
     outcome
 }
 
