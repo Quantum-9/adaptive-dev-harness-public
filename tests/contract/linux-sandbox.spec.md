@@ -1,6 +1,6 @@
 # Spec: the Linux sandbox
 
-Status: approved by a fresh Claude Reviewer, not cross-checked by another family. The section [Exception: a nested run](#exception-a-nested-run-waits-for-the-owner) waits for the owner.
+Status: approved by a fresh Claude Reviewer, not cross-checked by another family. The section [Exception: a nested run](#exception-a-nested-run-waits-for-the-owner) waits for the owner. The section [Git after untrusted code](#git-after-untrusted-code) and T10 are new and wait for a review.
 
 ADR-0031, System bubblewrap is the Linux sandbox, has the decision, its reasons and the setup table. This page says what must be true on Linux. What holds after a run on every system stands in the [process contract](process.spec.md) and is not repeated here.
 
@@ -72,6 +72,24 @@ The launcher also passes `--cap-drop ALL`, because `bwrap` leaves the capabiliti
 - **`bwrap` dies before the init starts.** Then its child can wait for ever and keep the reservation. No program runs.
 - **The file of the Harness is written in place.** The open file protects against a replaced file. Linux [6.11](https://github.com/torvalds/linux/blob/v6.11/fs/exec.c) and [early 6.12](https://github.com/torvalds/linux/blob/v6.12/fs/exec.c) also let a user write into the file of a running program. There the Engine could still change the init of the Judge. The current [6.12](https://github.com/gregkh/linux/blob/linux-6.12.y/fs/exec.c) blocks such writes again.
 - **The pinned Rustfmt** can be replaced by the Engine, as today. Both limits end with the narrower file view of M1.
+
+## Git after untrusted code
+
+This section holds on every system. **Untrusted code** is the Engine, a Judge and what they start, because a Judge runs tested code. A Git folder can name programs that Git then starts: a filter, `core.fsmonitor`, a hook, a textconv. So can the settings in a home. The Harness starts Git on the host, outside every sandbox.
+
+**The rule.** Once untrusted code has run, Git gets its Git folder and its home only from the Harness, made anew after the end of that code was proven. What that code could write reaches Git only as the content of a work tree.
+
+1. **Sealed before.** Before the Harness starts the Engine or a Judge, it reads into memory the whole Git folder that belongs to the graded files: settings, index, `HEAD`, refs, objects, `info` and hooks. The limits of a candidate run hold here too: 64 MiB, 16,384 entries, no link. A Git folder beyond them ends the run before that start.
+2. **Written anew.** For its checks after that start, the Harness writes these bytes into a new private folder and names it to Git as the Git folder, with the graded folder as the work tree. Git searches for no other. The home is new and empty. The copy for a Judge gets its objects from the same bytes, never from the folder on disk. When a folder already exists at the new place, there is no verdict: the attempt stays `claimed`, `indeterminate`.
+3. **`HEAD` is read without Git.** The Harness compares the file `HEAD` of the graded folder with the sealed one. A missing, linked or different one gives no verdict either.
+4. **The rest of the changed Git folder counts for nothing.** It refuses no run and changes no result. An index in another form, a refreshed index, new settings and a new `info/exclude` are such changes. The graded files must still be those of the commit, and Git now also sees a change that the index or `info/exclude` had hidden.
+5. **Candidate runs.** `take_witness` stays. A seed, a home and a worktree that it has just found unchanged, byte by byte, count as sealed.
+
+Git that a Judge starts itself runs in the sandbox of that Judge. The rule does not cover it.
+
+**Why not Git in a sandbox?** A planted filter would still answer for Git there: it can return the committed bytes for a changed file, and the check would pass. **Why not a refusal of every changed Git folder?** That stops runs that must go on: the Engine may rewrite the index, and a Judge's own `git status` refreshes it.
+
+On Windows the Job of the Git command holds a filter's child, so it can't outlive that command, but until then it has the user's rights and the network, and its answer counts. So the same rule is needed there. macOS has no `harness run` yet.
 
 ## Preflight
 
@@ -184,15 +202,15 @@ Every pinned path is absolute and has no link in it.
 
 **A Judge and its limits.** It has the command limit, at most 15 seconds for the inner and 600 seconds for the reference Judge, and the wall limit. It has no inactivity limit. The polite stop arrives as `TERM`.
 
-**Where a stand-in may lie and write.** The Engine and the inner Judge: anywhere that the user may. The reference Judge lies in the trusted Cargo home, and it and its locks and reports write only there or in `tmp`. No Judge changes the worktree. Locks and reports go into folders of the driver, outside the root, except where this line says otherwise.
+**Where a stand-in may lie and write.** The Engine and the inner Judge: anywhere that the user may. The reference Judge lies in the trusted Cargo home, and it and its locks and reports write only there or in `tmp`. No Judge changes the worktree, and only in T10 a Judge changes its own graded folder. Locks and reports go into folders of the driver, outside the root, except where this line says otherwise.
 
 ## Rules for all cases
 
 - **Alive or gone** is decided by the [observer of the process contract](process.spec.md#the-test-process-and-the-observer), with its [guards against a false pass](process.spec.md#guards-against-a-false-pass).
 - **Look while the Harness lives.** Through `harness run` the Harness ends soon after a stop. So in a case that a limit ends, the driver holds a write transaction on the attempt store from the moment the program runs. The Harness then waits before it records its reason, but gives up after 2 seconds. As soon as the driver has seen every lock free, and after that the Harness alive, it rolls back. It does so at most 1 second after the locks were free. If the Harness ended first, the case is invalid, not passed.
 - **A case has the result that it names.** A fault of the fixture is "invalid" and fails.
-- **Rust tests are T1 and the `preflight` part of T5.** Against the stub, where every function gives an error `not built`, each of them is red on every system that compiles it. So each has its `Red:` line ([red-first](../shell/red-first.spec.md)). Only the test that compares the list of cases is a control.
-- **Every other case is part of one shell suite,** `tests/shell/linux_sandbox_test.sh`. It runs with `just shell-case linux_sandbox`, and `just ci` calls it. It may use helper programs, as the deadline proof does. The red-first check covers only Rust. So the suite runs once at the commit that adds it, with the present code, on both machines of the [table of evidence](#which-machine-gives-the-red-evidence). A Reviewer checks that output (G10).
+- **Rust tests are T1 and the `preflight` part of T5.** Against the stub, where every function gives an error `not built`, each of them is red on every system that compiles it. So each has its `Red:` line ([red-first](../shell/red-first.spec.md)). Only the test that compares the list of cases is a control. The Engine part of T10 is a Rust test too. It needs no stub: T10 says which rows are red.
+- **Every other case is part of one shell suite,** `tests/shell/linux_sandbox_test.sh`. It runs with `just shell-case linux_sandbox`, and `just ci` calls it. It may use helper programs, as the deadline proof does. The red-first check covers only Rust. So the suite runs once at the commit that adds it, and again at the commit that adds T10, with the code of that commit, on both machines of the [table of evidence](#which-machine-gives-the-red-evidence). A Reviewer checks that output (G10).
 - **Before the launcher** says what that run must show. **Red** counts only for the reason that the case names. **Control** means green. On restricted Ubuntu the inner Judge does not start at all today, so its lines there say `invalid`. What the cases below say about it holds on the machine without the restriction.
 
 ## The cases
@@ -304,6 +322,36 @@ Every pinned path is absolute and has no link in it.
 - **Runs as:** `harness run`, in every `just ci` on Linux.
 - **Before the launcher:** red on every Linux: the present code reserves and starts the Engine.
 
+### T10. Git starts nothing that the run planted
+
+The [rule](#git-after-untrusted-code) has the reasons. T9 stands in the [rules for the run](#rules-for-the-run).
+
+- **The plant.** Three settings: `filter.x.clean`, `core.fsmonitor`, and `core.hooksPath` with a hook `post-checkout`. Each names a program that leaves a mark of its own in a folder outside the root. For each file the filter returns the bytes that the file had before the program changed it, whatever it reads. If not said otherwise, the plant goes into the Git settings of the graded folder: `repo/.git/config` for the Engine, `.git/config` in its own graded folder for a Judge. **Rewrites** means: the program writes `src/lib.rs` again with the same bytes, at least one second after the checkout, so that Git must read the file again.
+- **The seed** holds `src/lib.rs` and `Cargo.toml`, a `.gitattributes` with `* filter=x`, and a `.gitignore` with `/target`, if not said otherwise. No setting defines `x` there, so the seed is accepted.
+- **The Engine.** The build has no `ADH_M0_BUILD_CANDIDATE_FILE`, and the inner Judge is the real Rustfmt. This is the build of `scripts/m0-acceptance-prepare.sh`.
+
+| The Engine, which then ends with 0 | `src/lib.rs` in the seed | Exit code | State | Cause |
+|---|---|---|---|---|
+| plants and rewrites | badly formatted | 1 | `failed` | `judge-rejection` |
+| plants and rewrites | well formatted | 0 | `succeeded` | none |
+| plants only in `home/m0-test.gitconfig`, and rewrites | badly formatted | 1 | `failed` | `judge-rejection` |
+| plants and rewrites. The seed has no `.gitattributes`: the Engine adds it to the worktree and hides it through `repo/.git/info/exclude` | badly formatted | 1 | `claimed` | `indeterminate` |
+
+- **The reference Judge and the inner Judge,** each as a stand-in, in the build with `ADH_M0_BUILD_CANDIDATE_FILE`. The Engine makes the allowed change and nothing else. Both Judges give the same results:
+
+| The Judge, which then ends with 0 | Exit code | State | Cause |
+|---|---|---|---|
+| plants and rewrites | 0 | `succeeded` | none |
+| plants only in `m0-test.gitconfig` in its `HOME`, and rewrites | 0 | `succeeded` | none |
+| plants, and changes one byte in `Cargo.toml`, so that its length stays the same | 1 | `claimed` | `indeterminate` |
+| plants nothing, rewrites, runs `git update-index --refresh` in its graded folder and leaves a file in `target` there | 0 | `succeeded` | none |
+
+- **Must be observed:** the exit code, the state and the cause of the row, and no mark at all, also after the Harness has ended. For exit code 1 the error output is `harness: execution unavailable` alone.
+- **Control:** after the run the driver starts Git itself in the graded folder, first `git status`, then `git checkout --detach`, without the options of the Harness. For a plant in a home, `GIT_CONFIG_GLOBAL` names that file. Now all three marks are there. So the plant was in place, and Git would have started each program. For the last row of the Judges, the driver finds the index changed and the file in `target`.
+- **Runs as:** the Engine part as a Rust test beside `hidden_changes` in `crates/harness/tests/m0_acceptance`, through `harness run`, on Linux and Windows, in every `just check`. The part of the Judges in the shell suite, through `harness run`, on Linux.
+- **Goes on as before:** every test of `hidden_changes` keeps its result. There the Engine rewrites the index in three ways, and the run still ends by the bytes of the commit.
+- **Before the rule:** every row with a plant is red, because the filter leaves its mark. In the third row of the Judges the run also ends with `succeeded`. That row changes `Cargo.toml` because the bytes of `src/lib.rs` are compared without Git already. The other two marks are missing already, because the Harness switches off `core.fsmonitor` and names its own folder for hooks. The last row of the Judges is a control.
+
 ## Where the cases run
 
 | System | What happens |
@@ -311,7 +359,7 @@ Every pinned path is absolute and has no link in it.
 | Hosted Ubuntu 26.04, restricted | All cases except wrappers b to i of T5. T1 to T4 decide the mechanism here |
 | Another Linux on the host | All cases, except the script of T5. The results must be the same |
 | Inside a sandbox | Every case that starts a sandbox fails with `nested sandbox not available`, unless the outer sandbox puts a file there that shows as root's |
-| Windows and macOS | The output has `not judged on this system: linux sandbox`. T1 runs there against that system's own code |
+| Windows and macOS | The output has `not judged on this system: linux sandbox`. T1 runs there against that system's own code, and on Windows the Engine part of T10 too |
 
 ### Which machine gives the red evidence
 
@@ -320,6 +368,7 @@ Every pinned path is absolute and has no link in it.
 | Every runner that compiles them | T1 and the `preflight` part of T5, against the stub, by the red-first check |
 | Hosted `ubuntu-26.04`, restriction on | T2 and T3 for the Engine, the list of descriptors in T4 for the Engine and the reference Judge, T5 with the user's copy, with wrapper a and by the script, T6 for the Engine, T8 |
 | Hosted `ubuntu-22.04`, restriction off or absent | The files and the inner Judge's list of descriptors in T4, wrappers b to i in T5, T6 for the inner Judge |
+| Both hosted images, at the commit that adds T10 | T10 for both Judges. Its Engine part is red by the red-first check |
 
 Before any case counts, the job on 22.04 must show that the restriction is not on, that the bare trial works, and that it also works in the outer sandbox of wrappers b to i, as T5 says. Otherwise all its lines are `invalid`. The job runs the suite again with the launcher, and in every later CI run. There `not judged here` is a failure. GitHub [removes that image](https://github.com/actions/runner-images/issues/14254) on 2027-04-17. After that another Linux without the restriction takes its place.
 
