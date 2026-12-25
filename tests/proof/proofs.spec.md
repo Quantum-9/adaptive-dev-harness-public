@@ -64,8 +64,8 @@ In temporary fixtures that use the repo's own lint and profile settings (the wor
 - `core.hooksPath` is `.githooks` (setup sets it).
 - In a fresh repository built from the project's files:
   - commit-msg rejects a message without a line starting with `Why: ` followed by a reason, and one whose `Why: ` is followed only by whitespace; it also rejects `Why: control`, `Why: availability`, and declaration-only messages, including a declaration with a test pair and explanation but no separate commit reason. Accept a real reason with or without a trailing CR, alone or alongside a declaration. Reviewers judge substance beyond the hook's syntax check;
-  - pre-commit runs `just lint` (no tests, so a red-first commit passes);
-  - pre-push runs `just check`.
+  - pre-commit runs `sh scripts/preflight-env.sh` and then `just lint` (no tests, so a red-first commit passes);
+  - pre-push runs `sh scripts/preflight-env.sh` and then `just check`.
 
 It needs the network (cargo-deny fetches its advisory database), so it runs without the dead-proxy variables.
 
