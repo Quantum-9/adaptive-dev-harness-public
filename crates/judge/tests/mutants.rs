@@ -22,21 +22,148 @@ const FILES: [&str; 6] = [
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
-struct Scratch(PathBuf);
+type RemoveTree = fn(&Path) -> io::Result<()>;
+
+#[derive(Clone, Copy)]
+enum DirectoryCreation {
+    Exclusive,
+    WithParents,
+}
+
+impl DirectoryCreation {
+    fn run(self, path: &Path) -> io::Result<()> {
+        match self {
+            Self::Exclusive => fs::create_dir(path),
+            Self::WithParents => fs::create_dir_all(path),
+        }
+    }
+}
+
+struct Scratch<R: Fn(&Path) -> io::Result<()> = RemoveTree>(PathBuf, R);
 
 impl Scratch {
     fn new() -> io::Result<Self> {
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("judge-mutants-{}-{n}", std::process::id()));
-        fs::create_dir_all(&dir)?;
-        Ok(Self(dir))
+        Self::at_with(dir, DirectoryCreation::run, |path| fs::remove_dir_all(path))
     }
 }
 
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        fs::remove_dir_all(&self.0).ok();
+impl<R: Fn(&Path) -> io::Result<()>> Scratch<R> {
+    fn at_with(
+        dir: PathBuf,
+        create: impl Fn(DirectoryCreation, &Path) -> io::Result<()>,
+        remove_tree: R,
+    ) -> io::Result<Self> {
+        create(DirectoryCreation::Exclusive, &dir)?;
+        Ok(Self(dir, remove_tree))
     }
+}
+
+impl<R: Fn(&Path) -> io::Result<()>> Drop for Scratch<R> {
+    fn drop(&mut self) {
+        let cleanup = (self.1)(&self.0);
+        if std::thread::panicking() {
+            if let Err(error) = cleanup {
+                use std::io::Write as _;
+
+                let path = self.0.display();
+                if let Err(report_error) = writeln!(
+                    io::stderr().lock(),
+                    "failed to remove scratch root {path}: {error}"
+                ) {
+                    drop(writeln!(
+                        io::stdout().lock(),
+                        "failed to remove scratch root {path}: {error}; stderr: {report_error}"
+                    ));
+                }
+            }
+        } else {
+            assert!(
+                cleanup.is_ok(),
+                "failed to remove scratch root {}: {cleanup:?}",
+                self.0.display()
+            );
+        }
+    }
+}
+
+#[test]
+fn scratch_does_not_adopt_an_existing_root() {
+    use std::cell::{Cell, RefCell};
+    use std::collections::BTreeSet;
+
+    let root = PathBuf::from("modeled-scratch");
+    let expected_entries = BTreeSet::from([root.clone(), root.join("original-data")]);
+    let entries = RefCell::new(expected_entries.clone());
+    let cleanup_requested = Cell::new(false);
+    let observed = Scratch::at_with(
+        root,
+        |creation, path| {
+            let mut entries = entries.borrow_mut();
+            match creation {
+                DirectoryCreation::Exclusive if entries.contains(path) => {
+                    Err(io::ErrorKind::AlreadyExists.into())
+                }
+                DirectoryCreation::Exclusive | DirectoryCreation::WithParents => {
+                    entries.insert(path.to_owned());
+                    Ok(())
+                }
+            }
+        },
+        |_| {
+            cleanup_requested.set(true);
+            Ok(())
+        },
+    )
+    .map(drop)
+    .map_err(|error| error.kind());
+
+    assert_eq!(
+        observed,
+        Err(io::ErrorKind::AlreadyExists),
+        "judge scratch must reject a root it did not acquire"
+    );
+    assert_eq!(entries.into_inner(), expected_entries);
+    assert!(
+        !cleanup_requested.get(),
+        "unowned judge scratch requested cleanup"
+    );
+}
+
+#[test]
+fn scratch_removes_its_owned_root_after_use() -> io::Result<()> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(io::Error::other)?;
+    let parent = std::env::temp_dir().join(format!(
+        "adh-judge-contract-{}-{}",
+        std::process::id(),
+        now.as_nanos()
+    ));
+    DirectoryCreation::Exclusive.run(&parent)?;
+    let root = parent.join("scratch");
+    let scratch = Scratch::at_with(root.clone(), DirectoryCreation::run, |path| {
+        fs::remove_dir_all(path)
+    })?;
+    let payload_dir = root.join("nested").join("child");
+    let payload = payload_dir.join("payload");
+    let contents = DirectoryCreation::WithParents
+        .run(&payload_dir)
+        .and_then(|()| fs::write(&payload, b"owned"))
+        .and_then(|()| fs::read(&payload));
+    drop(scratch);
+    let residual = fs::symlink_metadata(root)
+        .map(|_| ())
+        .map_err(|error| error.kind());
+    let parent_cleanup = fs::remove_dir(&parent);
+    assert_eq!(contents?.as_slice(), b"owned");
+    assert_eq!(
+        residual,
+        Err(io::ErrorKind::NotFound),
+        "owned judge scratch was not removed"
+    );
+    parent_cleanup
 }
 
 fn config(cases: u32, seed: u64) -> Config {

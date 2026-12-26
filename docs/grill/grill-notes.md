@@ -89,7 +89,7 @@ Q3: [ADR-0001](../adr/0001-hand-built-judge.md) covers initial supervised Judge 
 
 ### Round 58: environment checks and size accounting
 
-Q1, Q2, Q21, Q23 and Q24: keep installation minimal. Verify setup tools by full path, pinned release and checksum. The M0 Rust preflight must reject unexpected environment, configuration and override sources, check tool identity rather than version strings alone, validate host and compiler relationships and investigate per-user nextest configuration. See [pending controls](judge-bootstrap.md#cases-reserved-for-m0). Q19 counts nonblank lines separately for the Judge, shell and tests; exclude generated lockfiles and documentation. Q20 applies ShellCheck and shfmt to production and test scripts. Keep test-only findings on the Tester side. CI checks workflow syntax separately.
+Q1, Q2, Q21, Q23 and Q24: keep installation minimal. Verify setup tools by full path, pinned release and checksum. The M0 Rust preflight must reject unexpected environment, configuration and override sources, check tool identity rather than version strings alone, validate host and compiler relationships and investigate per-user nextest configuration. Since 2026-12-23 the environment part runs in `sh` instead of Rust, for the reason in [ADR-0032](../adr/0032-recurring-findings-become-checks.md#rule-2-is-not-written-in-rust). See [pending controls](judge-bootstrap.md#cases-reserved-for-m0). Q19 counts nonblank lines separately for the Judge, shell and tests; exclude generated lockfiles and documentation. Q20 applies ShellCheck and shfmt to production and test scripts. Keep test-only findings on the Tester side. CI checks workflow syntax separately.
 
 ### Round 59: supervision and test ownership
 
@@ -160,7 +160,77 @@ Each decision names the fence: the reason behind the rule that it changes.
     - **Order of the later check.** GPT reads the critical path first: the Engine adapters, the offline controller, the Linux sandbox, the real run. Then the rest of the register.
     - **Lint rules.** Rules 5, 7 and 11 of ADR-0032 stay in M0.
     - **Access rights of the fixture.** The controller checks them on every file and folder of the fixture, not only on the folders that ADR-0018 names. Fence: ADR-0014 asks for a protected fixture, and ADR-0018 names five folders because it describes how to make one. A loose file deeper down could be changed by another user before it is read.
+18. **Before the first real run (2026-12-25).**
+    - **Tests of hostile escapes come in M0, before the first real run.** Real runs in M0 are Linux only, so the Linux attempts are needed now, and those for Windows and macOS before a real Engine first runs there. The throwaway VM of that run is a second layer and stands in only for the install self-test, the second observer and the version tracking of ADR-0029, which stay in M1. Fence: a VM limits the damage of an escape but doesn\x27t show one.
+    - **The network inside that VM may stay open until the Engine reaches only its provider.** The VM holds only the task and the login token, and the owner cancels the token right after the run. What only that later step closes is a known gap, never a pass.
+    - **After that step the token stays outside the sandbox.** The Harness adds it to the requests to the provider, and the Engine never holds it. Fence: a token in the sandbox can leave it in a form that no search finds.
+    - **The nested sandbox.** Inside a sandbox the owner of `bwrap` is hidden. It may be accepted only when the outer launcher, after its full check, has passed in the fingerprint of the same file, read-only. Fence: any wider rule trusts an unknown owner. Not built yet: it costs more than a small slice.
+    - **Variables of `just`.** The preflight and both hooks refuse each name that starts with `JUST`. Fence: `JUST_NO_DEPS=true` let a hook pass without a check.
+    - **The compiler enforces every lint that we deny,** with `-F` in place of `-D` in our own code, together with lint rule 1 of ADR-0032. Fence: with `-D`, an `allow` that a macro hides is not seen. The reader of the Judge stays, because the compiler sees nothing behind `cfg(not(clippy))`.
+    - **M1, only recorded:** a list of allowed sites for each task, blocked by default, through the Harness and with a log. Dependencies are fetched before the run and are read-only for the Engine.
 
 ## Publication boundary
 
 Release follows completion and testing, owner approval, project licensing, dependency and attribution review, a real independent maintenance identity, enforceable ownership and CI. Verify external contributions, documentation, disclosure and conduct processes, release signing, provenance, and secret-free fork handling before publication. The [development snapshot policy](../../README.md#review-and-release-boundary) distinguishes public source visibility from a tested release. This sanitized design record does not authorize a release.
+
+## Round 61 — Mathematical verification (owner decisions, 2026-12-19)
+
+- **Gate.** Start proofs and automated checks alongside the relevant controller code. Require both before offline M0 acceptance, not before earlier implementation or tests. Keep the existing Judge, acceptance, drift-review and runtime isolation gates. See rounds 33–36 (done and testing), round 40 (bootstrap steps 6–9), Rust G10, and round 60 (decision A, items 5–6).
+- **M0 scope.** Prove two rules: (1) no task dispatch before durable authorization; (2) no second dispatch for the same attempt after a crash or restart. If the earlier outcome is unknown, pause and reconcile rather than retry. This makes round 40’s SQLite run record and round 43’s idempotent, resumable task steps precise. State the launcher assumptions; a proof about the controller alone does not establish what the launcher did.
+- **Evidence.** Require an independently reviewed mathematical proof that states its assumptions and shows the rules hold initially and that each allowed transition, including recovery, preserves them. Require automated checks against the actual Rust implementation. Bounded model checking may support the proof but is not, on its own, a general proof. Verify Docker and OS isolation separately on the real runtime.
+- **Later milestones.** Apply the same proof-and-test requirement to safety-critical rules added or changed in M1, M2 or M3. Do not require new proofs for unrelated components.
+
+## Offline M0 deadline and recovery (owner decision, 2026-12-21)
+
+[ADR 0017](../adr/0017-whole-run-deadline.md) extends Round 61 for the disposable offline fixture. First failure wins. Under the Supervisor state lock resolve due limits, then latch a nonzero Engine exit or Judge rejection before either store write. A delayed write cannot turn that cause into timeout. Require separate red-first regressions for both, controlled deadline and real contention checks, Supervisor properties, seeded replay and at least 100 real Controller kills with restarts per OS.
+
+Two limits are accepted for offline M0 only.
+
+- **Stalled disk** — A nonreturning OS disk write may delay CLI exit. Revisit in M1 with process isolation.
+- **Windows descendants after a controller crash** — Windows kills the Job on last handle close, but restart cannot prove all descendants gone. Restart still refuses dispatch. Close this gap before any real agent on Windows.
+
+Neither exception permits false success or a second dispatch. Keep all other evidence, severity and acceptance gates unchanged.
+
+## Offline M0 candidate
+
+The stub description above records the earlier snapshot. The public candidate
+covers one offline slice with an inert Engine. [ADR 0018](../adr/0018-self-contained-acceptance.md)
+supersedes pre-Nextest fixture preparation and handoff. Linux and Windows
+require supervised dispatch evidence. macOS requires pinned refusal.
+Publication confers no acceptance, merge approval or gate waiver.
+
+### M0 adapter scope
+
+On 2026-12-21 the owner superseded the earlier adapter deferral. Both real
+Claude Code and Codex are required later in M0, outside this fixture slice.
+
+### Round 40
+
+Bootstrap steps 6–9 require a real CLI acceptance test with a stub Engine
+first, then successive reviewed slices for the CLI, worktree, supervision,
+gate, SQLite and Windows Job Objects. Require checks across Linux, Windows
+and macOS, audit protected paths, skips and test counts, then run one real
+task on the Harness itself before stage0. Owner promotion remains required.
+
+Round 61 cites rounds 33–36 for done and testing, and Round 43 for
+idempotent, resumable task steps.
+
+### Round 62
+
+[ADR 0003](../adr/0003-setup-auto-install-fence.md) requires setup to disable
+implicit toolchain installation before any command runs.
+
+### Round 63
+
+[ADR 0004](../adr/0004-gate-fixture-startup.md) isolates the gate fixture
+from inherited Git settings while retaining fixture-selected indexes.
+
+### Round 64
+
+[ADR 0005](../adr/0005-setup-fixture-git-isolation.md) covers setup fixture
+isolation and opt-in startup verification.
+
+### Round 65
+
+[ADR 0006](../adr/0006-rust-test-scratch-ownership.md) requires exclusive
+acquisition before Rust test fixtures may clean up scratch trees.

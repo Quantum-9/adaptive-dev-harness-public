@@ -1,5 +1,6 @@
 use std::error::Error;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -15,8 +16,48 @@ const CAP: &str = "cap harness-os 500\n";
 
 static NEXT_FIXTURE: AtomicUsize = AtomicUsize::new(0);
 
-struct Fixture {
+type RemoveTree = fn(&Path) -> io::Result<()>;
+
+#[derive(Clone, Copy)]
+enum DirectoryCreation {
+    Exclusive,
+    WithParents,
+}
+
+impl DirectoryCreation {
+    fn run(self, path: &Path) -> io::Result<()> {
+        match self {
+            Self::Exclusive => fs::create_dir(path),
+            Self::WithParents => fs::create_dir_all(path),
+        }
+    }
+}
+
+struct Fixture<R: Fn(&Path) -> io::Result<()> = RemoveTree> {
     dir: PathBuf,
+    remove_tree: Option<R>,
+}
+
+#[derive(Debug)]
+struct FixtureSetupError {
+    setup: io::Error,
+    cleanup: io::Error,
+}
+
+impl std::fmt::Display for FixtureSetupError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "{}; scratch root cleanup also failed: {}",
+            self.setup, self.cleanup
+        )
+    }
+}
+
+impl std::error::Error for FixtureSetupError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.setup)
+    }
 }
 
 impl Fixture {
@@ -27,8 +68,7 @@ impl Fixture {
             "fitness-fixture-{}-{id}-{nanos}",
             std::process::id()
         ));
-        fs::create_dir_all(dir.join("ws"))?;
-        Ok(Self { dir })
+        Self::at_with(dir, DirectoryCreation::run, |path| fs::remove_dir_all(path))
     }
 
     fn name(&self) -> String {
@@ -85,10 +125,239 @@ impl Fixture {
     }
 }
 
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        fs::remove_dir_all(&self.dir).ok();
+impl<R: Fn(&Path) -> io::Result<()>> Fixture<R> {
+    fn at_with(
+        dir: PathBuf,
+        create: impl Fn(DirectoryCreation, &Path) -> io::Result<()>,
+        remove_tree: R,
+    ) -> Outcome<Self> {
+        create(DirectoryCreation::Exclusive, &dir)?;
+        let mut fixture = Self {
+            dir,
+            remove_tree: Some(remove_tree),
+        };
+        if let Err(setup) = create(DirectoryCreation::WithParents, &fixture.dir.join("ws")) {
+            let error = match fixture.cleanup() {
+                Ok(()) => setup,
+                Err(cleanup) => io::Error::new(setup.kind(), FixtureSetupError { setup, cleanup }),
+            };
+            return Err(error.into());
+        }
+        Ok(fixture)
     }
+
+    fn cleanup(&mut self) -> io::Result<()> {
+        self.remove_tree
+            .take()
+            .map_or(Ok(()), |remove_tree| remove_tree(&self.dir))
+    }
+}
+
+impl<R: Fn(&Path) -> io::Result<()>> Drop for Fixture<R> {
+    fn drop(&mut self) {
+        let cleanup = self.cleanup();
+        if std::thread::panicking() {
+            if let Err(error) = cleanup {
+                use std::io::Write as _;
+
+                let path = self.dir.display();
+                if let Err(report_error) = writeln!(
+                    io::stderr().lock(),
+                    "failed to remove scratch root {path}: {error}"
+                ) {
+                    drop(writeln!(
+                        io::stdout().lock(),
+                        "failed to remove scratch root {path}: {error}; stderr: {report_error}"
+                    ));
+                }
+            }
+        } else {
+            assert!(
+                cleanup.is_ok(),
+                "failed to remove scratch root {}: {cleanup:?}",
+                self.dir.display()
+            );
+        }
+    }
+}
+
+#[test]
+fn fixture_does_not_adopt_an_existing_root() {
+    use std::cell::{Cell, RefCell};
+    use std::collections::BTreeSet;
+
+    let root = PathBuf::from("modeled-fixture");
+    let expected_entries = BTreeSet::from([root.clone(), root.join("original-data")]);
+    let entries = RefCell::new(expected_entries.clone());
+    let cleanup_requested = Cell::new(false);
+    let observed = Fixture::at_with(
+        root,
+        |creation, path| {
+            let mut entries = entries.borrow_mut();
+            match creation {
+                DirectoryCreation::Exclusive if entries.contains(path) => {
+                    Err(io::ErrorKind::AlreadyExists.into())
+                }
+                DirectoryCreation::Exclusive | DirectoryCreation::WithParents => {
+                    entries.insert(path.to_owned());
+                    Ok(())
+                }
+            }
+        },
+        |_| {
+            cleanup_requested.set(true);
+            Ok(())
+        },
+    )
+    .map(drop);
+    let error_kind = observed.as_ref().err().and_then(|error| {
+        std::iter::successors(Some(error.as_ref()), |&cause| cause.source())
+            .find_map(|cause| cause.downcast_ref::<io::Error>().map(io::Error::kind))
+    });
+
+    assert_eq!(
+        error_kind,
+        Some(io::ErrorKind::AlreadyExists),
+        "fitness fixture must reject a root it did not acquire: {observed:?}"
+    );
+    assert_eq!(entries.into_inner(), expected_entries);
+    assert!(
+        !cleanup_requested.get(),
+        "unowned fitness fixture requested cleanup"
+    );
+}
+
+#[test]
+fn fixture_removes_its_owned_root_after_use() -> Outcome {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
+    let parent = std::env::temp_dir().join(format!(
+        "adh-fitness-contract-{}-{}",
+        std::process::id(),
+        now.as_nanos()
+    ));
+    DirectoryCreation::Exclusive.run(&parent)?;
+    let root = parent.join("scratch");
+    let fixture = Fixture::at_with(root.clone(), DirectoryCreation::run, |path| {
+        fs::remove_dir_all(path)
+    })?;
+    let payload_dir = fixture.dir.join("ws").join("nested").join("child");
+    let payload = payload_dir.join("payload");
+    let contents = DirectoryCreation::WithParents
+        .run(&payload_dir)
+        .and_then(|()| fs::write(&payload, b"owned"))
+        .and_then(|()| fs::read(&payload));
+    drop(fixture);
+    let residual = fs::symlink_metadata(root)
+        .map(|_| ())
+        .map_err(|error| error.kind());
+    let parent_cleanup = fs::remove_dir(&parent);
+    assert_eq!(contents?.as_slice(), b"owned");
+    assert_eq!(
+        residual,
+        Err(io::ErrorKind::NotFound),
+        "owned fitness fixture was not removed"
+    );
+    parent_cleanup?;
+    Ok(())
+}
+
+const SETUP_FAILURE: &str = "synthetic workspace setup failure";
+const CLEANUP_FAILURE: &str = "synthetic scratch cleanup failure";
+
+struct SetupFailure {
+    diagnostics: Vec<String>,
+    cleanup_requests: Vec<PathBuf>,
+    entries: std::collections::BTreeSet<PathBuf>,
+}
+
+fn failed_workspace_setup(root: &Path, sibling: &Path, cleanup_fails: bool) -> SetupFailure {
+    use std::cell::RefCell;
+    use std::collections::BTreeSet;
+
+    let entries = RefCell::new(BTreeSet::from([sibling.to_owned()]));
+    let cleanup_requests = RefCell::new(Vec::new());
+    let result = Fixture::at_with(
+        root.to_owned(),
+        |creation, path| {
+            let mut entries = entries.borrow_mut();
+            if path == root {
+                if matches!(creation, DirectoryCreation::Exclusive) && entries.contains(path) {
+                    return Err(io::ErrorKind::AlreadyExists.into());
+                }
+                entries.insert(path.to_owned());
+                return Ok(());
+            }
+            if matches!(creation, DirectoryCreation::WithParents) {
+                entries.insert(root.to_owned());
+            }
+            entries.insert(path.to_owned());
+            Err(io::Error::other(SETUP_FAILURE))
+        },
+        |path| {
+            cleanup_requests.borrow_mut().push(path.to_owned());
+            if cleanup_fails {
+                return Err(io::Error::other(CLEANUP_FAILURE));
+            }
+            entries
+                .borrow_mut()
+                .retain(|entry| !entry.starts_with(path));
+            Ok(())
+        },
+    )
+    .map(drop);
+    let diagnostics = result.err().map_or_else(Vec::new, |error| {
+        std::iter::successors(Some(error.as_ref()), |&cause| cause.source())
+            .map(ToString::to_string)
+            .collect()
+    });
+    SetupFailure {
+        diagnostics,
+        cleanup_requests: cleanup_requests.into_inner(),
+        entries: entries.into_inner(),
+    }
+}
+
+#[test]
+fn fixture_cleans_up_only_its_owned_root_when_workspace_setup_fails() {
+    let root = PathBuf::from("modeled-owned-fixture");
+    let sibling = PathBuf::from("modeled-other-owner");
+    let observed = failed_workspace_setup(&root, &sibling, false);
+    assert!(
+        observed
+            .diagnostics
+            .iter()
+            .any(|text| text.contains(SETUP_FAILURE)),
+        "fitness fixture lost the workspace setup error: {:?}",
+        observed.diagnostics
+    );
+    assert_eq!(
+        observed.cleanup_requests,
+        [root],
+        "partial workspace setup must request cleanup of only the acquired fitness root"
+    );
+    assert_eq!(
+        observed.entries,
+        std::collections::BTreeSet::from([sibling])
+    );
+}
+
+#[test]
+fn fixture_reports_both_workspace_setup_and_cleanup_failures() {
+    let root = PathBuf::from("modeled-owned-fixture");
+    let sibling = PathBuf::from("modeled-other-owner");
+    let observed = failed_workspace_setup(&root, &sibling, true);
+    for failure in [SETUP_FAILURE, CLEANUP_FAILURE] {
+        assert!(
+            observed
+                .diagnostics
+                .iter()
+                .any(|text| text.contains(failure)),
+            "fitness fixture must retain both diagnostics; missing {failure}: {:?}",
+            observed.diagnostics
+        );
+    }
+    assert_eq!(observed.cleanup_requests, [root]);
+    assert!(observed.entries.contains(&sibling));
 }
 
 fn cargo(directory: &Path, args: &[&str]) -> Outcome<Vec<u8>> {

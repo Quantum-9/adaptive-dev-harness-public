@@ -1,0 +1,195 @@
+use crate::containment::Ending;
+use crate::native_boundary::plain_path;
+use std::ffi::{OsStr, OsString};
+use std::io;
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::OwnedHandle;
+use std::path::Path;
+use std::thread;
+use std::time::Duration;
+
+fn wide_z(value: &OsStr) -> io::Result<Vec<u16>> {
+    let mut words: Vec<_> = value.encode_wide().collect();
+    if words.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "NUL in Windows argument",
+        ));
+    }
+    words.push(0);
+    Ok(words)
+}
+
+fn quote(value: &OsStr, output: &mut Vec<u16>) -> io::Result<()> {
+    const QUOTE: u16 = b'"' as u16;
+    const SLASH: u16 = 92;
+    output.push(QUOTE);
+    let mut slashes = 0;
+    for word in value.encode_wide() {
+        match word {
+            0 => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "NUL in Windows argument",
+                ));
+            }
+            SLASH => slashes += 1,
+            _ => {
+                let count = if word == QUOTE {
+                    slashes * 2 + 1
+                } else {
+                    slashes
+                };
+                output.extend(std::iter::repeat_n(SLASH, count));
+                output.push(word);
+                slashes = 0;
+            }
+        }
+    }
+    output.extend(std::iter::repeat_n(SLASH, slashes * 2));
+    output.push(QUOTE);
+    Ok(())
+}
+
+pub(super) fn system_root() -> io::Result<&'static Path> {
+    option_env!("SystemRoot")
+        .map(Path::new)
+        .filter(|path| path.is_absolute())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "missing absolute SystemRoot"))
+}
+
+fn private_environment(home: &Path, temp: &Path) -> io::Result<Vec<u16>> {
+    let system = system_root()?;
+    let mut block = Vec::new();
+    for (name, value) in [
+        ("HOME", home.as_os_str()),
+        ("SystemRoot", system.as_os_str()),
+        ("TEMP", temp.as_os_str()),
+        ("TMP", temp.as_os_str()),
+        ("USERPROFILE", home.as_os_str()),
+    ] {
+        let mut field = OsString::from(name);
+        field.push("=");
+        field.push(value);
+        block.extend(wide_z(&field)?);
+    }
+    block.push(0);
+    Ok(block)
+}
+
+pub(super) fn start(
+    executable: &Path,
+    arguments: &[OsString],
+    cwd: &Path,
+    [home, temp]: [&Path; 2],
+    output: Option<OwnedHandle>,
+    epoch: &std::fs::File,
+    permit: impl FnOnce() -> io::Result<()>,
+) -> io::Result<harness_os::WindowsJob> {
+    let mut line = Vec::new();
+    quote(executable.as_os_str(), &mut line)?;
+    for argument in arguments {
+        line.push(u16::from(b' '));
+        quote(argument, &mut line)?;
+    }
+    line.push(0);
+    let executable = wide_z(executable.as_os_str())?;
+    let cwd = wide_z(plain_path(cwd)?.as_os_str())?;
+    let environment = private_environment(home, temp)?;
+    harness_os::start_windows_wide(
+        &executable,
+        &mut line,
+        &cwd,
+        &environment,
+        output,
+        epoch,
+        permit,
+    )
+}
+
+pub(super) fn run_judge_process(
+    executable: &Path,
+    arguments: &[OsString],
+    cwd: &Path,
+    home: &Path,
+    temp: &Path,
+    output: Option<OwnedHandle>,
+    stage: &crate::lifecycle::Stage<'_>,
+) -> io::Result<Ending> {
+    let marker = temp.join("judge.stop");
+    if marker.symlink_metadata().is_ok() {
+        return Err(io::Error::other("Judge stop path is already occupied"));
+    }
+    stage.check()?;
+    let job = stage.run.launch(Some(marker), |_| {
+        start(
+            executable,
+            arguments,
+            cwd,
+            [home, temp],
+            output,
+            stage.run.epoch_file()?,
+            || stage.check(),
+        )
+    })?;
+    wait(job, stage)
+}
+
+fn wait(
+    job: std::sync::Arc<harness_os::WindowsJob>,
+    stage: &crate::lifecycle::Stage<'_>,
+) -> io::Result<Ending> {
+    while job.active()? != 0 {
+        stage.check()?;
+        thread::sleep(Duration::from_millis(5));
+    }
+    Ending::of(&stage.run.quiet(job)?)
+}
+
+pub(super) fn git(
+    command: &std::process::Command,
+    stage: &crate::lifecycle::Stage<'_>,
+) -> io::Result<Vec<u8>> {
+    let mut line = Vec::new();
+    quote(command.get_program(), &mut line)?;
+    for arg in command.get_args() {
+        line.push(32);
+        quote(arg, &mut line)?;
+    }
+    line.push(0);
+    let executable = wide_z(command.get_program())?;
+    let directory = command
+        .get_current_dir()
+        .ok_or(io::ErrorKind::InvalidInput)?;
+    let cwd = wide_z(directory.as_os_str())?;
+    let mut fields = Vec::new();
+    for (name, value) in command.get_envs() {
+        let mut entry = name.to_owned();
+        entry.push("=");
+        entry.push(value.ok_or(io::ErrorKind::InvalidInput)?);
+        fields.push(entry);
+    }
+    fields.sort_by_cached_key(|s| s.to_string_lossy().to_ascii_uppercase());
+    let mut environment = Vec::new();
+    for field in fields {
+        environment.extend(wide_z(&field)?);
+    }
+    environment.push(0);
+    let (reader, writer) = std::io::pipe()?;
+    let child = stage.run.launch(None, |_| {
+        harness_os::start_windows_wide(
+            &executable,
+            &mut line,
+            &cwd,
+            &environment,
+            Some(writer.into()),
+            stage.run.epoch_file()?,
+            || stage.check(),
+        )
+    })?;
+    let bytes = crate::worktree::drain(reader)?;
+    if wait(child, stage)? != Ending::Exited(0) {
+        return Err(io::Error::other("private Git command refused"));
+    }
+    Ok(bytes)
+}

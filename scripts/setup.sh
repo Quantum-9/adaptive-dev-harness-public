@@ -1,15 +1,15 @@
 set -eu
+# EXTERNAL: https://rust-lang.github.io/rustup/environment-variables.html Prevent implicit toolchain installs during version checks.
+RUSTUP_AUTO_INSTALL=0
+export RUSTUP_AUTO_INSTALL
 case $0 in
 */*) setup_dir=${0%/*} ;;
 *) setup_dir=. ;;
 esac
 . "$setup_dir/pins.sh"
 . "$setup_dir/git-env.sh"
-# EXTERNAL: https://rust-lang.github.io/rustup/environment-variables.html Prevent implicit toolchain installs during version checks.
-RUSTUP_AUTO_INSTALL=0
-export RUSTUP_AUTO_INSTALL
+. "$setup_dir/toolchain.sh"
 
-setup_tab=$(printf '\t')
 setup_cr=$(printf '\r')
 setup_log=target/setup/setup.log
 
@@ -157,13 +157,7 @@ true 2>/dev/null >"$setup_log" || setup_fail "'create $setup_log' failed: no log
 
 pins_load .config/pins.txt
 
-setup_override=$(awk 'BEGIN {
-	for (name in ENVIRON)
-		if (toupper(name) == "RUSTUP_TOOLCHAIN") print name
-}') || setup_fail "cannot inspect environment"
-if [ -n "$setup_override" ]; then
-	setup_fail "RUSTUP_TOOLCHAIN is set; unset it so rust-toolchain.toml chooses the toolchain"
-fi
+sh "$setup_dir/preflight-env.sh" >>"$setup_log" || exit 1
 
 if [ -n "${CARGO_HOME:-}" ]; then
 	setup_bin=$CARGO_HOME/bin
@@ -207,39 +201,16 @@ setup_run "$setup_file" -y --no-modify-path --default-toolchain none
 setup_rustup=$setup_bin/rustup$setup_exe
 setup_version rustup "$setup_rule" "$setup_want" "$setup_rustup" --version
 setup_run "$setup_rustup" set auto-self-update disable
-setup_capture "$setup_rustup" override list
-while IFS= read -r setup_l || [ -n "$setup_l" ]; do
-	setup_l=${setup_l%"$setup_cr"}
-	[ "$setup_l" != "no overrides" ] || continue
-	setup_o=${setup_l%"$setup_tab"*}
-	if [ "${setup_o% }" != "$setup_o" ]; then
-		# EXTERNAL: https://github.com/rust-lang/rustup/blob/1.29.3/src/cli/common.rs#L381 Only a 40-character field can contain padding. Exclude UTF-8 continuation bytes from the count.
-		setup_chars=$(tr -d '\200-\277' <<EOF
-$setup_o
-EOF
-		)
-		if [ "${#setup_chars}" -eq 40 ]; then
-			while [ "${setup_o% }" != "$setup_o" ] && [ ! "$setup_o" -ef . ]; do
-				setup_o=${setup_o% }
-			done
-		fi
-	fi
-	if [ -n "$setup_exe" ]; then
-		setup_win=$setup_o
-		setup_o=$(cygpath -u "$setup_win" 2>>"$setup_log") || setup_failed cygpath -u "$setup_win"
-	fi
-	if [ "$setup_o" -ef . ]; then
-		setup_fail "a rustup directory override is set for this project; remove it with: rustup override unset"
-	fi
-done <"$setup_tmp/out"
 setup_run "$setup_rustup" toolchain install
+setup_capture "$setup_rustup" show active-toolchain
+setup_said=$(cat "$setup_tmp/out")
+toolchain_read "$setup_said"
+[ -n "$toolchain_line" ] || setup_failed "$setup_rustup" show active-toolchain
+toolchain_check setup
+setup_name=${toolchain_line%% *}
 setup_capture "$setup_bin/rustc$setup_exe" -vV
 setup_field host
 [ "$setup_value" = "$setup_triple" ] || setup_fail "rustc host is '$setup_value', expected '$setup_triple'"
-setup_capture "$setup_rustup" show active-toolchain
-setup_name=
-IFS=' ' read -r setup_name _ <"$setup_tmp/out" || :
-setup_name=${setup_name%"$setup_cr"}
 setup_capture "$setup_bin/cargo$setup_exe" -vV
 setup_field release
 [ "$setup_name" = "$setup_value-$setup_triple" ] ||
@@ -272,3 +243,19 @@ done
 
 setup_run git config --local core.hooksPath .githooks
 printf 'setup ok: add %s to PATH\n' "$setup_bin"
+
+[ "$setup_os" = Linux ] || exit 0
+if { /usr/bin/bwrap --unshare-user --unshare-pid --unshare-net --as-pid-1 --die-with-parent --cap-drop ALL --bind / / --dev /dev --proc /proc -- /usr/bin/true; } >"$setup_tmp/out" 2>&1; then
+	printf 'sandbox: ok\n' >&2
+	exit 0
+fi
+printf 'sandbox: not available\n' >&2
+head -n 1 "$setup_tmp/out" >&2
+cat >&2 <<'EOF'
+Ubuntu 25.04 and later: sudo apt install bubblewrap
+Ubuntu 24.04: sudo apt install bubblewrap apparmor-profiles; then look: grep -rn 'bin/bwrap' /etc/apparmor.d; cmp /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/bwrap-userns-restrict; if another file has a profile for /usr/bin/bwrap, or if the two files differ, stop and ask who changed it, and overwrite neither ("No such file" is expected the first time); otherwise: sudo install -m 0644 /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/; sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict
+Ubuntu 22.04, Debian, WSL2: sudo apt install bubblewrap; WSL1 is refused
+Fedora, RHEL: sudo dnf install bubblewrap
+Arch: sudo pacman -S bubblewrap; the kernel linux-hardened blocks it by default: use another kernel or a VM
+Containers: if the Harness refuses there, use the host or a VM
+EOF

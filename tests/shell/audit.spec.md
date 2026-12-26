@@ -162,10 +162,117 @@ For the **compiled inventory**, repeat the same listing with `--ignore-default-f
 - Print non-test findings in commit order, then path, line and kind, with SHA and declaration status. Include kind, path and applicable line number or test pair. A removed pair without a valid declaration has no verified source path. Route its identity only to the Tester, including when the pair looks like a source path.
 - Give the builder only counts for test files and unclassified pairs on stdout, stderr and in the summary log (round 59 Q10). Keep their details in `target/audit/tests.log` for Testers only, each finding with a line number followed by that source line. Read the line from the side its number refers to: P for a removed lint level, C otherwise. So a finding from a deleted or shortened `tests/**/Cargo.toml` is an ordinary finding that can be declared. The summary log `target/audit/audit.log` contains counts in place of test-file details. The count line `N findings in test files` appears only when N is at least 1. Replace both logs on each valid run.
 - Print the totals of all findings, test files included, as `audit: D declared, U undeclared`.
-- Exit 0 with `pass audit` if every finding is declared, including zero findings. Otherwise exit 1 with `FAIL audit: N undeclared findings`.
+- Exit 0 with the [pass line](#no-empty-pass) if every finding is declared, including zero findings, and every file at HEAD is [protected or listed](#protected-by-default). Otherwise exit 1 with `FAIL audit: N undeclared findings`.
 - Exit 2 for usage (expect one verified base commit, no log on bad arguments; an empty BASE or one that starts with `-` is a usage error, even when a ref has that name), Git, parser, clone or listing errors. Name the failing operation and revision, e.g. `audit: test-list-failed REV` with the log path. Git itself can fail while it looks up BASE, for example on a broken `.git/config` or in a checkout that belongs to another user. That is not a wrong base: print `audit: git failed: rev-parse BASE`. The same holds when BASE is a full object ID, a branch or a tag, and the object that it leads to is missing from the repository. A name that Git does not know, or that leads to a file or a tree, is a wrong base. Red-first does the same. Such failures cannot be declared away (G3).
 
 The script follows the shell rules of `pins.sh` (`set -eu`, `LC_ALL=C`, `printf`, no `local`, no `eval`) and never hides a command's exit status inside a pipeline or `$(...)`.
+
+## No empty pass
+
+**Draft, design review by another model family pending.** Rule 1 of [ADR-0032](../../docs/adr/0032-recurring-findings-become-checks.md).
+
+What must be true: the audit says how many commits and files it judged, and a range without a commit never passes.
+
+- The pass line is `pass audit: N commits, F files`. F is the number of files in the tree of HEAD, which [the next section](#protected-by-default) checks.
+- **No commit.** When the range from the merge base to HEAD is empty, also because BASE is ahead of HEAD, exit 2 with `audit: no commits between BASE and HEAD. Commit the change, or name an older base`, with BASE as given.
+- **The cases with zero.** Zero findings pass, because the counts show what was read. An empty test listing at a revision is valid, because each test that it lost is a [finding](#removed-or-skipped-tests).
+
+| Case, in `tests/shell/audit_test.sh`, on Linux, macOS and Windows | Kind |
+|---|---|
+| `range_without_commits_fails`: BASE is HEAD, and BASE is ahead of HEAD | violation |
+| `pass_line_counts_commits_and_files`: exact line | control |
+
+Fix in the same change: `crates/judge/src/history.rs:68-85` accepts an empty range, and `crates/judge/src/audit.rs:208` prints no count. For the Tester: `tests/shell/audit_test.sh:204`, `:614`, `:859`, `:1087` and `:1129` name the old line.
+
+## Protected by default
+
+**Draft, design review by another model family pending.** Rule 3 of [ADR-0032](../../docs/adr/0032-recurring-findings-become-checks.md).
+
+What must be true: every file in the tree of HEAD is protected by [CODEOWNERS](#codeowners-patterns) or matches a line of `.config/unprotected.txt`. So a new check file cannot be forgotten: until somebody decides, the audit fails.
+
+### The list
+
+`.config/unprotected.txt` has one path per line, without blank lines or comments. An empty file is valid and means that every file is protected. Two forms exist:
+
+| Form | Meaning | Example |
+|---|---|---|
+| `/PATH` | exactly this file | `/README.md` |
+| `/crates/NAME/src/` | everything below the source folder of one package | `/crates/harness/src/` |
+
+- No other folder can be listed. A line such as `/crates/` or `/docs/` would let a new check in unseen.
+- A line lists only ordinary files (mode 100644 or 100755). A link or a submodule below a listed folder can bring in anything, so it must be protected.
+- Lines compare the letter case, unlike CODEOWNERS. A difference can then only add an error.
+- Each line must match at least one file at HEAD that CODEOWNERS does not protect. So no line can wait for a later file.
+- CODEOWNERS wins. `crates/harness/src/proofs.rs` stays protected although its folder is listed.
+- `.config/` is protected, so each new line needs a declaration that names an ADR.
+
+The first list is `/README.md` and `/crates/harness/src/`.
+
+### New lines in CODEOWNERS
+
+| Line | Covers |
+|---|---|
+| `**/tests/`, in place of `/tests/shell/`, `/tests/proof/`, `/tests/fitness/`, `/tests/kani/` and `/tests/tla/` | these five, `tests/bans/`, `tests/contract/`, `tests/adapter/`, every `crates/*/tests/`, and any later test folder. The [accepted forms](#codeowners-patterns) have no `*` inside a path, so one line for `crates/*/tests/` is not possible |
+| `/docs/adapters/` | the adapter documents |
+| `/Cargo.lock` | the versions of all dependencies |
+| `**/.gitignore`, and `**/.gitattributes` in place of `/.gitattributes` | also such a file inside a listed source folder, where it could hide other files or change how Git treats them |
+
+### The check
+
+Read the files and their modes with `git ls-tree -r -z HEAD`, and CODEOWNERS and the list from HEAD too. The working tree does not count. Check HEAD only: a file that one commit adds and a later one lists is in order. Do this before the first test listing and print the problems at once, because the listings take minutes. Then go on with the rest.
+
+These problems are no findings, and no `Audit:` line covers them. The way out is always one of the two files. Print each on stderr and in the summary log, list lines first, then files by path. A path with a line break exits 2, as in [the diff](#the-diff-it-reads).
+
+| When | Message |
+|---|---|
+| a file is in neither | `audit: PATH is neither protected nor listed. Add it to .github/CODEOWNERS, or, if no check depends on it, to .config/unprotected.txt` |
+| a listed path is a link or a submodule | `audit: PATH is a link or a submodule, which .config/unprotected.txt cannot list. Replace it with an ordinary file, or add it to .github/CODEOWNERS` |
+| a line has another form | `audit: .config/unprotected.txt:N: 'LINE' is no file and no /crates/NAME/src/. Write one of these two forms` |
+| a line matches no unprotected file | `audit: .config/unprotected.txt:N: 'LINE' matches no unprotected file. Delete the line` |
+| the list is missing at HEAD. This is the only problem then: no file is compared, and N is 1 | `audit: .config/unprotected.txt is missing. Commit it, also when it is empty` |
+| after any of these, exit 1 | `FAIL audit: N problems with protected files` |
+
+When there are undeclared findings too, both `FAIL` lines appear.
+
+The pure part is `Owners::unlisted` in the [library](#library-interface), so that tests can plant files without Git.
+
+### Planted violations and controls
+
+In `crates/judge/tests/owners.rs`, on Linux, macOS and Windows. The first four read the real CODEOWNERS and the real list:
+
+| Case | Kind |
+|---|---|
+| `the_repository_protects_every_test_folder`: `tests/contract/a.rs`, `tests/adapter/a.rs`, `crates/harness/tests/smoke.rs`, `crates/new/tests/x/y.rs` | violation today |
+| `the_repository_protects_lock_ignore_and_attribute_files`: also in `crates/harness/src/`, and `docs/adapters/a.md` | violation today |
+| `a_new_file_that_nobody_listed_is_named`: `crates/newcheck/src/lib.rs`, `docs/new.md`, `newcheck.toml` | violation |
+| `listed_and_protected_files_pass`: `README.md`, `crates/harness/src/main.rs`, `scripts/gate.sh` | control |
+| `a_list_line_of_another_form_is_rejected`: `/`, `/crates/`, `/crates/harness/`, `/docs/`, `/crates/*/src/`, `/crates/a/src/x/`, `**/src/`, `README.md`, an empty line and a final space | violation |
+| `a_list_line_without_an_unprotected_file_is_rejected`: no such file, a folder without its final slash, and only protected files | violation |
+| `a_list_line_in_other_letters_lists_nothing` | violation |
+| `a_listed_link_or_submodule_is_named`: modes 120000 and 160000 below a listed folder and as a listed file. Control: 100644 and 100755 | violation and control |
+| `an_empty_list_passes_when_every_file_is_protected` | control |
+
+In `tests/shell/audit_test.sh`, on Linux, macOS and Windows:
+
+| Case | Kind |
+|---|---|
+| `unlisted_file_fails_and_cannot_be_declared` | violation |
+| `missing_list_is_the_only_problem`: two unlisted files are not named, and N is 1 | violation |
+| `list_in_the_working_tree_does_not_count`: the file is unlisted in HEAD and listed only there | violation |
+| `file_listed_by_a_later_commit_passes` | control |
+| `untracked_file_does_not_count` | control |
+
+### What must be fixed in the same change
+
+- `.github/CODEOWNERS:15` and the missing lines above. Unprotected today are `.gitignore`, `Cargo.lock`, `crates/harness/tests/smoke.rs`, `README.md` and `crates/harness/src/main.rs`. The last two go on the list.
+- For the Tester: every fixture repository of `tests/shell/audit_test.sh` needs a committed `.config/unprotected.txt` that fits its files.
+- Each branch that merges later adds its own files to one of the two.
+
+### Limits
+
+- The rule says that somebody decided, not that the decision was right. A check inside a listed source folder is unprotected. None is there today, and reviewers watch for it.
+- The audit runs through `just audit BASE`, not through `just check`. A Rust test over the real tree cannot do this: cargo-mutants copies the checkout [without `.git`](https://github.com/sourcefrog/cargo-mutants/blob/v27.1.0/src/copy_tree.rs), so it would fail there. Rule 9 of the ADR brings both into one command.
+- CODEOWNERS only names an owner. Until GitHub requires the owner's review, the declaration is the only trace.
 
 ## Library interface
 
@@ -184,6 +291,7 @@ pub fn lint_levels(manifest: &str) -> Result<BTreeMap<String, String>>
 impl Owners {
     pub fn parse(text: &str) -> Result<Self>
     pub fn protects(&self, path: &str) -> bool
+    pub fn unlisted(&self, list: &str, files: &BTreeMap<String, String>) -> Vec<String>
 }
 
 // judge::history
@@ -209,6 +317,7 @@ impl<'a> Review<'a> {
 
 - `hits` picks the rules from the path and returns all comment and suppression findings that a commit gets for a changed file, in any order. `text` is the file at C and `added` holds the line numbers that the diff added. So it covers the rules for [unchanged lines](#findings-on-unchanged-lines) as well: for a Rust file `added` makes no difference. A suppression has the line number of its own word (`allow`, `warn`, `automatically_derived`, `expect`, `clippy`, `rustfmt`, `rustfmt_skip`, `mutants`), and a comment that of its first line. An unchecked file type gives no hits. Only `lint-level`, which compares two versions, is not covered.
 - `lint_levels` maps `member.GROUP.NAME` and `workspace.GROUP.NAME` to the level. It fails on unsupported lint syntax and unknown levels.
+- `unlisted` compares the files of a tree, as path and mode, with CODEOWNERS and the text of `.config/unprotected.txt` ([protected by default](#protected-by-default), draft). It returns the messages in their order, without `audit: ` in front. An empty result means that every file is in order.
 - `Finding` derives `Debug`, `Eq`, `PartialEq`, `Ord` and `PartialOrd`. A finding without a line has `line: 0`. `pair` is set only for `test-ignored` and `test-removed`, whose `path` is the declared path or empty.
 - `adrs` holds the valid `ADR-NNNN` tokens. `report` adds one finding and uses up at most one matching declaration. `path` adds the findings that depend on the path alone, where `status` is Git's `A`, `M`, `D` or `T`. `tests` adds the findings of the two listings, where `paths` maps each changed path to its status.
 - `decode` drops a `skipped-default-filter` suite when `full` is false and rejects it when `full` is true. Here and in every other tool output the Judge reads, a JSON object with a duplicate key is invalid.
@@ -216,7 +325,7 @@ impl<'a> Review<'a> {
 ## Test conventions
 
 - The Rust tests compare these functions with the rules in this spec, with ordinary cases and random input against small separate references. `proc-macro2` is the reference tokenizer for Rust. Use fixed seeds so that every run tests the same input, and turn each failing input into a named case.
-- The runner is `tests/shell/audit_test.sh` (`just shell-case audit`). Include a valid `.github/CODEOWNERS` at each revision, including the base, unless testing missing ownership rules. Use root-relative paths and commit `.gitignore` with `/target` to exclude the logs. Each case builds a fresh temporary Git repository with a base commit and a head commit, then runs `sh "$repo/scripts/audit.sh" BASE` there.
+- The runner is `tests/shell/audit_test.sh` (`just shell-case audit`). Include a valid `.github/CODEOWNERS` at each revision, including the base, unless testing missing ownership rules, and a [list](#protected-by-default) that fits the fixture at HEAD. Use root-relative paths and commit `.gitignore` with `/target` to exclude the logs. Each case builds a fresh temporary Git repository with a base commit and a head commit, then runs `sh "$repo/scripts/audit.sh" BASE` there.
 - `cargo` is faked first on `PATH`, so `cargo nextest list` prints a test list chosen per revision. Each fake starts with `#!/bin/sh` and records its arguments and its working directory. Use the pinned JSON shape, including `rust-suites`, `binary-id`, `status: listed`, `testcases`, `ignored` and `filter-match.status`. A valid empty listing has an empty `rust-suites` object. Check for `declared` or `undeclared`, exact kind and path outside test files and `N findings in test files` for private counts. One real-tool case runs the real `cargo nextest list` on a tiny fixture crate. When cargo is not on `PATH` it prints `skip NAME: cargo not on PATH`.
 - Required named cases:
   - `declarations_are_one_per_finding_in_the_introducing_commit` (missing, partial, wrong kind or path, blank, later declaration, reverted change, all declared)

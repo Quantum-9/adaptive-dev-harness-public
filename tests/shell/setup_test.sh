@@ -2,14 +2,29 @@ set -eu
 LC_ALL=C
 export LC_ALL
 
+fixture_git_test=no
+if [ "${1:-}" = --fixture-git-environment ]; then
+	if [ "$#" -ne 1 ]; then
+		printf '%s\n' 'setup test: --fixture-git-environment takes no other arguments' >&2
+		exit 2
+	fi
+	fixture_git_test=yes
+fi
+
 repo=$(CDPATH='' cd "$(dirname "$0")/../.." && pwd -P)
 work=$(mktemp -d)
+case $(uname -s) in
+MINGW* | MSYS* | CYGWIN*) work=$(cygpath -u "$work") ;;
+esac
 trap 'rm -rf "$work"' EXIT
 passed=0
 failed=0
 skipped=0
 
 for utility in tar chmod cp git sha256sum mkdir mktemp rm tail; do
+	if [ "$utility" = git ] && [ "$fixture_git_test" = yes ]; then
+		continue
+	fi
 	real=$(command -v "$utility")
 	case $utility in
 	tar) REAL_TAR=$real ;;
@@ -31,6 +46,20 @@ else
 	ZIP_PYTHON=python
 fi
 export ZIP_PYTHON
+host_system=$(uname -s)
+bwrap=/usr/bin/bwrap
+trial_line=
+if "$bwrap" --unshare-user --unshare-pid --unshare-net --as-pid-1 --die-with-parent --cap-drop ALL \
+	--bind / / --dev /dev --proc /proc -- /usr/bin/true >"$work/trial" 2>&1; then
+	host_sandbox=usable
+elif [ -e "$bwrap" ]; then
+	host_sandbox=broken
+	IFS= read -r trial_line <"$work/trial" || :
+else
+	host_sandbox=missing
+fi
+awk '/^## /{ section = $0; next } section != "## The Linux sandbox" { next }
+	/^```/{ inside = !inside; next } inside' "$repo/README.md" >"$work/steps"
 
 make_fakes() {
 	cat >"$fakes/dispatch" <<'FAKE'
@@ -43,12 +72,21 @@ case $name in
         command_name=$name ;;
     *) command_name=$0 ;;
 esac
+if [ -n "$EARLY_UTILITIES" ]; then
+    command_name="$name (RUSTUP_AUTO_INSTALL=${RUSTUP_AUTO_INSTALL-<unset>})"
+    printf '%s %s\n' "$command_name" "$*" >> "$FIXTURE/startup-calls"
+fi
 if [ "${RUSTUP_AUTO_INSTALL-}" != 0 ]; then
     printf '%s\n' "$command_name" >> "$FIXTURE/fence-errors"
 fi
 if [ "$PATH" != "$EXPECTED_PATH" ]; then
     printf '%s\n' "$command_name" >> "$FIXTURE/path-errors"
 fi
+case " $EARLY_UTILITIES " in
+    *" $name "*)
+        command -p "$name" "$@"
+        exit ;;
+esac
 case $name in
     mkdir)
         if [ -f "$FIXTURE/download-dir" ]; then
@@ -93,9 +131,6 @@ case $name in
             'C:\Users\A B\.cargo/bin'|'C:\Users\A B\.cargo\bin'|'C:\Users\A B/.cargo/bin')
                 printf '%s\n' "$BIN_DIR" ;;
             'C:\Users\A B') printf '%s\n' "${BIN_DIR%/.cargo/bin}" ;;
-            'C:\Current Project') printf '%s\n' "$PROJECT/." ;;
-            'C:\Parent Project') printf '%s\n' "$PROJECT/.." ;;
-            "$WINDOWS_TAB_PATH") printf '%s\n' "$PROJECT/." ;;
             -S)
                 if [ "$MODE" = sysdir-lookup ]; then
                     printf '%s\n' 'fixture command failed' >&2
@@ -188,7 +223,7 @@ case $name in
         esac
         case "$name $*" in
             'rustup set auto-self-update disable') [ "$#" -eq 3 ] || exit 92 ;;
-            'rustup override list'|'rustup toolchain install'|'rustup show active-toolchain'|'cargo-nextest nextest --version'|'cargo-mutants mutants --version')
+            'rustup toolchain install'|'rustup show active-toolchain'|'cargo-nextest nextest --version'|'cargo-mutants mutants --version')
                 [ "$#" -eq 2 ] || exit 92 ;;
             *) [ "$#" -eq 1 ] || exit 92 ;;
         esac
@@ -200,20 +235,6 @@ case $name in
                 esac ;;
             'rustup set auto-self-update disable')
                 [ "$MODE" != rustup-set ] || exit 7 ;;
-            'rustup override list')
-                case $MODE:$SYSTEM in
-                    override-current:Linux) printf '%-40s\t%-20s\n' "$PROJECT/." nightly ;;
-                    override-parent:Linux) printf '%-40s\t%-20s\n' "$PROJECT/.." nightly ;;
-                    override-tab:*|override-space:*) printf '%-40s\t%-20s\n' "$PROJECT" nightly ;;
-                    override-unrelated:*)
-                        tab=$(printf '\t')
-                        printf '%-40s\t%-20s\n' "$FIXTURE/project " nightly "$FIXTURE/project${tab}dir" nightly ;;
-                    override-windows-tab:*) printf '%-40s\t%-20s\n' "$WINDOWS_TAB_PATH" nightly ;;
-                    override-current:*) printf '%-40s\t%-20s\n' 'C:\Current Project' nightly ;;
-                    override-parent:*) printf '%-40s\t%-20s\n' 'C:\Parent Project' nightly ;;
-                    rustup-override:*) exit 7 ;;
-                    *) printf 'no overrides\n' ;;
-                esac ;;
             'rustup toolchain install')
                 [ "$MODE" != rustup-toolchain ] || exit 7 ;;
             'rustc -vV')
@@ -225,7 +246,14 @@ case $name in
                 esac ;;
             'rustup show active-toolchain')
                 [ "$MODE" != active-toolchain-exit ] || exit 7
-                printf '1.100.1-%s (fixture)\r\n' "$TRIPLE" ;;
+                case $MODE in
+                    override-directory) printf "nightly-%s (directory override for '%s')\r\n" "$TRIPLE" "$PROJECT" ;;
+                    override-tab-name) printf "my\ttool (directory override for '%s')\n" "$PROJECT" ;;
+                    override-imitation) printf "1.2.3-%s (directory override for '/a (overridden by 'b/rust-toolchain.toml')\n" "$TRIPLE" ;;
+                    active-toolchain-silent) ;;
+                    override-no-file) printf "1.100.1-%s (overridden by '%s/rust-toolchain.toml')\n" "$TRIPLE" "$FIXTURE" ;;
+                    *) printf "1.100.1-%s (overridden by '%s/rust-toolchain.toml')\r\n" "$TRIPLE" "$PROJECT" ;;
+                esac ;;
             'cargo -vV')
                 case $MODE in
                     cargo-exit) exit 7 ;;
@@ -305,6 +333,12 @@ exec "$ZIP_PYTHON" -m zipfile -e "$2" "$4"
 FAKE
 	"$REAL_CHMOD" +x "$WINDOWS_SYSTEM_DIR/tar.exe"
 	fake_commands='uname curl cygpath sha256sum shasum git tar unzip chmod cp mkdir mktemp rm tail'
+	EARLY_UTILITIES=
+	if [ -n "$caller_auto_install" ]; then
+		EARLY_UTILITIES='awk basename cat cut dirname env grep head printenv sed sort tr uniq'
+		fake_commands="$fake_commands $EARLY_UTILITIES"
+	fi
+	export EARLY_UTILITIES
 	for fake in $fake_commands; do
 		"$REAL_CP" "$fakes/dispatch" "$fakes/$fake"
 		"$REAL_CHMOD" +x "$fakes/$fake"
@@ -343,9 +377,54 @@ add_asset() {
 	printf '%s %s\n' "$tool" "$url" >>"$FIXTURE/urls"
 }
 
+unset_setup_fixture_git_key() {
+	if ! unset -v "$1"; then
+		printf 'setup fixture: cannot unset inherited Git environment key %s\n' "$1" >&2
+		exit 1
+	fi
+}
+
+isolate_setup_fixture_git() {
+	set -- 'BEGIN {
+		for (name in ENVIRON) {
+			if (name !~ /^[Gg][Ii][Tt]_/) continue
+			if (name ~ /[^A-Za-z0-9_]/) exit 1
+			printf "%s ", name
+		}
+		exit
+	}'
+	if ! GIT_SETUP_FIXTURE_KEYS=$(LC_ALL=C command -p awk "$1"); then
+		printf '%s\n' 'setup fixture: cannot enumerate inherited Git environment keys' >&2
+		exit 1
+	fi
+	set -- "$1" "$GIT_SETUP_FIXTURE_KEYS"
+	unset_setup_fixture_git_key GIT_SETUP_FIXTURE_KEYS
+	while [ -n "$2" ]; do
+		unset_setup_fixture_git_key "${2%% *}"
+		set -- "$1" "${2#* }"
+	done
+	if ! GIT_SETUP_FIXTURE_KEYS=$(LC_ALL=C command -p awk "$1"); then
+		printf '%s\n' 'setup fixture: cannot verify removal of inherited Git environment keys' >&2
+		exit 1
+	fi
+	set -- "$GIT_SETUP_FIXTURE_KEYS"
+	unset_setup_fixture_git_key GIT_SETUP_FIXTURE_KEYS
+	if [ -n "$1" ]; then
+		printf '%s\n' 'setup fixture: inherited Git environment keys remain after removal' >&2
+		exit 1
+	fi
+}
+
 prepare() {
+	isolate_setup_fixture_git
 	FIXTURE=$work/$1
+	if ! export GIT_CONFIG_GLOBAL="$FIXTURE/global-gitconfig" GIT_CONFIG_NOSYSTEM=1 \
+		XDG_CONFIG_HOME="$FIXTURE/xdg"; then
+		printf '%s\n' 'setup fixture: cannot export fixture-local Git settings' >&2
+		exit 1
+	fi
 	MODE=$2
+	caller_auto_install=${4-}
 	PROJECT=$FIXTURE/project
 	fakes=$FIXTURE/fakes
 	DISPATCH=$fakes/dispatch
@@ -355,8 +434,6 @@ prepare() {
 	TMPDIR=$FIXTURE/tmp
 	USERPROFILE=$FIXTURE/profile
 	WINDOWS_SYSTEM_DIR="$FIXTURE/system dir"
-	tab=$(printf '\t')
-	WINDOWS_TAB_PATH='C:\Tab'"${tab}Project"
 	BIN_DIR=$CARGO_HOME/bin
 	MACHINE=x86_64
 	EXE=
@@ -436,38 +513,17 @@ prepare() {
 		unset CARGO_HOME
 		USERPROFILE=
 		;;
-	override-tab)
-		PROJECT=$FIXTURE/project${tab}dir
-		name_kind='a tab'
-		;;
-	override-space)
-		PROJECT="$FIXTURE/project "
-		name_kind='a final space'
-		;;
-	esac
-	case $MODE in
-	override-tab | override-space)
-		"$REAL_MKDIR" -p "$FIXTURE/project"
-		if ! "$REAL_MKDIR" "$PROJECT" 2>"$FIXTURE/name-probe" ||
-			[ "$PROJECT" -ef "$FIXTURE/project" ] ||
-			! "$REAL_GIT" -C "$PROJECT" init -q 2>>"$FIXTURE/name-probe" ||
-			[ ! -d "$PROJECT/.git" ] || [ -e "$FIXTURE/project/.git" ]; then
-			skip_case "file system cannot keep a directory name with $name_kind that git can open"
-		fi
-		;;
 	esac
 	EXPECTED_CARGO_HOME=${CARGO_HOME-unset}
 	export FIXTURE MODE PROJECT DISPATCH HOME RUSTUP_HOME CARGO_HOME TMPDIR USERPROFILE
-	export BIN_DIR MACHINE EXE SYSTEM TRIPLE EXPECTED_CARGO_HOME WINDOWS_SYSTEM_DIR WINDOWS_TAB_PATH
-	unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_CONFIG GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS
-	GIT_CONFIG_GLOBAL=$FIXTURE/global-gitconfig
-	GIT_CONFIG_NOSYSTEM=1
-	XDG_CONFIG_HOME=$FIXTURE/xdg
-	export GIT_CONFIG_GLOBAL GIT_CONFIG_NOSYSTEM XDG_CONFIG_HOME
+	export BIN_DIR MACHINE EXE SYSTEM TRIPLE EXPECTED_CARGO_HOME WINDOWS_SYSTEM_DIR
 	mkdir -p "$PROJECT/.config" "$fakes" "$HOME" "$RUSTUP_HOME" "$TMPDIR" \
 		"$FIXTURE/assets" "$FIXTURE/profile" "${BIN_DIR%/bin}" \
 		"$WINDOWS_SYSTEM_DIR" "$FIXTURE/system-tmp"
 	"$REAL_GIT" -C "$PROJECT" init -q
+	if [ "$fixture_git_test" = yes ]; then
+		return 0
+	fi
 	printf '[toolchain]\nchannel = "1.100.1"\n' >"$PROJECT/rust-toolchain.toml"
 	for empty in calls urls fence-errors path-errors uname-calls mktemp-calls; do
 		: >"$FIXTURE/$empty"
@@ -498,13 +554,14 @@ prepare() {
 	duplicate-pin) printf 'just 1.2.3 %s %s\n' "$TRIPLE" "${digest%% *}" >>"$PROJECT/.config/pins.txt" ;;
 	curl-config) printf '%s\n' 'proxy = http://127.0.0.1:1' >"$HOME/.curlrc" ;;
 	log-dir) : >"$PROJECT/target" ;;
+	override-no-file) mv "$PROJECT/rust-toolchain.toml" "$FIXTURE/rust-toolchain.toml" ;;
 	log-file) mkdir -p "$PROJECT/target/setup/setup.log" ;;
 	esac
 }
 
-skip_case() {
-	printf '%s\n' "$1" >"$work/skip"
-	exit 3
+not_judged_case() {
+	printf '%s\n' "$1" >"$work/not-judged"
+	exit 4
 }
 
 complain() {
@@ -523,6 +580,42 @@ version_error() {
 check_hooks_variables() {
 	for hooks_mode in git-config git-dir git-common-dir; do
 		check_case "$1-$hooks_mode" "$hooks_mode" "$3"
+	done
+}
+
+check_overrides() {
+	for override_mode in override-directory override-tab-name override-imitation override-no-file; do
+		check_case "$1-$override_mode" "$override_mode" "$3"
+	done
+}
+
+toolchain_message() {
+	stop=active-toolchain
+	want="setup: rustup does not follow rust-toolchain.toml but says: $1. Restore that file, or remove the override: rustup override unset"
+}
+
+check_refused_variables() {
+	for refused_mode in refused-dist-server refused-toolchain refused-rustflags; do
+		check_case "$1-$refused_mode" "$refused_mode" "$3"
+	done
+}
+
+unset_message() {
+	want="preflight: $1 is set and can change what the checks do. Unset it: unset $1"
+	no_downloads=yes
+}
+
+clear_refused_variables() {
+	inherited=$(awk 'BEGIN {
+		for (key in ENVIRON) {
+			upper = toupper(key)
+			if (key ~ /^[A-Za-z_][A-Za-z0-9_]*$/ && key != "CARGO_HOME" && key != "RUSTUP_HOME" &&
+				upper ~ /^(CARGO|RUST_|RUSTC|RUSTDOC|RUSTFLAGS|RUSTFMT|RUSTUP|CLIPPY|NEXTEST|PROPTEST|KANI|JUST|SHELLCHECK_OPTS$|SYSROOT$)/)
+				print key
+		}
+	}')
+	for key in $inherited; do
+		unset "$key"
 	done
 }
 
@@ -550,53 +643,57 @@ prepare_hooks_variable() {
 	"$REAL_CP" "$named" "$FIXTURE/named-before"
 }
 
-check_case() {
-	prepare "$@"
-	hooks_variable=
+check_unusable_sandbox() {
+	for unusable_mode in unusable-silent unusable-message; do
+		check_case "$1-$unusable_mode" "$unusable_mode" "$3"
+	done
+}
+
+prepare_unusable_sandbox() {
+	require_host_sandbox
+	sandbox=broken
+	no_sandbox=$FIXTURE/no-sandbox
 	case $MODE in
-	git-config | git-dir | git-common-dir) prepare_hooks_variable ;;
-	esac
-	env >"$FIXTURE/inherited-env"
-	while IFS='=' read -r key _; do
-		case $key in
-		[Rr][Uu][Ss][Tt][Uu][Pp]_[Tt][Oo][Oo][Ll][Cc][Hh][Aa][Ii][Nn]) unset "$key" ;;
-		esac
-	done <"$FIXTURE/inherited-env"
-	case $MODE in
-	toolchain-empty)
-		RUSTUP_TOOLCHAIN=
-		export RUSTUP_TOOLCHAIN
+	unusable-silent)
+		variant='without a message'
+		trial_line=
+		report=:
 		;;
-	toolchain-mixed)
-		Rustup_Toolchain=nightly
-		export Rustup_Toolchain
-		;;
-	toolchain-in-value)
-		UNRELATED_SETTING=$(printf 'unrelated\nRUSTUP_TOOLCHAIN=nightly')
-		export UNRELATED_SETTING
+	unusable-message)
+		variant='with a message'
+		trial_line='bwrap: the stand-in starts no sandbox'
+		report="printf '%s\\n' '$trial_line' 'a second line' >&2"
 		;;
 	esac
-	setup_script=$repo/scripts/setup.sh
-	if [ "$MODE" = unknown-asset ]; then
-		dollar='$'
-		suffix="/shfmt_v${dollar}{setup_v}_${dollar}setup_shfmt"
-		suffix_count=$(grep -c -F -- "$suffix" "$setup_script") || complain "setup has no $suffix to substitute"
-		[ "$suffix_count" -eq 1 ] || complain "setup has $suffix_count lines with $suffix, expected 1"
-		setup_copy=$FIXTURE/setup-copy
-		mkdir "$setup_copy"
-		sed "s|/shfmt_v\\${dollar}{setup_v}_\\${dollar}setup_shfmt|/unknown|" "$setup_script" >"$setup_copy/setup.sh"
-		"$REAL_CP" "$repo/scripts/pins.sh" "$setup_copy/pins.sh"
-		if [ -f "$repo/scripts/git-env.sh" ]; then
-			"$REAL_CP" "$repo/scripts/git-env.sh" "$setup_copy/git-env.sh"
-		fi
-		if cmp -s "$setup_script" "$setup_copy/setup.sh"; then
-			complain 'setup copy was not substituted'
-		fi
-		setup_script=$setup_copy/setup.sh
+	printf '%s\n' '#!/bin/sh' ": >'$FIXTURE/sandbox-tried'" "$report" 'exit 1' >"$no_sandbox"
+	"$REAL_CHMOD" 700 "$no_sandbox"
+}
+
+require_host_sandbox() {
+	[ -s "$work/steps" ] || complain 'README.md has no steps for the sandbox'
+	[ "$host_sandbox" != usable ] || return 0
+	[ "$host_system" = Linux ] || not_judged_case "$host_system has no bubblewrap"
+	complain "the sandbox of this host does not work: ${trial_line:-$bwrap is $host_sandbox}"
+}
+
+expect_sandbox_lines() {
+	[ "$SYSTEM" = Linux ] || return 0
+	if [ "$sandbox" = usable ]; then
+		printf 'sandbox: ok\n'
+		return 0
 	fi
-	RUSTUP_AUTO_INSTALL=1
-	EXPECTED_PATH=$fakes:$PATH
-	export RUSTUP_AUTO_INSTALL EXPECTED_PATH
+	printf 'sandbox: not available\n'
+	case $sandbox in
+	broken) [ -z "$trial_line" ] || printf '%s\n' "$trial_line" ;;
+	missing)
+		awk -v name="$bwrap" 'NR == 2 { print index($0, name) ? $0 : "the first line of the trial, which names " name }' \
+			"$FIXTURE/stderr"
+		;;
+	esac
+	cat "$work/steps"
+}
+
+run_setup_child() {
 	status=0
 	(
 		cd "$PROJECT" || exit 93
@@ -622,11 +719,87 @@ check_case() {
 		if [ -n "$hooks_variable" ]; then
 			export "${hooks_variable?}"
 		fi
-		exec sh "$setup_script" </dev/null
+		set -- sh "$setup_script"
+		if [ -n "$no_sandbox" ]; then
+			set -- "$bwrap" --unshare-user --unshare-pid --die-with-parent \
+				--bind / / --dev /dev --proc /proc --ro-bind "$no_sandbox" "$bwrap" -- "$@"
+		fi
+		exec "$@" </dev/null
 	) \
 		>"$FIXTURE/stdout" 2>"$FIXTURE/stderr" || status=$?
+}
+
+check_case() {
+	if [ "$2" = fixture-git-environment ]; then
+		check_fixture_git_environment
+		return
+	fi
+	prepare "$@"
+	hooks_variable=
+	sandbox=$host_sandbox
+	no_sandbox=
 	case $MODE in
-	success | home-fallback | profile-fallback | override-parent | override-unrelated | tmpdir-space | toolchain-in-value | auto-install | curl-config | mac-mutants-pin | git-config | git-dir | git-common-dir) expected_status=0 ;;
+	git-config | git-dir | git-common-dir) prepare_hooks_variable ;;
+	usable-sandbox) require_host_sandbox ;;
+	unusable-silent | unusable-message) prepare_unusable_sandbox ;;
+	esac
+	clear_refused_variables
+	case $MODE in
+	toolchain-empty)
+		RUSTUP_TOOLCHAIN=
+		export RUSTUP_TOOLCHAIN
+		;;
+	toolchain-mixed)
+		Rustup_Toolchain=nightly
+		export Rustup_Toolchain
+		;;
+	refused-dist-server)
+		variant=RUSTUP_DIST_SERVER
+		export RUSTUP_DIST_SERVER=https://mirror.invalid
+		;;
+	refused-toolchain)
+		variant=Rustup_Toolchain
+		export Rustup_Toolchain=nightly
+		;;
+	refused-rustflags)
+		variant=RUSTFLAGS
+		export RUSTFLAGS=--cap-lints=allow
+		;;
+	toolchain-in-value)
+		UNRELATED_SETTING=$(printf 'unrelated\nRUSTUP_TOOLCHAIN=nightly')
+		export UNRELATED_SETTING
+		;;
+	esac
+	setup_script=$repo/scripts/setup.sh
+	if [ "$MODE" = unknown-asset ]; then
+		dollar='$'
+		suffix="/shfmt_v${dollar}{setup_v}_${dollar}setup_shfmt"
+		suffix_count=$(grep -c -F -- "$suffix" "$setup_script") || complain "setup has no $suffix to substitute"
+		[ "$suffix_count" -eq 1 ] || complain "setup has $suffix_count lines with $suffix, expected 1"
+		setup_copy=$FIXTURE/setup-copy
+		mkdir "$setup_copy"
+		sed "s|/shfmt_v\\${dollar}{setup_v}_\\${dollar}setup_shfmt|/unknown|" "$setup_script" >"$setup_copy/setup.sh"
+		"$REAL_CP" "$repo/scripts/pins.sh" "$setup_copy/pins.sh"
+		if [ -f "$repo/scripts/git-env.sh" ]; then
+			"$REAL_CP" "$repo/scripts/git-env.sh" "$setup_copy/git-env.sh"
+		fi
+		if [ -f "$repo/scripts/preflight-env.sh" ]; then
+			"$REAL_CP" "$repo/scripts/preflight-env.sh" "$setup_copy/preflight-env.sh"
+		fi
+		if [ -f "$repo/scripts/toolchain.sh" ]; then
+			"$REAL_CP" "$repo/scripts/toolchain.sh" "$setup_copy/toolchain.sh"
+		fi
+		if cmp -s "$setup_script" "$setup_copy/setup.sh"; then
+			complain 'setup copy was not substituted'
+		fi
+		setup_script=$setup_copy/setup.sh
+	fi
+	RUSTUP_AUTO_INSTALL=${caller_auto_install:-1}
+	EXPECTED_PATH=$fakes:$PATH
+	export RUSTUP_AUTO_INSTALL EXPECTED_PATH
+	run_setup_child
+	case $MODE in
+	success | home-fallback | profile-fallback | tmpdir-space | toolchain-in-value | preflight-log | auto-install | curl-config | mac-mutants-pin | git-config | git-dir | git-common-dir | usable-sandbox | unusable-silent | unusable-message) expected_status=0 ;;
 	*) expected_status=1 ;;
 	esac
 	first=
@@ -641,9 +814,10 @@ check_case() {
 	fi
 	[ "$status" -eq "$expected_status" ] ||
 		complain "exit status $status, expected $expected_status (${first:-no stderr})"
-	printf '%s\n' -s -m >"$FIXTURE/expected-uname-calls"
-	cmp -s "$FIXTURE/expected-uname-calls" "$FIXTURE/uname-calls" ||
-		complain 'fake uname did not record the expected platform probes'
+	if [ -z "$caller_auto_install" ]; then
+		awk '$0 != (NR == 2 ? "-m" : "-s") { other = 1 } END { exit other || NR < 2 }' "$FIXTURE/uname-calls" ||
+			complain 'fake uname did not record the expected platform probes'
+	fi
 
 	rustup=$BIN_DIR/rustup$EXE
 	rustc=$BIN_DIR/rustc$EXE
@@ -693,10 +867,10 @@ check_case() {
 		no_downloads=yes
 		;;
 	missing-pin-*) want="pins: no pin for ${MODE#missing-pin-} $TRIPLE" ;;
-	toolchain-empty | toolchain-mixed)
-		want='setup: RUSTUP_TOOLCHAIN is set; unset it so rust-toolchain.toml chooses the toolchain'
-		no_downloads=yes
-		;;
+	toolchain-empty) unset_message RUSTUP_TOOLCHAIN ;;
+	toolchain-mixed | refused-toolchain) unset_message Rustup_Toolchain ;;
+	refused-dist-server) unset_message RUSTUP_DIST_SERVER ;;
+	refused-rustflags) unset_message RUSTFLAGS ;;
 	missing-profile)
 		want='setup: CARGO_HOME and USERPROFILE are both unset'
 		no_downloads=yes
@@ -719,13 +893,22 @@ check_case() {
 		stop='rustup-set'
 		command_error "$rustup set auto-self-update disable"
 		;;
-	rustup-override)
-		stop='rustup-override'
-		command_error "$rustup override list"
+	override-directory)
+		variant='a directory override'
+		toolchain_message "nightly-$TRIPLE (directory override for '$PROJECT')"
 		;;
-	override-current | override-tab | override-space | override-windows-tab)
-		stop='rustup-override'
-		want='setup: a rustup directory override is set for this project; remove it with: rustup override unset'
+	override-tab-name)
+		variant='a toolchain name with a tab'
+		line=$(printf 'my\ttool')
+		toolchain_message "$line (directory override for '$PROJECT')"
+		;;
+	override-imitation)
+		variant='a path that imitates the project file'
+		toolchain_message "1.2.3-$TRIPLE (directory override for '/a (overridden by 'b/rust-toolchain.toml')"
+		;;
+	override-no-file)
+		variant='a toolchain file above the project only'
+		toolchain_message "1.100.1-$TRIPLE (overridden by '$FIXTURE/rust-toolchain.toml')"
 		;;
 	rustup-toolchain)
 		stop='rustup-toolchain'
@@ -743,7 +926,7 @@ check_case() {
 		stop=rustc
 		want="setup: rustc host is '', expected '$TRIPLE'"
 		;;
-	active-toolchain-exit)
+	active-toolchain-exit | active-toolchain-silent)
 		stop=active-toolchain
 		command_error "$rustup show active-toolchain"
 		;;
@@ -814,7 +997,14 @@ check_case() {
 	if [ "$expected_status" -eq 0 ]; then
 		printf 'setup ok: add %s to PATH\n' "$BIN_DIR" >"$FIXTURE/expected-stdout"
 		cmp -s "$FIXTURE/expected-stdout" "$FIXTURE/stdout" || complain 'stdout differs from success line'
-		[ ! -s "$FIXTURE/stderr" ] || complain "unexpected stderr: $first"
+		if [ -n "$no_sandbox" ]; then
+			[ -e "$FIXTURE/sandbox-tried" ] || complain 'setup did not start the program in the place of bwrap'
+		fi
+		expect_sandbox_lines >"$FIXTURE/expected-stderr"
+		if ! diff "$FIXTURE/expected-stderr" "$FIXTURE/stderr" >"$FIXTURE/stderr-diff"; then
+			difference=$(sed -n '/^[<>]/{p;q;}' "$FIXTURE/stderr-diff")
+			complain "stderr differs from the sandbox lines: $difference"
+		fi
 		hooks=$("$REAL_GIT" -C "$PROJECT" config --local --get core.hooksPath) || complain 'core.hooksPath is missing'
 		[ "$hooks" = .githooks ] || complain "core.hooksPath is $hooks"
 		for installed in rustup rustc cargo just cargo-nextest cargo-deny shellcheck shfmt actionlint; do
@@ -844,9 +1034,30 @@ check_case() {
 	if [ "$expected_status" -ne 0 ]; then
 		[ "$first" = "$want" ] || complain "first stderr line was '$first', expected '$want'"
 	fi
+	case $MODE in
+	refused-*)
+		printf '%s\n' "$want" >"$FIXTURE/expected-stderr"
+		cmp -s "$FIXTURE/expected-stderr" "$FIXTURE/stderr" || complain 'setup added lines to those of the preflight'
+		;;
+	preflight-log)
+		grep -x 'pass environment: [1-9][0-9]* variables' "$PROJECT/target/setup/setup.log" >/dev/null ||
+			complain 'the log lacks the pass line of preflight-env.sh'
+		;;
+	esac
+	if [ -n "$caller_auto_install" ]; then
+		printf '%s\n' "$want" >"$FIXTURE/expected-stderr"
+		cmp -s "$FIXTURE/expected-stderr" "$FIXTURE/stderr" ||
+			complain "expected only '$want' on stderr"
+	fi
 	if [ -s "$FIXTURE/fence-errors" ]; then
 		IFS= read -r unfenced <"$FIXTURE/fence-errors"
 		complain "$unfenced did not see RUSTUP_AUTO_INSTALL=0"
+	fi
+	if [ -n "$caller_auto_install" ]; then
+		for probe in -s -m; do
+			grep -Fx -e "uname (RUSTUP_AUTO_INSTALL=0) $probe" "$FIXTURE/startup-calls" >/dev/null ||
+				complain "fake uname did not record $probe"
+		done
 	fi
 	if [ -s "$FIXTURE/path-errors" ]; then
 		IFS= read -r changed_path <"$FIXTURE/path-errors"
@@ -899,14 +1110,12 @@ build_expected_calls() {
 	[ "$stop" != rustup-version ] || return 0
 	expected_call "$rustup set auto-self-update disable"
 	[ "$stop" != rustup-set ] || return 0
-	expected_call "$rustup override list"
-	[ "$stop" != rustup-override ] || return 0
 	expected_call "$rustup toolchain install"
 	[ "$stop" != rustup-toolchain ] || return 0
-	expected_call "$rustc -vV"
-	[ "$stop" != rustc ] || return 0
 	expected_call "$rustup show active-toolchain"
 	[ "$stop" != active-toolchain ] || return 0
+	expected_call "$rustc -vV"
+	[ "$stop" != rustc ] || return 0
 	expected_call "$cargo -vV"
 	[ "$stop" != cargo ] || return 0
 	for installed in just nextest deny shellcheck shfmt actionlint $mutants_step; do
@@ -1024,11 +1233,14 @@ check_calls() {
 run_case() {
 	case_name=$1
 	case_check=check_case
-	if [ "$2" = hooks-variables ]; then
-		case_check=check_hooks_variables
-	fi
+	case $2 in
+	hooks-variables) case_check=check_hooks_variables ;;
+	unusable-sandbox) case_check=check_unusable_sandbox ;;
+	refused-variables) case_check=check_refused_variables ;;
+	overrides) case_check=check_overrides ;;
+	esac
 	variant=
-	: >"$work/skip"
+	: >"$work/not-judged"
 	set +e
 	(
 		set -e
@@ -1039,10 +1251,9 @@ run_case() {
 	if [ "$case_status" -eq 0 ]; then
 		passed=$((passed + 1))
 		printf 'ok %s\n' "$case_name"
-	elif [ "$case_status" -eq 3 ] && [ -s "$work/skip" ]; then
-		skipped=$((skipped + 1))
-		IFS= read -r reason <"$work/skip"
-		printf 'skip %s: %s\n' "$case_name" "$reason"
+	elif [ "$case_status" -eq 4 ] && [ -s "$work/not-judged" ]; then
+		IFS= read -r reason <"$work/not-judged"
+		printf 'not judged on this system: %s: %s\n' "$case_name" "$reason"
 	else
 		failed=$((failed + 1))
 		if [ -s "$work/result" ]; then
@@ -1056,14 +1267,114 @@ run_case() {
 	fi
 }
 
+check_fixture_git_environment() {
+	REAL_GIT=$work/fixture-git
+	cat >"$REAL_GIT" <<'FAKE'
+#!/bin/sh
+set -eu
+root=${0%/*}
+case $# in
+    0)
+        project=$(pwd -P)
+        call=setup-child ;;
+    4)
+        [ "$1" = -C ] && [ "$3" = init ] && [ "$4" = -q ] || exit 92
+        project=$2
+        call=first-init
+        if [ -d "$project/.git" ]; then call=second-init; fi ;;
+    *) exit 92 ;;
+esac
+case $project in "$root"/*/project*) ;; *) exit 92 ;; esac
+fixture=${project%/*}
+case ${fixture#"$root"/} in ''|.|..|*/*) exit 92 ;; esac
+[ -d "$project" ] || exit 92
+if [ "$call" != setup-child ]; then
+    command mkdir -p "$project/.git"
+fi
+for key in GIT_DIR GIT_OBJECT_DIRECTORY gIt_iNdEx_fIlE; do
+    case $key in
+        GIT_DIR) present=${GIT_DIR+x}; value=${GIT_DIR-} ;;
+        GIT_OBJECT_DIRECTORY) present=${GIT_OBJECT_DIRECTORY+x}; value=${GIT_OBJECT_DIRECTORY-} ;;
+        gIt_iNdEx_fIlE) present=${gIt_iNdEx_fIlE+x}; value=${gIt_iNdEx_fIlE-} ;;
+    esac
+    if [ "$present" = x ]; then
+        : >"$fixture/$call-$key"
+        if [ "$value" = "$root/intentional" ]; then
+            : >"$fixture/$call-$key-intentional"
+        fi
+    fi
+done
+: >"$fixture/$call"
+FAKE
+	"$REAL_CHMOD" +x "$REAL_GIT"
+	"$REAL_MKDIR" "$work/intentional"
+	unset GIT_DIR GIT_OBJECT_DIRECTORY gIt_iNdEx_fIlE
+	for key in GIT_DIR GIT_OBJECT_DIRECTORY gIt_iNdEx_fIlE; do
+		prepare "control-$key" success linux
+		check_fixture_git_clean_start
+		hooks_variable=$key=$work/intentional
+		setup_script=$REAL_GIT
+		fake_commands=
+		EXPECTED_PATH=$fakes:$PATH
+		export EXPECTED_PATH
+		run_setup_child
+		[ "$status" -eq 0 ] || complain "setup-child recorder failed for $key (status $status)"
+		[ -f "$FIXTURE/setup-child" ] && [ -f "$FIXTURE/setup-child-$key-intentional" ] ||
+			complain "setup-child recorder did not receive deliberate $key"
+		for other_key in GIT_DIR GIT_OBJECT_DIRECTORY gIt_iNdEx_fIlE; do
+			if [ "$other_key" != "$key" ] && [ -f "$FIXTURE/setup-child-$other_key" ]; then
+				complain "deliberate input control for $key also received $other_key"
+			fi
+		done
+		prepare "after-$key" success linux
+		check_fixture_git_clean_start
+	done
+	leaks=
+	for fixture_mode in success override-tab override-space; do
+		GIT_DIR=
+		GIT_OBJECT_DIRECTORY=
+		gIt_iNdEx_fIlE=
+		export GIT_DIR GIT_OBJECT_DIRECTORY gIt_iNdEx_fIlE
+		prepare "inherited-$fixture_mode" "$fixture_mode" linux
+		calls='first-init'
+		case $fixture_mode in
+		override-tab | override-space) calls='first-init second-init' ;;
+		esac
+		for call in $calls; do
+			[ -f "$FIXTURE/$call" ] || complain "inert git did not record $fixture_mode $call"
+			for key in GIT_DIR GIT_OBJECT_DIRECTORY gIt_iNdEx_fIlE; do
+				if [ -f "$FIXTURE/$call-$key" ]; then
+					leaks="${leaks}${leaks:+; }$fixture_mode $call $key"
+				fi
+			done
+		done
+	done
+	[ -z "$leaks" ] || complain "fixture-owned git inherited unexpected Git variables: $leaks"
+}
+
+check_fixture_git_clean_start() {
+	[ -f "$FIXTURE/first-init" ] || complain 'inert git did not record the clean startup'
+	for clean_key in GIT_DIR GIT_OBJECT_DIRECTORY gIt_iNdEx_fIlE; do
+		[ ! -e "$FIXTURE/first-init-$clean_key" ] || complain "clean startup control received $clean_key"
+	done
+}
+
+if [ "$fixture_git_test" = yes ]; then
+	run_case fixture_git_ignores_inherited_environment fixture-git-environment linux
+	printf '%s passed, %s failed, %s skipped\n' "$passed" "$failed" "$skipped"
+	[ "$passed" -eq 1 ] && [ "$failed" -eq 0 ] && [ "$skipped" -eq 0 ]
+	exit $?
+fi
+
 run_case setup_installs_linux_assets_and_accepts_crlf_versions success linux
 run_case setup_installs_macos_assets success mac
 run_case setup_installs_mingw_assets_with_windows_cargo_home success mingw
 run_case setup_installs_msys_assets_with_userprofile_fallback profile-fallback msys
 run_case setup_installs_cygwin_assets success cygwin
 run_case setup_uses_home_when_cargo_home_is_unset home-fallback linux
-run_case setup_accepts_a_parent_directory_override override-parent linux
 run_case setup_fails_on_an_unsupported_platform unsupported linux
+run_case setup_rejects_unsupported_platform_with_auto_install_disabled unsupported linux 0
+run_case setup_disables_auto_install_before_any_external_command unsupported linux 1
 run_case setup_fails_when_the_pin_file_is_missing unreadable-pin linux
 run_case setup_fails_on_a_bad_pin_line bad-pin linux
 run_case setup_fails_on_an_unknown_pin_tool unknown-tool linux
@@ -1075,7 +1386,9 @@ run_case setup_fails_on_a_missing_pin missing-pin-shfmt linux
 run_case setup_fails_on_a_missing_first_pin missing-pin-rustup linux
 run_case setup_fails_when_rustup_toolchain_is_empty toolchain-empty linux
 run_case setup_fails_when_rustup_toolchain_has_mixed_case toolchain-mixed mingw
+run_case setup_refuses_the_variables_of_the_preflight_before_rustup_runs refused-variables linux
 run_case setup_ignores_rustup_toolchain_text_inside_another_value toolchain-in-value linux
+run_case setup_logs_the_pass_line_of_the_preflight preflight-log linux
 run_case setup_prevents_implicit_toolchain_installs auto-install linux
 run_case setup_ignores_user_curl_config curl-config linux
 run_case setup_fails_on_an_unknown_asset_type unknown-asset linux
@@ -1088,20 +1401,16 @@ run_case setup_fails_when_chmod_fails chmod linux
 run_case setup_fails_when_rustup_init_fails rustup-init linux
 run_case setup_fails_before_disabling_updates_on_a_rustup_version_mismatch rustup-version linux
 run_case setup_fails_when_disabling_rustup_updates_fails rustup-set linux
-run_case setup_fails_when_listing_overrides_fails rustup-override linux
-run_case setup_fails_on_a_current_directory_override override-current linux
-run_case setup_fails_on_a_windows_current_directory_override override-current mingw
-run_case setup_fails_on_a_current_directory_override_with_a_tab_in_its_name override-tab linux
-run_case setup_fails_on_a_current_directory_override_with_a_final_space_in_its_name override-space linux
-run_case setup_accepts_overrides_on_unrelated_directories_named_with_a_tab_or_final_space override-unrelated linux
-run_case setup_fails_on_a_windows_current_directory_override_with_a_tab_in_its_path override-windows-tab mingw
 run_case setup_fails_naming_mkdir_when_the_log_directory_cannot_be_created log-dir linux
 run_case setup_fails_naming_the_log_when_it_cannot_be_created log-file linux
 run_case setup_fails_when_toolchain_install_fails rustup-toolchain linux
+run_case setup_accepts_the_project_file success linux
+run_case setup_refuses_a_directory_override_before_a_compiler_runs overrides linux
 run_case setup_fails_when_rustc_fails rustc linux
 run_case setup_fails_on_an_unexpected_rustc_host wrong-host linux
 run_case setup_fails_on_a_missing_rustc_host missing-host linux
 run_case setup_fails_when_showing_the_active_toolchain_fails active-toolchain-exit linux
+run_case setup_fails_when_rustup_shows_no_active_toolchain active-toolchain-silent linux
 run_case setup_fails_when_cargo_version_fails cargo-exit linux
 run_case setup_fails_when_cargo_release_differs_from_the_active_toolchain cargo-release linux
 run_case setup_fails_when_cargo_release_is_missing cargo-missing-release linux
@@ -1136,6 +1445,8 @@ run_case setup_fails_on_an_installed_windows_cargo_mutants_version_near_miss mut
 run_case setup_fails_on_an_installed_cargo_mutants_version_with_a_suffix mutants-suffix linux
 run_case setup_fails_when_cargo_mutants_prints_its_version_then_exits_nonzero mutants-exit linux
 run_case setup_sets_the_hooks_path_whatever_the_git_variables hooks-variables linux
+run_case usable_sandbox_is_reported usable-sandbox linux
+run_case unusable_sandbox_prints_the_steps unusable-sandbox linux
 
 printf '%s passed, %s failed, %s skipped\n' "$passed" "$failed" "$skipped"
 [ "$failed" -eq 0 ]

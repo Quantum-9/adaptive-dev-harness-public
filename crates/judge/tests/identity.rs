@@ -1235,3 +1235,392 @@ fn existing_control_without_a_pass_is_named_by_the_matrix() {
     let errors = combine_control_reports(key, ["existing", "existing", "not compiled"]);
     assert!(errors.iter().any(|error| error.contains(key)), "{errors:?}");
 }
+
+const BIN_PAIR: &str = "harness::bin/harness cli::starts";
+const TOOL_PAIR: &str = "harness-core::bin/tool_2 cli::starts";
+const LEGACY_PAIR: &str = "harness cli::starts";
+const OTHER_PAIR: &str = "harness::bin/other cli::starts";
+const OLD_BIN: &str = "harness::bin/harness cli::old";
+const NEW_BIN: &str = "harness::bin/harness cli::new";
+const FORBIDDEN: [char; 5] = ['|', '!', '(', ')', ','];
+const COMPONENT: &str = "[A-Za-z0-9_][A-Za-z0-9_-]{0,8}";
+const TEST_NAME: &str = "[A-Za-z0-9_][A-Za-z0-9_.:#-]{0,10}";
+
+fn accepted(message: &str) -> Selections {
+    let (found, errors) = pick(message);
+    assert_eq!(errors, Vec::<String>::new(), "{message:?}");
+    found
+}
+
+fn beside_valid(mode: Mode, pair: &str) -> (Selections, Vec<String>) {
+    let bad = marker_text(mode, pair, "reason");
+    pick(&format!("Subject\n\n{bad}\nRed: {BIN_PAIR}\nWhy: x."))
+}
+
+fn assert_rejected_beside_a_valid_binary_target(pair: &str) {
+    for mode in [Mode::Red, Mode::Control, Mode::Availability] {
+        let (found, errors) = beside_valid(mode, pair);
+        assert_eq!(found, chosen(&[(BIN_PAIR, Mode::Red)]), "{pair:?} {mode:?}");
+        assert_eq!(errors.len(), 1, "{pair:?} {mode:?} {errors:?}");
+        assert!(
+            errors.iter().all(|error| error.starts_with(SHA)),
+            "{pair:?} {mode:?}"
+        );
+    }
+}
+
+fn decision_ids() -> Vec<&'static str> {
+    vec![
+        "::bin/tool",
+        "pkg::bin/",
+        "pkg/tool",
+        "pkg::test/tool",
+        "pkg::bin/../tool",
+        "pkg::bin/..",
+        "pkg::bin/a/b",
+        "pkg::bin/a\\b",
+        "pkg::bin/a::bin/b",
+    ]
+}
+
+fn grammar_ids() -> Vec<&'static str> {
+    vec![
+        "pkg::BIN/tool",
+        "pkg::Bin/tool",
+        "pkg:bin/tool",
+        "pkg::bin//tool",
+        "pkg:::bin/tool",
+        "pkg::bin/::tool",
+        "-pkg::bin/tool",
+        "pkg::bin/-tool",
+        "pkg.x::bin/tool",
+        "pkg::bin/tool.x",
+        "pkg::bin/tool:x",
+        "pkg::bin/tool#x",
+        "pk\u{e9}g::bin/tool",
+        "pkg::bin/t\u{f6}ol",
+        "/pkg::bin/tool",
+        "pkg::bin/tool/",
+        "./pkg::bin/tool",
+        "pkg::bin/.",
+        "::bin/",
+    ]
+}
+
+fn slash_names() -> Vec<&'static str> {
+    vec![
+        "pkg::bin/tool cli/starts",
+        "pkg::bin/tool /cli",
+        "pkg::bin/tool cli/",
+        "pkg::bin/tool cli::bin/starts",
+        "harness cli/starts",
+        "harness /starts",
+    ]
+}
+
+fn forbidden_pairs(c: char) -> Vec<String> {
+    vec![
+        format!("{c}pkg::bin/tool cli::starts"),
+        format!("pk{c}g::bin/tool cli::starts"),
+        format!("pkg{c}::bin/tool cli::starts"),
+        format!("pkg::bin/{c}tool cli::starts"),
+        format!("pkg::bin/to{c}ol cli::starts"),
+        format!("pkg::bin/tool{c} cli::starts"),
+        format!("{c}pkg cli::starts"),
+        format!("pk{c}g cli::starts"),
+        format!("pkg{c} cli::starts"),
+        format!("pkg::s{c} cli::starts"),
+        format!("pkg::bin/tool {c}cli::starts"),
+        format!("pkg::bin/tool cli{c}starts"),
+        format!("pkg::bin/tool cli::starts{c}"),
+        format!("pkg {c}cli::starts"),
+        format!("pkg cli{c}starts"),
+        format!("pkg cli::starts{c}"),
+    ]
+}
+
+fn malformed_pairs() -> Vec<String> {
+    let mut pairs: Vec<String> = decision_ids()
+        .into_iter()
+        .chain(grammar_ids())
+        .map(|id| format!("{id} cli::starts"))
+        .collect();
+    pairs.extend(slash_names().into_iter().map(String::from));
+    for c in FORBIDDEN {
+        pairs.extend(forbidden_pairs(c));
+    }
+    pairs
+}
+
+#[test]
+fn red_marker_selects_the_exact_binary_target_pair() {
+    let found = accepted("Add a case\n\nRed: harness::bin/harness cli::starts\nWhy: it fails.\n");
+    assert_eq!(found, chosen(&[(BIN_PAIR, Mode::Red)]));
+}
+
+#[test]
+fn control_declaration_selects_the_exact_binary_target_pair() {
+    let found = accepted(
+        "Add\n\nWhy: control harness-core::bin/tool_2 cli::starts — passing baseline\nWhy: more.",
+    );
+    assert_eq!(found, chosen(&[(TOOL_PAIR, Mode::Control)]));
+    let fresh = classify(&case(&[], &[(TOOL_PAIR, State::Run)]), &found, Ok(true));
+    assert!(fresh.errors.is_empty(), "{:?}", fresh.errors);
+}
+
+#[test]
+fn availability_declaration_selects_the_exact_binary_target_pair() {
+    let found = accepted(
+        "Run\n\nWhy: availability harness::bin/harness cli::starts — the filter no longer hides it",
+    );
+    assert_eq!(found, chosen(&[(BIN_PAIR, Mode::Availability)]));
+}
+
+#[test]
+fn binary_target_and_legacy_pairs_are_distinct_selections() {
+    let found = accepted(
+        "Red: harness::bin/harness cli::starts\nRed: harness cli::starts\nWhy: control harness::bin/other cli::starts — passes",
+    );
+    let expected = chosen(&[
+        (BIN_PAIR, Mode::Red),
+        (LEGACY_PAIR, Mode::Red),
+        (OTHER_PAIR, Mode::Control),
+    ]);
+    assert_eq!(found, expected);
+}
+
+#[test]
+fn repeated_binary_target_red_adds_one_error_and_keeps_the_exact_pair() {
+    let (found, errors) = pick(&format!("Red: {BIN_PAIR}\nRed: {BIN_PAIR}\nWhy: x."));
+    assert_eq!(found, chosen(&[(BIN_PAIR, Mode::Red)]));
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors.iter().all(|error| error.starts_with(SHA)));
+}
+
+#[test]
+fn binary_target_red_and_control_conflict_once_on_the_exact_pair() {
+    let (found, errors) = pick(&format!(
+        "Red: {BIN_PAIR}\nWhy: control {BIN_PAIR} — passes"
+    ));
+    assert_eq!(found.len(), 1);
+    assert!(found.contains_key(BIN_PAIR));
+    assert_eq!(errors.len(), 1, "{errors:?}");
+}
+
+#[test]
+fn binary_target_control_with_a_blank_reason_is_still_malformed() {
+    let (found, errors) = pick(&format!(
+        "Red: {BIN_PAIR}\nWhy: control {TOOL_PAIR} — \nWhy: x."
+    ));
+    assert_eq!(found, chosen(&[(BIN_PAIR, Mode::Red)]));
+    assert_eq!(errors.len(), 1, "{errors:?}");
+}
+
+#[test]
+fn parsed_binary_target_red_covers_only_its_exact_pair() {
+    let declared = accepted("Add\n\nRed: harness::bin/harness cli::starts\nWhy: it fails.\n");
+    let decoys = case(&[], &[(LEGACY_PAIR, State::Run), (OTHER_PAIR, State::Run)]);
+    let missed = classify(&decoys, &declared, Ok(true));
+    assert_eq!(missed.errors.len(), 2, "{:?}", missed.errors);
+    assert!(
+        missed
+            .errors
+            .iter()
+            .any(|error| error.contains(LEGACY_PAIR))
+    );
+    assert!(missed.errors.iter().any(|error| error.contains(OTHER_PAIR)));
+    let exact = classify(&case(&[], &[(BIN_PAIR, State::Run)]), &declared, Ok(true));
+    assert!(exact.errors.is_empty(), "{:?}", exact.errors);
+}
+
+#[test]
+fn parsed_binary_target_availability_asks_the_witness_for_the_original_pair() {
+    let declared = accepted(
+        "Run\n\nWhy: availability harness::bin/harness cli::new — the filter no longer hides it",
+    );
+    assert_eq!(declared, chosen(&[(NEW_BIN, Mode::Availability)]));
+    let mut moved = case(&[(OLD_BIN, State::Filtered)], &[(NEW_BIN, State::Run)]);
+    moved.names = map(&[(OLD_BIN, NEW_BIN)]);
+    moved.origins = map(&[(OLD_BIN, BIN_PAIR)]);
+    let found = classify(&moved, &declared, Ok(true));
+    assert!(found.errors.is_empty(), "{:?}", found.errors);
+    assert_eq!(found.asked, vec![BIN_PAIR.to_string()]);
+    assert_eq!(found.result, Ok(map(&[(NEW_BIN, BIN_PAIR)])));
+}
+
+#[test]
+fn malformed_binary_targets_from_the_decision_are_rejected() {
+    for id in decision_ids() {
+        assert_rejected_beside_a_valid_binary_target(&format!("{id} cli::starts"));
+    }
+}
+
+#[test]
+fn binary_targets_outside_the_component_grammar_are_rejected() {
+    for id in grammar_ids() {
+        assert_rejected_beside_a_valid_binary_target(&format!("{id} cli::starts"));
+    }
+}
+
+#[test]
+fn slash_in_the_test_name_is_rejected() {
+    for pair in slash_names() {
+        assert_rejected_beside_a_valid_binary_target(pair);
+    }
+}
+
+#[test]
+fn pipe_is_rejected_in_every_identity_component_and_the_test_name() {
+    for pair in forbidden_pairs('|') {
+        assert_rejected_beside_a_valid_binary_target(&pair);
+    }
+}
+
+#[test]
+fn bang_is_rejected_in_every_identity_component_and_the_test_name() {
+    for pair in forbidden_pairs('!') {
+        assert_rejected_beside_a_valid_binary_target(&pair);
+    }
+}
+
+#[test]
+fn open_paren_is_rejected_in_every_identity_component_and_the_test_name() {
+    for pair in forbidden_pairs('(') {
+        assert_rejected_beside_a_valid_binary_target(&pair);
+    }
+}
+
+#[test]
+fn close_paren_is_rejected_in_every_identity_component_and_the_test_name() {
+    for pair in forbidden_pairs(')') {
+        assert_rejected_beside_a_valid_binary_target(&pair);
+    }
+}
+
+#[test]
+fn comma_is_rejected_in_every_identity_component_and_the_test_name() {
+    for pair in forbidden_pairs(',') {
+        assert_rejected_beside_a_valid_binary_target(&pair);
+    }
+}
+
+#[test]
+fn rename_maps_the_exact_binary_target_pairs() {
+    let before = listing(&[
+        (OLD_BIN, State::Run),
+        ("harness cli::new", State::Run),
+        ("harness::bin/other cli::new", State::Run),
+    ]);
+    let after = listing(&[
+        (NEW_BIN, State::Run),
+        ("harness cli::new", State::Run),
+        ("harness::bin/other cli::new", State::Run),
+    ]);
+    let got = rename_result(&one_rename(OLD_BIN, NEW_BIN), &before, &after);
+    assert_eq!(got, Ok(map(&[(OLD_BIN, NEW_BIN)])));
+    assert_eq!(previous(&map(&[(OLD_BIN, NEW_BIN)]), NEW_BIN), OLD_BIN);
+}
+
+#[test]
+fn rename_may_move_a_legacy_pair_to_a_binary_target() {
+    let before = listing(&[(LEGACY_PAIR, State::Run)]);
+    let after = listing(&[(BIN_PAIR, State::Run)]);
+    let got = rename_result(&one_rename(LEGACY_PAIR, BIN_PAIR), &before, &after);
+    assert_eq!(got, Ok(map(&[(LEGACY_PAIR, BIN_PAIR)])));
+}
+
+#[test]
+fn rename_to_a_near_miss_binary_target_fails() {
+    let before = listing(&[(OLD_BIN, State::Run)]);
+    let after = listing(&[(NEW_BIN, State::Run)]);
+    assert_eq!(
+        rename_result(&one_rename(OLD_BIN, NEW_BIN), &before, &after),
+        Ok(map(&[(OLD_BIN, NEW_BIN)]))
+    );
+    let decoys = listing(&[
+        ("harness cli::new", State::Run),
+        ("harness::bin/other cli::new", State::Run),
+    ]);
+    assert!(rename_result(&one_rename(OLD_BIN, NEW_BIN), &before, &decoys).is_err());
+}
+
+#[test]
+fn rename_rejects_a_malformed_identity_at_either_end() {
+    let before = listing(&[(OLD_BIN, State::Run)]);
+    let after = listing(&[(NEW_BIN, State::Run)]);
+    assert_eq!(
+        rename_result(&one_rename(OLD_BIN, NEW_BIN), &before, &after),
+        Ok(map(&[(OLD_BIN, NEW_BIN)]))
+    );
+    for bad in malformed_pairs() {
+        let bad_before = listing(&[(bad.as_str(), State::Run)]);
+        let bad_after = listing(&[(bad.as_str(), State::Run)]);
+        let old_side = rename_result(&one_rename(&bad, NEW_BIN), &bad_before, &after);
+        assert!(old_side.is_err(), "{bad:?} {old_side:?}");
+        let new_side = rename_result(&one_rename(OLD_BIN, &bad), &before, &bad_after);
+        assert!(new_side.is_err(), "{bad:?} {new_side:?}");
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Spot {
+    Package,
+    Target,
+    Legacy,
+    BinaryName,
+    LegacyName,
+}
+
+fn insert_at(text: &str, at: prop::sample::Index, c: char) -> String {
+    let index = at.index(text.len() + 1);
+    let head = text.get(..index).unwrap_or(text);
+    let tail = text.get(index..).unwrap_or("");
+    format!("{head}{c}{tail}")
+}
+
+fn spoiled(spot: Spot, parts: (&str, &str, &str), at: prop::sample::Index, c: char) -> String {
+    let (package, target, name) = parts;
+    match spot {
+        Spot::Package => format!("{}::bin/{target} {name}", insert_at(package, at, c)),
+        Spot::Target => format!("{package}::bin/{} {name}", insert_at(target, at, c)),
+        Spot::Legacy => format!("{} {name}", insert_at(package, at, c)),
+        Spot::BinaryName => format!("{package}::bin/{target} {}", insert_at(name, at, c)),
+        Spot::LegacyName => format!("{package} {}", insert_at(name, at, c)),
+    }
+}
+
+proptest! {
+    #![proptest_config(config(105, 300))]
+    #[test]
+    fn random_binary_targets_select_their_exact_pair(
+        package in COMPONENT,
+        target in COMPONENT,
+        name in TEST_NAME,
+        mode in prop::sample::select(vec![Mode::Red, Mode::Control, Mode::Availability]),
+    ) {
+        let pair = format!("{package}::bin/{target} {name}");
+        let (found, errors) = pick(&format!("Subject\n\n{}\nWhy: x.", marker_text(mode, &pair, "reason")));
+        prop_assert_eq!(errors, Vec::<String>::new());
+        prop_assert_eq!(found, chosen(&[(pair.as_str(), mode)]));
+    }
+}
+
+proptest! {
+    #![proptest_config(config(106, 300))]
+    #[test]
+    fn random_forbidden_characters_are_rejected_in_every_field(
+        package in COMPONENT,
+        target in COMPONENT,
+        name in TEST_NAME,
+        at in any::<prop::sample::Index>(),
+        c in prop::sample::select(vec!['|', '!', '(', ')', ',', '/']),
+        spot in prop::sample::select(vec![Spot::Package, Spot::Target, Spot::Legacy, Spot::BinaryName, Spot::LegacyName]),
+        mode in prop::sample::select(vec![Mode::Red, Mode::Control, Mode::Availability]),
+    ) {
+        let pair = spoiled(spot, (package.as_str(), target.as_str(), name.as_str()), at, c);
+        let (found, errors) = beside_valid(mode, &pair);
+        prop_assert_eq!(found, chosen(&[(BIN_PAIR, Mode::Red)]), "{:?}", pair);
+        prop_assert_eq!(errors.len(), 1, "{:?} {:?}", pair, errors);
+        prop_assert!(errors.iter().all(|error| error.starts_with(SHA)));
+    }
+}
