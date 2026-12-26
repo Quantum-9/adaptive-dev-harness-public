@@ -209,6 +209,15 @@ check)
 	;;
 *) exit 99 ;;
 esac
+if [ "$1" = check ] && [ -f "$FX/only-named-by-check" ]; then
+	RUSTC=$FIXTURE_RUSTC "$FIXTURE_CARGO" "$@"
+	find "$CARGO_TARGET_DIR" -name '*.d' -type f -exec rm -- {} +
+	if [ -s "$FX/only-named-by-check" ]; then
+		mkdir -p "$CARGO_TARGET_DIR/debug/deps"
+		cp "$FX/only-named-by-check" "$CARGO_TARGET_DIR/debug/deps/named.d"
+	fi
+	exit 0
+fi
 RUSTC=$FIXTURE_RUSTC exec "$FIXTURE_CARGO" "$@"
 FAKE
 	cat >"$FX/rustup-home/toolchains/nightly-fixture/bin/rustc" <<'FAKE'
@@ -902,6 +911,87 @@ dependencies = [
 	run kani
 	kani_passed
 	lines "$FX/asked" 'baseline identity' 'planted identity'
+}
+
+normal_build_fixture() {
+	kani_fixture
+	write_workspace 'members = ["crates/identity", "crates/plain"]'
+	write_package crates/plain plain
+	printf 'pub fn plain() {}\n' >crates/plain/src/lib.rs
+	write_lock '
+[[package]]
+name = "plain"
+version = "0.1.0"
+'
+}
+
+normal_build_passes_then_refuses() {
+	run kani
+	kani_passed
+	: >"$FX/kani-calls"
+	"$@"
+	git add -- crates docs
+	git commit -qm 'other files for the normal build'
+	run kani
+	if grep -Fxq baseline "$FX/kani-calls"; then
+		complain 'Kani was started before the check of the files that the normal build read'
+	fi
+	failure "FAIL kani: $refusal"
+}
+
+hide_a_proof() {
+	printf '%s\n' '#![cfg(kani)]' '#[kani::proof]' 'fn hidden_case() {' '    kani::cover!(true);' '}' >"$hidden_file"
+}
+
+load_a_module() {
+	printf '\n#[path = "%s"]\nmod shown;\n' "$loaded_path" >>crates/plain/src/lib.rs
+}
+
+proof_in_the_normal_build_case() {
+	normal_build_fixture
+	hidden_file=$1
+	loaded_path=$2
+	mkdir -p "$(dirname "$hidden_file")"
+	printf 'pub fn shown() {}\n' >"$hidden_file"
+	load_a_module
+	git add -A
+	git commit -qm fixture
+	refusal="$hidden_file:1$used_outside"
+	normal_build_passes_then_refuses hide_a_proof
+}
+
+path_of_the_normal_build_case() {
+	normal_build_fixture
+	git add -A
+	git commit -qm fixture
+	printf 'pub fn shown() {}\n' >"$FX/shown.rs"
+	case $1 in
+	absolute)
+		loaded_path=$FX/shown.rs
+		refused_path=$loaded_path
+		;;
+	two-dots)
+		loaded_path=../../../../../../shown.rs
+		refused_path=../../../shown.rs
+		;;
+	esac
+	refusal="the normal build read $refused_path, which is not allowed"
+	normal_build_passes_then_refuses load_a_module
+}
+
+name_only_these_files() {
+	cp "$FX/named" "$FX/only-named-by-check"
+	printf 'pub fn other() {}\n' >crates/plain/src/lib.rs
+}
+
+no_files_of_the_normal_build_case() {
+	normal_build_fixture
+	git add -A
+	git commit -qm fixture
+	: >"$FX/named"
+	if [ "$#" -gt 0 ]; then printf '%s:\n' "$@" >"$FX/named"; fi
+	refusal='cannot read what the normal build read'
+	normal_build_passes_then_refuses name_only_these_files
 }
 
 add_second_package_with_proofs() {
@@ -2312,6 +2402,10 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }'
 	run_case file_that_only_kani_reads_is_checked_for_other_words kani_case read-by-kani baseline docs/shown.txt ': macro_rules is not allowed here' '// macro_rules'
 	run_case file_that_only_kani_reads_is_checked_after_a_planted_bug kani_case read-by-kani planted docs/shown.txt "$used_outside" '// kani'
 	run_case file_that_only_kani_reads_is_checked_as_a_proofs_file_outside_crates kani_case unlisted-proofs-file
+	run_case file_that_only_the_normal_build_reads_is_checked_in_another_folder proof_in_the_normal_build_case crates/plain/extra/x.rs ../extra/x.rs
+	run_case file_that_only_the_normal_build_reads_is_checked_as_a_text_file proof_in_the_normal_build_case crates/plain/extra/x.txt ../extra/x.txt
+	run_case file_that_only_the_normal_build_reads_is_checked_in_a_tests_folder proof_in_the_normal_build_case crates/plain/tests/x.rs ../tests/x.rs
+	run_case file_that_only_the_normal_build_reads_is_checked_outside_crates proof_in_the_normal_build_case docs/x.rs ../../../docs/x.rs
 	run_case file_that_kani_does_not_read_may_name_it kani_case read-by-kani none docs/shown.txt '' '// kani'
 	for place in head planted; do
 		run_case "text_above_a_declaration_fails_directly_in_$place" kani_case "text-above-$place" 2 '#[path = "x.rs"]'
@@ -2373,6 +2467,10 @@ over two lines */'
 	run_case missing_dependency_files_of_kani_fail kani_case no-dependency-file baseline
 	run_case missing_dependency_files_of_kani_fail_after_a_planted_bug kani_case no-dependency-file planted
 	run_case missing_dependency_files_of_kani_fail_without_a_rust_file_of_ours kani_case no-rust-file-of-ours
+	run_case missing_dependency_files_of_the_normal_build_fail no_files_of_the_normal_build_case
+	run_case missing_dependency_files_of_the_normal_build_fail_without_a_rust_file_of_ours no_files_of_the_normal_build_case "$source_file"
+	run_case path_that_the_normal_build_may_not_read_fails_when_absolute path_of_the_normal_build_case absolute
+	run_case path_that_the_normal_build_may_not_read_fails_with_two_dots path_of_the_normal_build_case two-dots
 	run_case committed_toolchain_file_does_not_choose_cargo kani_case committed-toolchain
 
 	run_case allowed_conditions_and_quoted_words_pass kani_case allowed-words
