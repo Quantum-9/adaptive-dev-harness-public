@@ -138,10 +138,20 @@ kani_rules() {
 
 kani_read() {
 	: >"$kani_run/read-files"
-	find "$kani_run/target" -type f -name '*.d' >"$kani_run/dep-files"
+	find "$kani_run/$1" -type f -name '*.d' >"$kani_run/dep-files"
 	while IFS= read -r kani_file; do
-		kani_bad=$(kani_root=$kani_run kani_from=$kani_dir awk '
-			BEGIN { run = ENVIRON["kani_root"]; copy = ENVIRON["kani_from"] "/" }
+		kani_bad=$(kani_root=$kani_run kani_from=$kani_dir kani_built=$1 kani_reader=$2 awk '
+			function left(path, part, count, kept, i) {
+				count = split(path, part, "/")
+				for (i = 1; i <= count; i++) {
+					if (part[i] == ".." && kept && part[kept] != "" && part[kept] != "..") kept--
+					else part[++kept] = part[i]
+				}
+				path = kept ? part[1] : ""
+				for (i = 2; i <= kept; i++) path = path "/" part[i]
+				return path
+			}
+			BEGIN { run = ENVIRON["kani_root"]; copy = ENVIRON["kani_from"] "/"; built = ENVIRON["kani_built"] }
 			NR == FNR { head[$0]; next }
 			/^# env-dep:CARGO_PKG_VERSION=/ { next }
 			sub(/^# env-dep:/, "") {
@@ -152,18 +162,19 @@ kani_read() {
 			!sub(/:$/, "") { next }
 			{ written = $0; gsub(/\\ /, " ") }
 			index($0, copy) == 1 { $0 = substr($0, length(copy) + 1) }
+			built == "build" && !/^\// && !/(^|\/)\.?\// { $0 = written = left($0) }
 			!/(^|\/)proofs\/mod\.rs$/ && (run "/all/" $0) in head { ours = 1; print >>(run "/read-files"); next }
 			/\/\.?\// { bad = written; exit }
-			{ while (sub(/\/[^\/]+\/\.\.(\/|$)/, "/")); }
-			index($0, run "/cargo/") != 1 && index($0, run "/target/") != 1 { bad = written; exit }
+			{ $0 = left($0) }
+			index($0, run "/cargo/") != 1 && index($0, run "/" built "/") != 1 { bad = written; exit }
 			END {
-				if (bad != "") print "Kani compiled " bad ", which is not allowed"
-				else if (ours && reads) print "the code reads " variable " during a build"
+				if (bad != "") print ENVIRON["kani_reader"] " " bad ", which is not allowed"
+				else if (ours && reads && built == "target") print "the code reads " variable " during a build"
 			}
 		' "$kani_run/files" "$kani_file")
 		[ -z "$kani_bad" ] || kani_fail "$kani_bad"
 	done <"$kani_run/dep-files"
-	grep -q '^crates/.*\.rs$' "$kani_run/read-files" || kani_fail 'cannot read what Kani compiled'
+	grep -q '^crates/.*\.rs$' "$kani_run/read-files" || kani_fail "cannot read what $2"
 	sort -u "$kani_run/read-files" >"$kani_run/read-once"
 	while IFS= read -r kani_path; do
 		case $kani_path in
@@ -289,6 +300,7 @@ kani_cargo check check --locked --workspace --message-format json
 [ "$kani_status" -eq 0 ] || kani_fail 'could not build the shipped code'
 
 kani_log=
+kani_read build 'the normal build read'
 awk -F / '$1 == "crates" && $3 == "src" && NF > 3 && !seen[$2]++ { print $2 }' "$kani_run/proof-files" >"$kani_run/proof-packages"
 set --
 while IFS= read -r kani_package; do
@@ -331,7 +343,7 @@ kani_wanted=$(awk 'END { print NR }' "$kani_run/wanted")
 [ "$kani_wanted" -eq "$kani_count" ] || kani_fail "cannot read Kani's report"
 
 kani_log=
-kani_read
+kani_read target 'Kani compiled'
 kani_planted=' '
 for kani_patch in "$kani_dir"/tests/kani/*/*.patch; do
 	[ -f "$kani_patch" ] || continue
@@ -397,7 +409,7 @@ while read -r kani_name _; do
 		kani_fail "$kani_short did not catch its planted bug"
 	fi
 	kani_log=
-	kani_read
+	kani_read target 'Kani compiled'
 done <"$kani_run/proofs"
 
 cat "$kani_run/rules"
