@@ -55,11 +55,11 @@ preflight:
 
 ci-offline snapshot: (check-offline snapshot) shell-tests (m0-offline-proofs snapshot) (shell-case "m0_judge_wiring") m0-offline-hook-routing no-skips
 
-check-offline snapshot: (gate "shellcheck") (gate "shfmt") (gate "actionlint") (m0-offline-deny snapshot) (gate "fmt") (gate "clippy") (gate "nextest")
+check-offline snapshot: (gate "packages") (gate "shellcheck") (gate "shfmt") (gate "actionlint") (m0-offline-deny snapshot) (gate "fmt") (gate "clippy") (gate "nextest")
 
 [positional-arguments]
 [private]
-m0-offline-proofs snapshot:
+m0-offline-proofs snapshot: (gate "packages")
     @sh tests/proof/run.sh --offline-snapshot "$1"
 
 [private]
@@ -68,5 +68,5 @@ m0-offline-hook-routing:
 
 [positional-arguments]
 [private]
-m0-offline-deny snapshot:
+m0-offline-deny snapshot: (gate "packages")
     @sh scripts/m0-offline-deny.sh "$1"

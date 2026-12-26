@@ -18,3 +18,7 @@ proptest = { version = "=1.12.0", default-features = false, features = ["std"] }
 [[example]]
 name = "process-program"
 path = "../../tests/contract/process_program.rs"
+
+[[example]]
+name = "m0-native-inert-engine"
+path = "../../tests/proof/native/inert_engine.rs"

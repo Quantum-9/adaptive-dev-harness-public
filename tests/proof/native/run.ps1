@@ -93,9 +93,8 @@ Invoke-FixtureTool $Git @('-C',$seed,'-c','user.name=M0 Native Fixture','-c','us
 if($Case -eq 'Admission') {
     Invoke-FixtureTool $rustc @('--edition','2024',(Join-Path $PSScriptRoot '..\m0_fake_engine.rs'),'-o',$engine)
 } else {
-    $fake=Join-Path $PSScriptRoot 'fake-engine\Cargo.toml'
-    Invoke-FixtureTool $cargo @('build','--offline','--locked','--manifest-path',$fake,'--target-dir',"$target\fake")
-    [IO.File]::Copy("$target\fake\debug\m0-native-inert-engine.exe",$engine)
+    Invoke-FixtureTool $cargo @('build','--offline','--locked','--manifest-path',(Join-Path $repo 'Cargo.toml'),'-p','harness','--example','m0-native-inert-engine','--target-dir',"$target\fake")
+    [IO.File]::Copy("$target\fake\debug\examples\m0-native-inert-engine.exe",$engine)
 }
 Set-Acl -LiteralPath $engine -AclObject (FileAcl)
 

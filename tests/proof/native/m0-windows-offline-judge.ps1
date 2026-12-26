@@ -113,7 +113,7 @@ $null=Invoke-JudgeTool $Git @('clone','--quiet','--no-local','--no-hardlinks','-
 $null=Invoke-JudgeTool $Git @('-C',$proof,'-c','core.autocrlf=false','checkout','--quiet','--detach',$head) $root 'checkout'
 $null=Invoke-JudgeTool $Git @('-C',$proof,'remote','remove','origin') $root 'remove-origin'
 $common.GIT_ALLOW_PROTOCOL=''
-foreach($gate in @('shellcheck','shfmt','actionlint')) {
+foreach($gate in @('packages','shellcheck','shfmt','actionlint')) {
     $null=Invoke-JudgeTool $Sh @('scripts/gate.sh',$gate) $proof $gate
     "pass $gate"
 }
