@@ -105,7 +105,6 @@ pub(super) fn monitor(
     loop {
         let ended = run.ended()?;
         let before = stream.seen;
-        lifecycle.engine_done()?;
         for event in stream.sample()? {
             stream.budget.event(event, stream.looked)?;
         }
