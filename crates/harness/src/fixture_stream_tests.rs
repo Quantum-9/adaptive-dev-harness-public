@@ -2,12 +2,27 @@ use super::{FixtureStream, request_stop};
 use crate::lifecycle::{Lifecycle, reason};
 use crate::supervisor::Clock;
 use crate::timeout_policy::{Deadline, Event, Policy};
+use std::cell::RefCell;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+type Reading = Box<dyn FnMut() -> io::Result<()>>;
+
+thread_local! {
+    static READING: RefCell<Option<Reading>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn during_reads(reading: impl FnMut() -> io::Result<()> + 'static) {
+    READING.set(Some(Box::new(reading)));
+}
+
+pub(super) fn before_read() -> io::Result<()> {
+    READING.with_borrow_mut(|reading| reading.as_mut().map_or(Ok(()), |reading| reading()))
+}
 
 struct Scratch {
     dir: PathBuf,

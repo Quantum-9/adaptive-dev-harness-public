@@ -33,6 +33,15 @@ pub(super) struct Report {
     pub(super) silent_for: Duration,
 }
 
+pub(super) struct Watched {
+    pub(super) outcome: Result<String, io::Error>,
+    pub(super) decision: Decision,
+    launched: SystemTime,
+    ended: SystemTime,
+}
+
+pub(super) const EVENTS: &str = "engine.events";
+
 const ENGINE: &str = r#"
 use std::io::{self, Write};
 use std::{env, fs, process, thread, time};
@@ -56,24 +65,14 @@ pub(super) fn observe(policy: Policy, dir: &Path, text: &str, exit: Exit) -> io:
     fs::write(dir.join("transcript"), text)?;
     let engine = compiled(dir)?;
     let case = dir.file_name().unwrap_or_default().to_string_lossy();
-    let place = place(&case)?;
     let run = Lifecycle::with_policy(Instant::now(), policy)?;
-    let events = dir.join("engine.events");
-    let stream = FixtureStream::create(&events, &run)?;
-    let child = run.launch(None, |deadline| start(&engine, dir, &place, exit, deadline))?;
-    let launched = SystemTime::now();
-    let outcome = monitor(stream, child, &run).map(|outcome| format!("{outcome:?}"));
-    let decision = run.state().observed(run.started);
-    cleanup(
-        &run,
-        None,
-        HoldReason::Indeterminate,
-        false,
-        None,
-        start_helper,
-    )?;
-    let ended = gone(&engine)?;
-    if fs::read_to_string(events)? != text {
+    let Watched {
+        outcome,
+        decision,
+        launched,
+        ended,
+    } = watched(&run, &engine, &case, dir, exit)?;
+    if fs::read_to_string(dir.join(EVENTS))? != text {
         return Err(io::Error::other("fixture: the Engine wrote no transcript"));
     }
     let written = fs::metadata(dir.join("written"))?.modified()?;
@@ -82,6 +81,35 @@ pub(super) fn observe(policy: Policy, dir: &Path, text: &str, exit: Exit) -> io:
         decision,
         wrote_for: written.duration_since(launched).unwrap_or_default(),
         silent_for: ended.duration_since(written).unwrap_or_default(),
+    })
+}
+
+pub(super) fn watched(
+    run: &Lifecycle,
+    engine: &Path,
+    case: &str,
+    dir: &Path,
+    exit: Exit,
+) -> io::Result<Watched> {
+    let place = place(case)?;
+    let stream = FixtureStream::create(&dir.join(EVENTS), run)?;
+    let child = run.launch(None, |deadline| start(engine, dir, &place, exit, deadline))?;
+    let launched = SystemTime::now();
+    let outcome = monitor(stream, child, run).map(|outcome| format!("{outcome:?}"));
+    let decision = run.state().observed(run.started);
+    cleanup(
+        run,
+        None,
+        HoldReason::Indeterminate,
+        false,
+        None,
+        start_helper,
+    )?;
+    Ok(Watched {
+        outcome,
+        decision,
+        launched,
+        ended: gone(engine)?,
     })
 }
 
@@ -96,7 +124,7 @@ fn gone(engine: &Path) -> io::Result<SystemTime> {
     Ok(SystemTime::now())
 }
 
-fn compiled(dir: &Path) -> io::Result<PathBuf> {
+pub(super) fn compiled(dir: &Path) -> io::Result<PathBuf> {
     let source = dir.join("engine.rs");
     let program = dir.join(format!("engine{}", std::env::consts::EXE_SUFFIX));
     fs::write(&source, ENGINE)?;

@@ -47,6 +47,8 @@ impl FixtureStream {
     }
 
     pub(super) fn sample(&mut self) -> io::Result<Vec<Event>> {
+        #[cfg(test)]
+        tests::before_read()?;
         let length = usize::try_from(self.file.metadata()?.len()).map_err(io::Error::other)?;
         self.looked = self.clock.elapsed();
         let unread = length
@@ -126,4 +128,4 @@ pub(super) fn monitor(
 
 #[cfg(test)]
 #[path = "fixture_stream_tests.rs"]
-mod tests;
+pub(super) mod tests;

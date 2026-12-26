@@ -249,6 +249,24 @@ fn a_finished_command_no_longer_limits_the_run() -> TestResult {
 }
 
 #[test]
+fn a_longer_command_inside_another_never_extends_the_outer_limit() -> TestResult {
+    for finished in [false, true] {
+        let run = hour_long_run()?;
+        let _outer = run.stage(MINUTE)?;
+        let after = Instant::now();
+        let inner = run.stage(30 * MINUTE)?;
+        let inner = if finished { None } else { Some(inner) };
+        assert_eq!(
+            at(&run, after + MINUTE),
+            Err(Some(Deadline::Command)),
+            "rule: the outer limit stands, inner command finished: {finished}"
+        );
+        drop(inner);
+    }
+    Ok(())
+}
+
+#[test]
 fn the_store_refuses_work_at_the_deadline() -> TestResult {
     let scratch = Scratch::new("store-deadline")?;
     let deadline = Instant::now() + HOUR;

@@ -18,6 +18,8 @@ mod burst;
 mod cause;
 #[path = "supervisor_family_tests.rs"]
 mod family;
+#[path = "supervisor_reading_tests.rs"]
+mod reading;
 #[path = "supervisor_shutdown_tests.rs"]
 mod shutdown;
 #[path = "supervisor_transcript_tests.rs"]
