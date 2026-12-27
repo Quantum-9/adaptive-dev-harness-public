@@ -1931,7 +1931,7 @@ just_variables_do_not_let_unchecked_work_through() {
 observe_fixture_start() {
 	expected=$1
 	shift
-	set -- env -i PATH="$probe" TMPDIR="$case_dir" NON_GIT_CONTROL=kept \
+	set -- env -i PATH="$probe" HOME="$HOME" TMPDIR="$case_dir" NON_GIT_CONTROL=kept \
 		startup_record="$case_dir/seen" startup_sed="$original_sed" "$@"
 	printf 'init %s kept\n' "$expected" >"$case_dir/supplied" || fail 'cannot record supplied settings'
 	: >"$case_dir/seen" || fail 'cannot reset direct record'
@@ -1956,7 +1956,7 @@ fixture_starts_without_caller_git_settings() {
 	*:* | *';'* | [!/]*) fail 'probe needs a single absolute search path' ;;
 	esac
 	mkdir "$probe" || fail 'cannot create probe'
-	for tool in sh dirname mktemp mkdir rm env awk cut grep tr cat sort; do
+	for tool in sh dirname mktemp mkdir rm env awk cut grep tr cat sort uname; do
 		exe=$(command -v "$tool") || fail "cannot find $tool"
 		case "$exe" in
 		*"'"* | [!/]*) fail "cannot expose $tool" ;;
