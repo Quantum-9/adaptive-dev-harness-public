@@ -403,6 +403,52 @@ fn fixture_reports_both_workspace_setup_and_cleanup_failures() {
     assert!(observed.entries.contains(&sibling));
 }
 
+fn removal_report(use_fixture: impl FnOnce(&Fixture) -> Outcome) -> String {
+    let remove_tree: RemoveTree = |_| Err(io::Error::other(CLEANUP_FAILURE));
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        Fixture::at_with(
+            PathBuf::from("modeled\0fixture"),
+            |_, _| Ok(()),
+            remove_tree,
+        )
+        .and_then(|fixture| use_fixture(&fixture))
+    }))
+    .err()
+    .and_then(|payload| payload.downcast::<String>().ok())
+    .map_or_default(|text| *text)
+}
+
+#[test]
+fn fixture_reports_both_later_setup_and_removal_failures() {
+    type Step = fn(&Fixture) -> Outcome;
+    let steps: [(&str, Step); 3] = [
+        ("write", |fixture| fixture.write("file", "")),
+        ("remove", |fixture| fixture.remove("file")),
+        ("lock", Fixture::lock),
+    ];
+    for (step, run) in steps {
+        let mut setup = None;
+        let report = removal_report(|fixture| {
+            run(fixture).inspect_err(|error| setup = Some(error.to_string()))
+        });
+        let setup = setup.unwrap();
+        for failure in [setup.as_str(), CLEANUP_FAILURE] {
+            assert!(
+                report.contains(failure),
+                "fitness fixture must report both failures of {step}; missing {failure}: {report}"
+            );
+        }
+    }
+}
+
+#[test]
+fn fixture_reports_a_removal_failure_alone() {
+    let report = removal_report(|_| Ok(()));
+    for text in ["failed to remove scratch root", CLEANUP_FAILURE] {
+        assert!(report.contains(text), "missing {text}: {report}");
+    }
+}
+
 fn cargo(directory: &Path, args: &[&str]) -> Outcome<Vec<u8>> {
     let output = Command::new(env!("CARGO"))
         .args(args)

@@ -389,6 +389,46 @@ fn judge(
     Ok(survey(&scratch.0, out.status, out.pinned))
 }
 
+fn panic_text<T>(body: impl FnOnce() -> T) -> String {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(body))
+        .err()
+        .and_then(|payload| payload.downcast::<String>().ok())
+        .map_or_default(|text| *text)
+}
+
+#[test]
+fn scratch_reports_both_setup_and_removal_failures() {
+    let setup = "synthetic setup failure";
+    let report = panic_text(|| {
+        judge(&Out::new(&[]), |dir| {
+            fs::remove_dir_all(dir)?;
+            Err(io::Error::other(setup))
+        })
+    });
+    for failure in [setup, "failed to remove scratch root", "NotFound"] {
+        assert!(
+            report.contains(failure),
+            "judge scratch must report both failures; missing {failure}: {report}"
+        );
+    }
+}
+
+#[test]
+fn scratch_reports_a_removal_failure_alone() {
+    let removal = "synthetic scratch cleanup failure";
+    let report = panic_text(|| {
+        Scratch::at_with(
+            PathBuf::from("modeled-scratch"),
+            |_, _| Ok(()),
+            |_| Err(io::Error::other(removal)),
+        )
+        .map(drop)
+    });
+    for text in ["modeled-scratch", removal] {
+        assert!(report.contains(text), "missing {text}: {report}");
+    }
+}
+
 fn accepted(out: &Out) -> io::Result<Survey> {
     judge(out, |_| Ok(()))?.map_err(|e| io::Error::other(format!("survey rejected: {e}")))
 }
