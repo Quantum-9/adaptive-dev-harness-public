@@ -2,6 +2,7 @@ use judge::mutants::{Survey, key, survey, triage};
 use proptest::prelude::*;
 use proptest::test_runner::{Config, RngSeed};
 use serde_json::{Value, json};
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
@@ -39,7 +40,7 @@ impl DirectoryCreation {
     }
 }
 
-struct Scratch<R: Fn(&Path) -> io::Result<()> = RemoveTree>(PathBuf, R);
+struct Scratch<R: Fn(&Path) -> io::Result<()> = RemoveTree>(PathBuf, R, RefCell<Option<String>>);
 
 impl Scratch {
     fn new() -> io::Result<Self> {
@@ -56,13 +57,14 @@ impl<R: Fn(&Path) -> io::Result<()>> Scratch<R> {
         remove_tree: R,
     ) -> io::Result<Self> {
         create(DirectoryCreation::Exclusive, &dir)?;
-        Ok(Self(dir, remove_tree))
+        Ok(Self(dir, remove_tree, RefCell::new(None)))
     }
 }
 
 impl<R: Fn(&Path) -> io::Result<()>> Drop for Scratch<R> {
     fn drop(&mut self) {
         let cleanup = (self.1)(&self.0);
+        let setup = self.2.take().map_or_default(|error| format!("{error}; "));
         if std::thread::panicking() {
             if let Err(error) = cleanup {
                 use std::io::Write as _;
@@ -70,18 +72,18 @@ impl<R: Fn(&Path) -> io::Result<()>> Drop for Scratch<R> {
                 let path = self.0.display();
                 if let Err(report_error) = writeln!(
                     io::stderr().lock(),
-                    "failed to remove scratch root {path}: {error}"
+                    "{setup}failed to remove scratch root {path}: {error}"
                 ) {
                     drop(writeln!(
                         io::stdout().lock(),
-                        "failed to remove scratch root {path}: {error}; stderr: {report_error}"
+                        "{setup}failed to remove scratch root {path}: {error}; stderr: {report_error}"
                     ));
                 }
             }
         } else {
             assert!(
                 cleanup.is_ok(),
-                "failed to remove scratch root {}: {cleanup:?}",
+                "{setup}failed to remove scratch root {}: {cleanup:?}",
                 self.0.display()
             );
         }
@@ -90,7 +92,7 @@ impl<R: Fn(&Path) -> io::Result<()>> Drop for Scratch<R> {
 
 #[test]
 fn scratch_does_not_adopt_an_existing_root() {
-    use std::cell::{Cell, RefCell};
+    use std::cell::Cell;
     use std::collections::BTreeSet;
 
     let root = PathBuf::from("modeled-scratch");
@@ -384,8 +386,9 @@ fn judge(
     tweak: impl FnOnce(&Path) -> io::Result<()>,
 ) -> io::Result<Result<Survey, String>> {
     let scratch = Scratch::new()?;
-    out.write(&scratch.0)?;
-    tweak(&scratch.0)?;
+    out.write(&scratch.0)
+        .and_then(|()| tweak(&scratch.0))
+        .inspect_err(|error| *scratch.2.borrow_mut() = Some(error.to_string()))?;
     Ok(survey(&scratch.0, out.status, out.pinned))
 }
 
