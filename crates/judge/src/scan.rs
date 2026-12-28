@@ -124,7 +124,7 @@ fn marks(line: &str, shell: bool) -> impl Iterator<Item = &'static str> {
         .filter_map(move |(_, mark)| comment(mark.get(1..)?, false, shell))
 }
 
-fn blank(c: char) -> bool {
+pub(crate) fn blank(c: char) -> bool {
     matches!(
         c,
         '\t'..='\r' | ' ' | '\u{85}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}'
@@ -180,7 +180,7 @@ fn literal_len(s: &str) -> Option<usize> {
     Some(s.len() - inner.len() + close.map_or(inner.len(), |i| i + 1))
 }
 
-fn token_len(s: &str) -> usize {
+pub(crate) fn token_len(s: &str) -> usize {
     if s.starts_with("//") {
         return s.find('\n').unwrap_or(s.len());
     }
