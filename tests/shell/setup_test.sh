@@ -216,6 +216,14 @@ case $name in
             *) exit 92 ;;
         esac
         case "$name $*" in
+            'cargo install '*)
+                IFS= read -r download_dir < "$FIXTURE/download-dir"
+                crate_dir=$download_dir/cargo-mutants
+                [ . -ef "$PROJECT" ] && [ "$#" -eq 8 ] || exit 92
+                [ "$2" = --locked ] && [ "$3" = --path ] && [ "$5" = --root ] || exit 92
+                [ "$4" = "$crate_dir/cargo-mutants-1.2.3" ] && [ "$6" = "$crate_dir/built" ] || exit 92
+                [ "$7" = --target-dir ] && [ "$8" = "$crate_dir/target" ] || exit 92
+                [ -f "$4/Cargo.toml" ] && [ -f "$4/Cargo.lock" ] || exit 92 ;;
             'rustup set auto-self-update disable') [ "$#" -eq 3 ] || exit 92 ;;
             'rustup toolchain install'|'rustup show active-toolchain'|'cargo-nextest nextest --version'|'cargo-mutants mutants --version')
                 [ "$#" -eq 2 ] || exit 92 ;;
@@ -255,6 +263,20 @@ case $name in
                     cargo-missing-release) printf 'host: %s\n' "$TRIPLE" ;;
                     *) printf 'cargo 1.100.1 (fixture)\nrelease: 1.100.1\r\n' ;;
                 esac ;;
+            'cargo install '*)
+                if [ "$MODE" = mutants-build ]; then
+                    line=1
+                    while [ "$line" -le 49 ]; do
+                        printf 'build line %s\n' "$line"
+                        line=$((line + 1))
+                    done
+                    printf 'fixture build failed\n' >&2
+                    exit 7
+                fi
+                "$REAL_MKDIR" -p "$6/bin" "$8"
+                "$REAL_CP" "$DISPATCH" "$6/bin/cargo-mutants"
+                printf '%s\n' ': built from source' >> "$6/bin/cargo-mutants"
+                "$REAL_CHMOD" +x "$6/bin/cargo-mutants" ;;
             'just --version')
                 case $MODE in
                     just-exit) printf 'just 1.2.3\n' ;;
@@ -350,6 +372,15 @@ add_asset() {
 		"$REAL_CP" "$DISPATCH" "$asset"
 		"$REAL_CHMOD" +x "$asset"
 		;;
+	crate)
+		stage=$FIXTURE/stage-$tool
+		mkdir -p "$stage/$member"
+		printf '[package]\nname = "%s"\nversion = "1.2.3"\n' "$tool" >"$stage/$member/Cargo.toml"
+		[ "$MODE" = mutants-no-lock ] || printf 'version = 4\n' >"$stage/$member/Cargo.lock"
+		printf 'license for %s\n' "$tool" >"$stage/LICENSE.txt"
+		printf 'readme for %s\n' "$tool" >"$stage/README.md"
+		(cd "$stage" && "$REAL_TAR" -czf "$asset" "$member" LICENSE.txt README.md)
+		;;
 	*)
 		stage=$FIXTURE/stage-$tool
 		mkdir -p "$stage/${member%"${member##*/}"}"
@@ -435,7 +466,6 @@ prepare() {
 	just_kind=tar
 	shellcheck_kind=tar
 	mutants_kind=tar
-	mutants_step=mutants
 	pin_lines=0
 	case $3 in
 	linux)
@@ -460,8 +490,7 @@ prepare() {
 		shellcheck_member='shellcheck-v1.2.3/shellcheck'
 		shfmt_platform=darwin_arm64
 		actionlint_platform=darwin_arm64.tar.gz
-		mutants_kind=
-		mutants_step=
+		mutants_kind=crate
 		;;
 	mingw | msys | cygwin)
 		case $3 in
@@ -535,10 +564,15 @@ prepare() {
 	case $mutants_kind in
 	tar) add_asset cargo-mutants "https://github.com/sourcefrog/cargo-mutants/releases/download/v1.2.3/cargo-mutants-$TRIPLE.tar.gz" tar "cargo-mutants$EXE" ;;
 	zip) add_asset cargo-mutants "https://github.com/sourcefrog/cargo-mutants/releases/download/v1.2.3/cargo-mutants-$TRIPLE.zip" zip "cargo-mutants$EXE" ;;
+	crate) add_asset cargo-mutants 'https://static.crates.io/crates/cargo-mutants/cargo-mutants-1.2.3.crate' crate cargo-mutants-1.2.3 ;;
 	esac
 	bad_line=$((pin_lines + 1))
 	case $MODE in
-	mac-mutants-pin) printf 'cargo-mutants 1.2.3 %s %s\n' "$TRIPLE" "${digest%% *}" >>"$PROJECT/.config/pins.txt" ;;
+	mutants-installed)
+		mkdir -p "$BIN_DIR"
+		"$REAL_CP" "$DISPATCH" "$BIN_DIR/cargo-mutants"
+		"$REAL_CHMOD" +x "$BIN_DIR/cargo-mutants"
+		;;
 	bad-pin) printf 'broken\n' >>"$PROJECT/.config/pins.txt" ;;
 	unreadable-pin) rm "$PROJECT/.config/pins.txt" ;;
 	unknown-tool) printf 'other 1.2.3 %s %s\n' "$TRIPLE" "${digest%% *}" >>"$PROJECT/.config/pins.txt" ;;
@@ -729,7 +763,7 @@ check_case() {
 	export RUSTUP_AUTO_INSTALL EXPECTED_PATH
 	run_setup_child
 	case $MODE in
-	success | home-fallback | profile-fallback | tmpdir-space | toolchain-in-value | preflight-log | auto-install | curl-config | mac-mutants-pin | git-config | git-dir | git-common-dir) expected_status=0 ;;
+	success | home-fallback | profile-fallback | tmpdir-space | toolchain-in-value | preflight-log | auto-install | curl-config | mutants-installed | git-config | git-dir | git-common-dir) expected_status=0 ;;
 	*) expected_status=1 ;;
 	esac
 	first=
@@ -919,7 +953,7 @@ check_case() {
 		stop=mutants
 		command_error "$mutants mutants --version"
 		;;
-	archive-mkdir | tar | system-tar | sysdir-lookup | cp | chmod | git) stop=$MODE ;;
+	archive-mkdir | tar | system-tar | sysdir-lookup | cp | chmod | git | mutants-no-lock | mutants-build) stop=$MODE ;;
 	esac
 
 	optional_call=
@@ -930,16 +964,12 @@ check_case() {
 		[ ! -s "$FIXTURE/stderr" ] || complain "unexpected stderr: $first"
 		hooks=$("$REAL_GIT" -C "$PROJECT" config --local --get core.hooksPath) || complain 'core.hooksPath is missing'
 		[ "$hooks" = .githooks ] || complain "core.hooksPath is $hooks"
-		for installed in rustup rustc cargo just cargo-nextest cargo-deny shellcheck shfmt actionlint; do
+		for installed in rustup rustc cargo just cargo-nextest cargo-deny shellcheck shfmt actionlint cargo-mutants; do
 			[ -x "$BIN_DIR/$installed$EXE" ] || complain "missing executable $installed$EXE"
 		done
-		if [ -n "$mutants_step" ]; then
-			[ -x "$mutants" ] || complain "missing executable cargo-mutants$EXE"
+		if [ "$mutants_kind" = crate ]; then
+			grep -x ': built from source' "$mutants" >/dev/null || complain 'the installed cargo-mutants is not the built one'
 		fi
-	fi
-	if [ -z "$mutants_step" ]; then
-		[ ! -e "$mutants" ] || complain 'cargo-mutants was installed on macOS'
-		[ ! -e "$FIXTURE/download-cargo-mutants" ] || complain 'cargo-mutants was downloaded on macOS'
 	fi
 	if [ "$expected_status" -ne 0 ]; then
 		[ ! -s "$FIXTURE/stdout" ] || complain 'failure wrote to stdout'
@@ -965,6 +995,18 @@ check_case() {
 	refused-*)
 		printf '%s\n' "$want" >"$FIXTURE/expected-stderr"
 		cmp -s "$FIXTURE/expected-stderr" "$FIXTURE/stderr" || complain 'setup added lines to those of the preflight'
+		;;
+	missing-pin-* | mutants-no-lock)
+		printf '%s\n' "$want" >"$FIXTURE/expected-stderr"
+		cmp -s "$FIXTURE/expected-stderr" "$FIXTURE/stderr" || complain "stderr holds more than '$want'"
+		;;
+	mutants-build)
+		awk -v want="$want" 'BEGIN {
+			print want
+			for (line = 11; line <= 49; line++) print "build line " line
+			print "fixture build failed"
+		}' >"$FIXTURE/expected-stderr"
+		cmp -s "$FIXTURE/expected-stderr" "$FIXTURE/stderr" || complain 'stderr is not the message and the last 40 lines of the log'
 		;;
 	preflight-log)
 		grep -x 'pass environment: [1-9][0-9]* variables' "$PROJECT/target/setup/setup.log" >/dev/null ||
@@ -1041,7 +1083,7 @@ build_expected_calls() {
 	[ "$stop" != rustc ] || return 0
 	expected_call "$cargo -vV"
 	[ "$stop" != cargo ] || return 0
-	for installed in just nextest deny shellcheck shfmt actionlint $mutants_step; do
+	for installed in just nextest deny shellcheck shfmt actionlint mutants; do
 		case $installed in
 		mutants)
 			tool='cargo-mutants'
@@ -1098,7 +1140,7 @@ build_expected_calls() {
 				return 0
 			fi
 			case $unpack in
-			tar)
+			tar | crate)
 				extractor=tar
 				extraction="tar -xzf $archive -C $unpack_dir"
 				;;
@@ -1110,6 +1152,18 @@ build_expected_calls() {
 			expected_call "$extraction"
 			if [ "$stop" = "$extractor" ]; then
 				command_error "$extraction"
+				return 0
+			fi
+		fi
+		if [ "$unpack" = crate ]; then
+			if [ "$stop" = mutants-no-lock ]; then
+				want='setup: cargo-mutants-1.2.3.crate has no Cargo.lock'
+				return 0
+			fi
+			build="$cargo install --locked --path $unpack_dir/cargo-mutants-1.2.3 --root $unpack_dir/built --target-dir $unpack_dir/target"
+			expected_call "$build"
+			if [ "$stop" = mutants-build ]; then
+				command_error "$build"
 				return 0
 			fi
 		fi
@@ -1345,9 +1399,9 @@ run_case setup_ignores_user_curl_config curl-config linux
 run_case setup_fails_on_an_unknown_asset_type unknown-asset linux
 run_case setup_fails_without_a_windows_cargo_home_or_userprofile missing-profile mingw
 run_case setup_fails_when_the_first_download_fails download-rustup linux
-run_case setup_fails_when_the_last_download_fails download-actionlint mac
+run_case setup_fails_when_the_last_download_fails download-cargo-mutants mac
 run_case setup_fails_when_the_first_download_is_tampered tamper-rustup linux
-run_case setup_fails_when_the_last_download_is_tampered tamper-actionlint mac
+run_case setup_fails_when_the_last_download_is_tampered tamper-cargo-mutants mac
 run_case setup_fails_when_chmod_fails chmod linux
 run_case setup_fails_when_rustup_init_fails rustup-init linux
 run_case setup_fails_before_disabling_updates_on_a_rustup_version_mismatch rustup-version linux
@@ -1385,7 +1439,11 @@ run_case setup_fails_on_a_shellcheck_second_line_near_miss shellcheck-version li
 run_case setup_fails_on_a_shfmt_version_near_miss shfmt-version linux
 run_case setup_fails_when_shfmt_prints_two_lines shfmt-lines linux
 run_case setup_fails_when_setting_hooks_path_fails git linux
-run_case setup_skips_cargo_mutants_on_macos_even_with_a_pin mac-mutants-pin mac
+run_case setup_builds_cargo_mutants_on_macos_from_its_source success mac
+run_case setup_rebuilds_cargo_mutants_on_macos_even_when_right_version_is_installed mutants-installed mac
+run_case setup_fails_when_the_macos_cargo_mutants_build_fails mutants-build mac
+run_case setup_fails_when_the_macos_cargo_mutants_crate_has_no_cargo_lock mutants-no-lock mac
+run_case setup_fails_on_a_missing_macos_cargo_mutants_pin_after_earlier_downloads missing-pin-cargo-mutants mac
 run_case setup_fails_on_a_missing_linux_cargo_mutants_pin_after_earlier_downloads missing-pin-cargo-mutants linux
 run_case setup_fails_on_a_missing_windows_cargo_mutants_pin_after_earlier_downloads missing-pin-cargo-mutants mingw
 run_case setup_fails_when_the_cargo_mutants_download_fails download-cargo-mutants linux
