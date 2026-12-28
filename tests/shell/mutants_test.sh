@@ -14,6 +14,7 @@ failed=0
 skipped=0
 variant=
 baseline=Success
+tool_runs=1
 script_env=
 user_config=
 
@@ -47,12 +48,23 @@ tool_version=${linux_pin:-${windows_pin:-27.1.0}}
 m_true='src/lib.rs:6:5: replace is_big -> bool with true'
 m_false='src/lib.rs:6:5: replace is_big -> bool with false'
 m_gt='src/lib.rs:6:7: replace > with >= in is_big'
-m_gt_moved='src/lib.rs:40:11: replace > with >= in is_big'
+m_gt_moved='src/lib.rs:26:7: replace > with >= in is_big'
 m_gt_twin='src/lib.rs:9:7: replace > with >= in is_big'
 k_gt='src/lib.rs: replace > with >= in is_big'
 m_parse='src/parse.rs:12:9: replace Parser::parse -> Option<u8> with None'
 k_parse='src/parse.rs: replace Parser::parse -> Option<u8> with None'
 m_hang='src/lib.rs:2:7: replace * with + in double'
+m_hang_moved='src/lib.rs:22:7: replace * with + in double'
+m_times='src/lib.rs:2:7: replace * with / in double'
+m_times_moved='src/lib.rs:3:7: replace * with / in double'
+os_gt='os/src/lib.rs:2:7: replace > with >= in is_big'
+os_true='os/src/lib.rs:2:5: replace is_big -> bool with true'
+app_gt='app-b/src/lib.rs:2:7: replace > with >= in is_big'
+zeta_gt='zeta/src/lib.rs:2:7: replace > with >= in is_big'
+zeta_true='zeta/src/lib.rs:2:5: replace is_big -> bool with true'
+zeta_false='zeta/src/lib.rs:2:5: replace is_big -> bool with false'
+alpha_gt='alpha/src/lib.rs:2:7: replace > with >= in is_big'
+alpha_true='alpha/src/lib.rs:2:5: replace is_big -> bool with true'
 m_unviable='src/lib.rs:2:5: replace double -> u32 with Default::default()'
 m_unviable_two='src/nested.rs:2:5: replace nested -> u8 with Default::default()'
 
@@ -65,53 +77,89 @@ write_fakes() {
 	cat >"$fx/fakes/cargo" <<'FAKE'
 #!/bin/sh
 set -eu
-printf 'ran\n' >>"$FX/cargo-runs"
-: >"$FX/cargo-args"
-for arg in "$@"; do
-	printf '%s\n' "$arg" >>"$FX/cargo-args"
+calls=1
+while [ -d "$FX/calls/$calls" ]; do
+	calls=$((calls + 1))
 done
+call=$FX/calls/$calls
+mkdir -p "$call"
+for arg in "$@"; do
+	printf '%s\n' "$arg" >>"$call/args"
+done
+if [ "$1" = metadata ]; then
+	cat "$FX/metadata"
+	cat "$FX/metadata-log" >&2
+	IFS= read -r code <"$FX/metadata-exit"
+	exit "$code"
+fi
+if [ "$1" != mutants ]; then
+	printf 'the fake cargo has no answer for %s\n' "$1" >&2
+	exit 98
+fi
+listing=no
 diff_file=
 out=
+config=
+package=
 prev=
 for arg in "$@"; do
 	case $prev in
 	--in-diff) diff_file=$arg ;;
 	--output) out=$arg ;;
+	--config) config=$arg ;;
+	--package) package=$arg ;;
 	esac
+	if [ "$arg" = --list ]; then
+		listing=yes
+	fi
 	prev=$arg
 done
 if [ -n "$diff_file" ] && [ -f "$diff_file" ]; then
 	cp "$diff_file" "$FX/seen.diff"
+	ls -A "$(dirname "$diff_file")" >"$call/run-start"
+fi
+if [ -n "$config" ] && [ -f "$config" ]; then
+	cp "$config" "$call/config"
+fi
+answer=$FX
+if [ "$listing" = yes ] && [ -f "$FX/list-stdout" ]; then
+	cat "$FX/list-stdout"
+	cat "$FX/list-stderr" >&2
+	IFS= read -r code <"$FX/list-exit"
+	exit "$code"
+fi
+if [ -n "$package" ] && [ "$package" != fixture ]; then
+	answer=$FX/packages/$package
+	if [ ! -d "$answer" ]; then
+		printf 'the fake cargo has no run for package %s\n' "$package" >&2
+		exit 98
+	fi
 fi
 if [ -n "$out" ] && [ -d "$out" ]; then
-	(CDPATH='' cd "$out" && pwd -P) >"$FX/run-abs"
-	ls -A "$out" >"$FX/run-start"
-	if [ -d "$FX/scenario" ]; then
+	(CDPATH='' cd "$out" && pwd -P) >"$call/out-abs"
+	ls -A "$out" >"$call/out-start"
+	if [ -d "$answer/scenario" ]; then
 		mkdir -p "$out/mutants.out"
-		cp -R "$FX/scenario/." "$out/mutants.out/"
+		cp -R "$answer/scenario/." "$out/mutants.out/"
 	fi
 	if [ -d "$FX/rotated" ]; then
 		mkdir -p "$out/mutants.out.old"
 		cp -R "$FX/rotated/." "$out/mutants.out.old/"
 	fi
 fi
-if [ -f "$FX/cargo-stdout" ] || [ -f "$FX/cargo-stderr" ]; then
-	if [ -f "$FX/cargo-stdout" ]; then
-		cat "$FX/cargo-stdout"
+if [ -f "$answer/cargo-stdout" ] || [ -f "$answer/cargo-stderr" ]; then
+	if [ -f "$answer/cargo-stdout" ]; then
+		cat "$answer/cargo-stdout"
 	fi
-	if [ -f "$FX/cargo-stderr" ]; then
-		cat "$FX/cargo-stderr" >&2
+	if [ -f "$answer/cargo-stderr" ]; then
+		cat "$answer/cargo-stderr" >&2
 	fi
-else
+elif [ "$listing" = no ]; then
 	printf 'Found 99 mutants to test\n99 mutants tested in 1s: 0 missed, 99 caught\n'
 	printf 'fixture stderr line\n' >&2
-	n=1
-	while [ "$n" -le 45 ]; do
-		printf 'fixture log line %s\n' "$n"
-		n=$((n + 1))
-	done
+	cat "$FX/default-log"
 fi
-IFS= read -r code <"$FX/exit"
+IFS= read -r code <"$answer/exit"
 if [ "$code" = signal ]; then
 	kill -s TERM "$$"
 	exit 99
@@ -133,6 +181,13 @@ fixture() {
 	fx=$work/$case_name
 	mkdir -p "$fx/fakes" "$fx/repo/src" "$fx/repo/.config"
 	write_fakes
+	n=1
+	while [ "$n" -le 45 ]; do
+		printf 'fixture log line %s\n' "$n"
+		n=$((n + 1))
+	done >"$fx/default-log"
+	printf 'fixture metadata log\n' >"$fx/metadata-log"
+	workspace fixture
 	git -C "$fx/repo" init -q
 	git -C "$fx/repo" config diff.external "$fx/fakes/external-diff"
 	git -C "$fx/repo" config diff.fixture.textconv "$fx/fakes/textconv"
@@ -147,8 +202,35 @@ fixture() {
 	git -C "$fx/repo" branch base
 	git -C "$fx/repo" checkout -q -b pr
 	if [ "$1" = rust ]; then
-		printf '\npub fn is_big(x: u32) -> bool {\n    x > 10\n}\n' >>"$fx/repo/src/lib.rs"
+		cat >>"$fx/repo/src/lib.rs" <<'RUST'
+
+pub fn is_big(x: u32) -> bool {
+    x > 10
+        && double(x)
+            + 1
+      > 30
+}
+
+pub mod nested;
+pub mod parse;
+RUST
 		printf 'pub fn nested() -> u8 {\n    1\n}\n' >"$fx/repo/src/nested.rs"
+		cat >"$fx/repo/src/parse.rs" <<'RUST'
+pub struct Parser {
+    text: String,
+}
+
+impl Parser {
+    pub fn new(text: &str) -> Self {
+        Self { text: text.to_owned() }
+    }
+
+    #[must_use]
+    pub fn parse(&self) -> Option<u8> {
+        self.text.parse().ok()
+    }
+}
+RUST
 	fi
 	printf 'more notes\n' >>"$fx/repo/notes.txt"
 	printf 'not rust\n' >"$fx/repo/src/readme.rs.txt"
@@ -162,14 +244,160 @@ fixture() {
 	git -C "$fx/repo" checkout -q pr
 }
 
+workspace() {
+	members=
+	metadata_packages=
+	nodes=
+	metadata_sep=
+	member_sep=
+	for entry in "$@"; do
+		package=${entry%%:*}
+		dependencies=${entry#"$package"}
+		dependencies=${dependencies#:}
+		package_id "$package"
+		case $package in
+		outside_*) ;;
+		*)
+			members=$members$member_sep\"$id\"
+			member_sep=,
+			;;
+		esac
+		metadata_packages=$metadata_packages$metadata_sep'{"name":"'$package'","version":"0.1.0","id":"'$id'"}'
+		nodes=$nodes$metadata_sep'{"id":"'$id'","deps":['
+		dep_sep=
+		while [ -n "$dependencies" ]; do
+			dependency=${dependencies%%,*}
+			dependencies=${dependencies#"$dependency"}
+			dependencies=${dependencies#,}
+			package_id "$dependency"
+			nodes=$nodes$dep_sep'{"name":"'$dependency'","pkg":"'$id'","dep_kinds":[{"kind":null,"target":null}]}'
+			dep_sep=,
+		done
+		nodes=$nodes']}'
+		metadata_sep=,
+	done
+	printf '{"packages":[%s],"workspace_members":[%s],"resolve":{"nodes":[%s],"root":null},"version":1}\n' \
+		"$metadata_packages" "$members" "$nodes" >"$fx/metadata"
+	printf '0\n' >"$fx/metadata-exit"
+}
+
+package_id() {
+	id="path+file:///fixture/$1#0.1.0"
+}
+
+package_of() {
+	case $1 in
+	src/*) package=fixture ;;
+	*) package=${1%%/*} ;;
+	esac
+}
+
+many_packages() {
+	fixture other
+	members=
+	for package in "$@"; do
+		members="$members\"$package\", "
+		mkdir -p "$fx/repo/$package/src"
+		printf '[package]\nname = "%s"\nversion = "0.1.0"\nedition = "2021"\n' "$package" >"$fx/repo/$package/Cargo.toml"
+		printf 'pub fn is_big(x: u32) -> bool {\n    x > 10\n}\n' >"$fx/repo/$package/src/lib.rs"
+	done
+	printf '\n[workspace]\nmembers = [%s]\n' "${members%, }" >>"$fx/repo/Cargo.toml"
+	git -C "$fx/repo" add -A
+	git -C "$fx/repo" commit -q -m 'add packages'
+}
+
 plan() {
 	rm -f "$fx/cargo-stdout" "$fx/cargo-stderr"
+	rm -rf "$fx/packages"
+	mkdir "$fx/packages"
 	: >"$fx/plan"
 	while [ "$#" -gt 0 ]; do
+		package_of "${2%%:*}"
+		if [ "$package" != fixture ]; then
+			mkdir -p "$fx/packages/$package"
+			printf '%s\t%s\n' "$1" "$2" >>"$fx/packages/$package/plan"
+		fi
 		printf '%s\t%s\n' "$1" "$2" >>"$fx/plan"
 		shift 2
 	done
-	make_scenario
+	make_scenario "$fx"
+	list_as_planned
+	for planned in "$fx/packages"/*; do
+		[ -d "$planned" ] || continue
+		make_scenario "$planned"
+		planned_exit=0
+		[ "$n_missed" -eq 0 ] || planned_exit=2
+		[ "$n_timeout" -eq 0 ] || planned_exit=3
+		printf '%s\n' "$planned_exit" >"$planned/exit"
+	done
+}
+
+list_as_planned() {
+	cp "$fx/scenario/mutants.json" "$fx/list-stdout"
+	printf 'fixture list log\n' >"$fx/list-stderr"
+	printf '0\n' >"$fx/list-exit"
+}
+
+choose_list() {
+	inventory_sep=
+	printf '[' >"$fx/list-stdout"
+	for listed in "$@"; do
+		describe "$listed"
+		printf '%s\n  %s' "$inventory_sep" "$object" >>"$fx/list-stdout"
+		inventory_sep=,
+	done
+	printf '\n]\n' >>"$fx/list-stdout"
+}
+
+describe() {
+	mutant_file=${1%%:*}
+	mutant_text=${1#*: }
+	place=${1#"$mutant_file":}
+	place=${place%%: *}
+	mutant_line=${place%:*}
+	package_of "$mutant_file"
+	number=0
+	end_line=
+	while IFS= read -r source_line; do
+		number=$((number + 1))
+		indent=${source_line%%[! ]*}
+		if [ "$number" -eq "$mutant_line" ]; then
+			changed_line=$source_line
+			start=$indent
+		elif [ "$number" -gt "$mutant_line" ] && [ "$source_line" = "$indent}" ]; then
+			end_line=$number
+			break
+		fi
+		case $source_line in
+		*'pub fn '*) signature=$number:$source_line ;;
+		esac
+		last_line=$source_line
+	done <"$fx/repo/$mutant_file"
+	[ -n "$end_line" ] || complain "the fixture has no place for '$1'"
+	replacement=${mutant_text#* with }
+	case $mutant_text in
+	*' -> '*)
+		genre=FnValue
+		function_name=${mutant_text#replace }
+		function_name=${function_name%% -> *}
+		span_end='"line":'$((end_line - 1))',"column":'$((${#last_line} + 1))
+		;;
+	*)
+		genre=BinaryOperator
+		function_name=${mutant_text##* in }
+		replacement=${replacement%% in *}
+		operator=${mutant_text#replace }
+		operator=${operator%% *}
+		start=${changed_line%%"$operator "*}
+		span_end='"line":'$mutant_line',"column":'$((${#start} + ${#operator} + 1))
+		;;
+	esac
+	[ "$place" = "$mutant_line:$((${#start} + 1))" ] || complain "the fixture has no place for '$1'"
+	returned=${signature#*) }
+	object='{"name":"'$1'","package":"'$package'","file":"'$mutant_file'"'
+	object=$object',"function":{"function_name":"'$function_name'","return_type":"'${returned% \{}'","span":{"start":{"line":'${signature%%:*}',"column":'$((${#indent} + 1))'},"end":{"line":'$end_line',"column":'$((${#indent} + 2))'}}}'
+	object=$object',"span":{"start":{"line":'$mutant_line',"column":'${place#*:}'},"end":{'$span_end'}},"replacement":"'$replacement'","genre":"'$genre'"'
+	object=$object',"diff":"--- '$mutant_file'\n+++ '$mutant_text'\n@@ -'$mutant_line' +'$mutant_line' @@\n-'$changed_line'\n+'$replacement'\n"}'
 }
 
 phases_for() {
@@ -199,7 +427,7 @@ phases_for() {
 }
 
 make_scenario() {
-	sc=$fx/scenario
+	sc=$1/scenario
 	phase_build_ok='{"phase":"Build","duration":1.5,"process_status":"Success","argv":["cargo"]}'
 	phase_build_failed='{"phase":"Build","duration":1.5,"process_status":{"Failure":101},"argv":["cargo"]}'
 	rm -rf "$sc"
@@ -222,8 +450,8 @@ make_scenario() {
 		esac
 		kind=${kind%%:*}
 		n_total=$((n_total + 1))
-		printf '%s\n  {\n    "name": "%s",\n    "package": "fixture",\n    "file": "%s",\n    "replacement": "fixture",\n    "genre": "FnValue"\n  }' \
-			"$inventory_sep" "$mutant" "${mutant%%:*}" >>"$sc/mutants.json"
+		describe "$mutant"
+		printf '%s\n  %s' "$inventory_sep" "$object" >>"$sc/mutants.json"
 		inventory_sep=,
 		case $kind in
 		caught)
@@ -247,9 +475,9 @@ make_scenario() {
 		esac
 		printf '%s\n' "$mutant" >>"$sc/$kind.txt"
 		phases_for "$kind" "$mode"
-		printf ',\n    {\n      "scenario": {\n        "Mutant": {\n          "name": "%s",\n          "package": "fixture",\n          "file": "%s",\n          "replacement": "fixture",\n          "genre": "FnValue"\n        }\n      },\n      "summary": "%s",\n      "log_path": "log/mutant_%s.log",\n      "diff_path": "diff/mutant_%s.diff"%s\n    }' \
-			"$mutant" "${mutant%%:*}" "$summary" "$n_total" "$n_total" "$phase_field" >>"$fx/outcome-items"
-	done <"$fx/plan"
+		printf ',\n    {\n      "scenario": {\n        "Mutant": %s\n      },\n      "summary": "%s",\n      "log_path": "log/mutant_%s.log",\n      "diff_path": "diff/mutant_%s.diff"%s\n    }' \
+			"$object" "$summary" "$n_total" "$n_total" "$phase_field" >>"$fx/outcome-items"
+	done <"$1/plan"
 	if [ "$n_total" -eq 0 ]; then
 		printf '[]\n' >"$sc/mutants.json"
 	else
@@ -285,7 +513,7 @@ triage() {
 run_script() {
 	printf '%s\n' "$1" >"$fx/exit"
 	shift
-	rm -f "$fx/cargo-runs" "$fx/cargo-args" "$fx/seen.diff" "$fx/run-abs" "$fx/run-start"
+	rm -rf "$fx/calls" "$fx/seen.diff"
 	status=0
 	(
 		cd "$fx/repo" || exit 93
@@ -330,11 +558,36 @@ want_lines() {
 	want_file=$1
 	shift
 	printf '%s\n' "$@" >"$fx/want"
+	want_same
+}
+
+want_same() {
 	if ! cmp -s "$fx/want" "$want_file"; then
-		got=
-		IFS= read -r got <"$want_file" || :
-		complain "${want_file##*/} differs, first line '$got', expected '$1'"
+		while IFS= read -r want_line <&3; do
+			IFS= read -r got || [ -n "$got" ] || got='no line'
+			[ "$got" = "$want_line" ] || complain "${want_file##*/} has '$got', expected '$want_line'"
+		done 3<"$fx/want" <"$want_file"
+		complain "${want_file##*/} has more lines than expected"
 	fi
+}
+
+want_tail() {
+	check_first_command
+	[ -n "$list_call" ] || complain 'cargo mutants was not asked for the list'
+	{
+		printf '%s\nlast 40 lines of %s:\n' "$1" "$run_dir/$2"
+		tail -n 40 "$3"
+	} >"$fx/want"
+	sed '2s/\\/\//g' "$fx/stderr" >"$fx/stderr-tail"
+	want_file=$fx/stderr-tail
+	want_same
+}
+
+want_inventory_named() {
+	case $err1 in
+	'FAIL mutants: '*mutants.json*) ;;
+	*) complain "stderr starts '$err1', expected a line that names mutants.json" ;;
+	esac
 }
 
 want_empty() {
@@ -365,21 +618,53 @@ want_no_text() {
 	[ "$found" = no ] || complain "${1##*/} has '$2'"
 }
 
-want_cargo_runs() {
+count_calls() {
+	wanted_run=${1:-1}
+	cargo_calls=0
+	mutants_calls=0
 	runs=0
-	if [ -f "$fx/cargo-runs" ]; then
-		while IFS= read -r _; do
+	list_call=
+	run_call=
+	while [ -d "$fx/calls/$((cargo_calls + 1))" ]; do
+		cargo_calls=$((cargo_calls + 1))
+		call=$fx/calls/$cargo_calls
+		IFS= read -r word <"$call/args"
+		if [ "$word" = metadata ]; then
+			want_lines "$call/args" metadata --locked --format-version 1
+			continue
+		fi
+		mutants_calls=$((mutants_calls + 1))
+		grep_check -F -x -e --list -- "$call/args"
+		if [ "$found" = yes ]; then
+			[ "$mutants_calls" -eq 1 ] || complain 'the list was not the first call of cargo mutants'
+			list_call=$call
+		else
 			runs=$((runs + 1))
-		done <"$fx/cargo-runs"
-	fi
-	[ "$runs" -eq "$1" ] || complain "fake cargo ran $runs times, expected $1"
+			[ "$runs" -ne "$wanted_run" ] || run_call=$call
+		fi
+	done
+}
+
+want_no_cargo() {
+	count_calls
+	[ "$cargo_calls" -eq 0 ] || complain "fake cargo ran $cargo_calls times, expected 0"
+}
+
+want_one_mutants_call() {
+	count_calls
+	[ "$mutants_calls" -eq 1 ] || complain "cargo mutants ran $mutants_calls times, expected 1"
+}
+
+want_tool_runs() {
+	count_calls
+	[ "$runs" -eq "$1" ] || complain "cargo mutants tested $runs times, expected $1"
 }
 
 expect_pass() {
 	want_status 0
 	want_lines "$fx/stdout" "pass mutants: $1 caught, $2 timeouts, $3 unviable, $4 triaged"
 	want_empty "$fx/stderr"
-	want_cargo_runs 1
+	want_tool_runs "$tool_runs"
 }
 
 expect_untriaged() {
@@ -396,7 +681,7 @@ expect_untriaged() {
 		complain "stdout differs from the untriaged lines, starts '$got'"
 	fi
 	want_lines "$fx/stderr" "FAIL mutants: $untriaged_count untriaged survivors"
-	want_cargo_runs 1
+	want_tool_runs "$tool_runs"
 }
 
 expect_reject() {
@@ -424,7 +709,7 @@ expect_unproven() {
 	want_line "$fx/stderr" 'fixture log line 45'
 	want_line "$fx/stderr" 'fixture log line 6'
 	want_no_line "$fx/stderr" 'fixture log line 5'
-	want_cargo_runs 1
+	want_tool_runs "$tool_runs"
 }
 
 expect_tool_failure() {
@@ -433,35 +718,80 @@ expect_tool_failure() {
 	want_line "$fx/all" 'fixture log line 45'
 	want_line "$fx/all" 'fixture log line 6'
 	want_no_line "$fx/all" 'fixture log line 5'
-	want_cargo_runs 1
+	want_tool_runs "$tool_runs"
 }
 
-check_invocation() {
-	[ -s "$fx/cargo-args" ] || complain 'fake cargo recorded no arguments'
+check_first_command() {
+	count_calls
+	first_call=${list_call:-$run_call}
+	[ -n "$first_call" ] || complain 'fake cargo recorded no cargo mutants'
 	arg_index=0
 	run_dir=
 	while IFS= read -r arg; do
 		arg_index=$((arg_index + 1))
-		[ "$arg_index" -ne 8 ] || run_dir=$arg
-	done <"$fx/cargo-args"
-	[ -n "$run_dir" ] || complain 'cargo mutants got fewer than 8 arguments'
-	want_lines "$fx/cargo-args" mutants --in-diff "$run_dir/pr.diff" --test-tool nextest --no-shuffle --output "$run_dir" --cargo-arg=--locked
-	[ -s "$fx/run-abs" ] || complain "run directory '$run_dir' did not exist when cargo ran"
-	IFS= read -r run_abs <"$fx/run-abs"
+		if [ -n "$list_call" ]; then
+			[ "$arg_index" -ne 7 ] || run_dir=${arg%/pr.diff}
+		else
+			[ "$arg_index" -ne 8 ] || run_dir=$arg
+		fi
+	done <"$first_call/args"
+	[ -n "$run_dir" ] || complain "cargo mutants got $arg_index arguments"
+	if [ -n "$list_call" ]; then
+		want_lines "$list_call/args" mutants --no-config --workspace --list --json --in-diff "$run_dir/pr.diff"
+	else
+		want_lines "$first_call/args" mutants --in-diff "$run_dir/pr.diff" --test-tool nextest --no-shuffle --output "$run_dir" --cargo-arg=--locked
+		want_new_folder "$first_call"
+	fi
+	saw_diff=no
+	while IFS= read -r entry; do
+		case $entry in
+		pr.diff) saw_diff=yes ;;
+		mutants.log | list.json | list.log | not-built.toml) ;;
+		*) complain "run directory already held '$entry' when cargo ran" ;;
+		esac
+	done <"$first_call/run-start"
+	[ "$saw_diff" = yes ] || complain 'run directory lacked pr.diff when cargo ran'
+}
+
+want_new_folder() {
+	[ -s "$1/out-abs" ] || complain 'the output folder did not exist when cargo ran'
+	IFS= read -r run_abs <"$1/out-abs"
 	mutants_root=$(CDPATH='' cd "$fx/repo/target/mutants" && pwd -P) || complain 'target/mutants is missing'
 	case $run_abs in
 	"$mutants_root"/?*) ;;
 	*) complain "run directory $run_abs is not under $mutants_root" ;;
 	esac
-	saw_diff=no
+}
+
+check_run() {
+	count_calls "$1"
+	[ -n "$run_call" ] || complain "there is no tool run $1"
+	package=$2
+	shift 2
+	for user in "$@"; do
+		shift
+		set -- "$@" "--cargo-arg=--package=$user"
+	done
+	want_lines "$run_call/args" mutants --config "$run_dir/not-built.toml" --package "$package" --in-diff "$run_dir/pr.diff" \
+		--test-tool nextest --no-shuffle --minimum-test-timeout 3000 --shard 0/1 --sharding round-robin \
+		--output "$run_dir/$package" --cargo-arg=--locked --cargo-arg=--color=never "$@"
+	want_new_folder "$run_call"
+	[ "${run_abs##*/}" = "$package" ] || complain "the output folder is $run_abs, expected one named $package"
 	while IFS= read -r entry; do
-		case $entry in
-		pr.diff) saw_diff=yes ;;
-		mutants.log) ;;
-		*) complain "run directory already held '$entry' when cargo ran" ;;
-		esac
-	done <"$fx/run-start"
-	[ "$saw_diff" = yes ] || complain 'run directory lacked pr.diff when cargo ran'
+		[ "$entry" = mutants.log ] || complain "the output folder already held '$entry' when cargo ran"
+	done <"$run_call/out-start"
+	[ -f "$run_call/config" ] || complain 'not-built.toml did not exist when cargo ran'
+	config=$(cat "$run_call/config")
+	[ "$config" = 'exclude_re = []' ] || complain "not-built.toml holds '$config'"
+	cmp -s "$fx/list-stdout" "${run_abs%/*}/list.json" || complain 'list.json is not what the tool printed'
+	cmp -s "$fx/list-stderr" "${run_abs%/*}/list.log" || complain 'list.log is not what the tool logged'
+}
+
+check_invocation() {
+	check_first_command
+	if [ -n "$list_call" ]; then
+		check_run 1 fixture
+	fi
 }
 
 case_fixture_version_is_the_cargo_mutants_pin() {
@@ -473,12 +803,12 @@ case_fixture_version_is_the_cargo_mutants_pin() {
 
 case_no_rust_changes_skip_cargo_mutants() {
 	fixture other
-	plan caught "$m_true"
+	plan caught "$m_times"
 	run_script 0 base
 	want_status 0
 	want_lines "$fx/stdout" 'pass mutants: no Rust changes'
 	want_empty "$fx/stderr"
-	want_cargo_runs 0
+	want_no_cargo
 	set -- "$fx/repo/target/mutants"/*/pr.diff
 	if [ "$#" -ne 1 ] || [ ! -f "$1" ]; then
 		complain 'expected one run directory holding pr.diff'
@@ -546,12 +876,12 @@ case_diff_leaves_out_kani_proof_files() {
 	git -C "$fx/repo" update-index --add --cacheinfo "120000,$link_blob,src/proof_to_link.rs"
 	git -C "$fx/repo" commit -qm 'change production and gated fixtures'
 
+	plan caught "$m_times"
 	printf '%s\n' 'pub fn worktree_only() {}' >"$fx/repo/src/new_kani.rs"
 	printf '%s\n' "$guard" 'pub fn worktree_only() {}' >"$fx/repo/src/lib.rs"
 	spec_diff proof-base "$fx/expected.diff" \
 		src/after_blank.rs src/converted.rs src/lib.rs src/link_to_proof.rs src/other_condition.rs \
 		src/proof_to_link.rs src/second_line.rs src/suffix.rs
-	plan caught "$m_true"
 	variant=mixed
 	run_script 0 proof-base
 	expect_pass 1 0 0 0
@@ -568,7 +898,7 @@ case_diff_leaves_out_kani_proof_files() {
 	want_status 0
 	want_lines "$fx/stdout" 'pass mutants: no Rust changes'
 	want_empty "$fx/stderr"
-	want_cargo_runs 0
+	want_no_cargo
 	set -- "$fx/repo/target/mutants"/*/pr.diff
 	[ "$#" -eq 2 ] || complain 'expected one diff per run'
 	for recorded_diff; do
@@ -586,6 +916,7 @@ case_diff_leaves_out_kani_proof_files() {
 	git -C "$fx/repo" add -- src/lib.rs
 	git -C "$fx/repo" commit -qm 'gate only the shipped file'
 	spec_diff conversion-only-base "$fx/expected.diff" src/lib.rs
+	plan caught "$m_times_moved"
 	variant=conversion-only
 	run_script 0 conversion-only-base
 	expect_pass 1 0 0 0
@@ -768,8 +1099,16 @@ case_triaged_survivor_passes_even_after_its_line_moves() {
 	plan caught "$m_true" missed "$m_gt"
 	run_script 2 base
 	expect_pass 1 0 0 1
+	n=1
+	while [ "$n" -le 20 ]; do
+		printf '// moved\n'
+		n=$((n + 1))
+	done >"$fx/moved"
+	cat "$fx/repo/src/lib.rs" >>"$fx/moved"
+	cp "$fx/moved" "$fx/repo/src/lib.rs"
+	git -C "$fx/repo" commit -q -a -m 'move the line'
 	variant='moved line'
-	plan caught "$m_true" missed "$m_gt_moved"
+	plan caught "$m_hang_moved" missed "$m_gt_moved"
 	run_script 2 base
 	expect_pass 1 0 0 1
 	variant='location key does not follow the move'
@@ -807,8 +1146,10 @@ case_ambiguous_triage_key_fails_until_locations_disambiguate_it() {
 case_old_output_cannot_supply_a_missing_current_result() {
 	fixture rust
 	plan caught "$m_true" caught "$m_false"
-	mkdir -p "$fx/repo/target/mutants/older-run/mutants.out" "$fx/repo/mutants.out" "$fx/rotated"
+	mkdir -p "$fx/repo/target/mutants/older-run/mutants.out" "$fx/repo/target/mutants/older-run/fixture/mutants.out" \
+		"$fx/repo/mutants.out" "$fx/rotated"
 	cp -R "$fx/scenario/." "$fx/repo/target/mutants/older-run/mutants.out/"
+	cp -R "$fx/scenario/." "$fx/repo/target/mutants/older-run/fixture/mutants.out/"
 	cp -R "$fx/scenario/." "$fx/repo/mutants.out/"
 	cp -R "$fx/scenario/." "$fx/rotated/"
 	variant='control'
@@ -833,10 +1174,12 @@ case_old_output_cannot_supply_a_missing_current_result() {
 	rm "$fx/scenario/mutants.json"
 	run_script 0 base
 	expect_reject
+	want_inventory_named
 	variant='no current mutants.out'
 	rm -rf "$fx/scenario"
 	run_script 0 base
 	expect_reject
+	want_inventory_named
 }
 
 case_no_mutants_to_filter_with_exit_zero_and_no_output_passes_as_zero() {
@@ -848,15 +1191,15 @@ case_no_mutants_to_filter_with_exit_zero_and_no_output_passes_as_zero() {
 	want_status 0
 	want_lines "$fx/stdout" 'pass mutants: 0 mutants'
 	want_empty "$fx/stderr"
-	want_cargo_runs 1
-	check_invocation
+	want_one_mutants_call
+	check_first_command
 	variant='crlf stderr line'
 	printf ' INFO Finding mutants\r\n INFO No mutants to filter\r\n' >"$fx/cargo-stderr"
 	run_script 0 base
 	want_status 0
 	want_lines "$fx/stdout" 'pass mutants: 0 mutants'
 	want_empty "$fx/stderr"
-	want_cargo_runs 1
+	want_one_mutants_call
 	variant='triage file is not read'
 	triage 'malformed line without tab'
 	printf ' INFO No mutants to filter\n' >"$fx/cargo-stderr"
@@ -864,7 +1207,7 @@ case_no_mutants_to_filter_with_exit_zero_and_no_output_passes_as_zero() {
 	want_status 0
 	want_lines "$fx/stdout" 'pass mutants: 0 mutants'
 	want_empty "$fx/stderr"
-	want_cargo_runs 1
+	want_one_mutants_call
 }
 
 case_missing_output_without_the_no_mutants_line_fails() {
@@ -874,14 +1217,17 @@ case_missing_output_without_the_no_mutants_line_fails() {
 	: >"$fx/cargo-stdout"
 	: >"$fx/cargo-stderr"
 	reject_variant 'no output and empty log' 0
+	plan caught "$m_gt"
 	printf ' INFO No mutants to filter\n' >"$fx/cargo-stderr"
-	mkdir -p "$fx/scenario"
+	rm -rf "$fx/scenario"
+	mkdir "$fx/scenario"
 	reject_variant 'line beside empty output directory' 0
+	want_inventory_named
 	printf '{\n' >"$fx/scenario/mutants.json"
 	reject_variant 'line beside invalid inventory' 0
 	printf '[]\n' >"$fx/scenario/mutants.json"
 	reject_variant 'line beside empty inventory without outcomes' 0
-	rm -rf "$fx/scenario"
+	rm -rf "$fx/scenario" "$fx/list-stdout"
 	reject_variant 'exit 2 with no-mutants line' 2
 	reject_variant 'exit 1 with no-mutants line' 1
 	printf ' INFO No mutants to filter.\n' >"$fx/cargo-stderr"
@@ -908,7 +1254,11 @@ reject_variant() {
 	variant=$1
 	run_script "$2" base
 	expect_reject
-	want_cargo_runs 1
+	if [ -f "$fx/list-stdout" ]; then
+		want_tool_runs 1
+	else
+		want_one_mutants_call
+	fi
 }
 
 case_partial_or_inconsistent_outcomes_fail() {
@@ -977,12 +1327,15 @@ case_partial_or_inconsistent_outcomes_fail() {
 	rm "$fx/scenario/outcomes.json"
 	reject_variant 'non-empty inventory without outcomes.json' 0
 	plan
+	choose_list "$m_gt"
 	rm -f "$fx/scenario/outcomes.json"
 	reject_variant 'empty inventory without outcomes.json' 0
 	plan
+	choose_list "$m_gt"
 	rm -f "$fx/scenario/outcomes.json"
 	reject_variant 'empty inventory with exit 2' 2
 	plan
+	choose_list "$m_gt"
 	rm -f "$fx/scenario/outcomes.json"
 	printf '%s\n' "$m_gt" >"$fx/scenario/missed.txt"
 	reject_variant 'empty inventory with a listed miss' 0
@@ -1183,13 +1536,13 @@ case_usage_needs_exactly_one_base_revision() {
 	want_status 2
 	want_empty "$fx/stdout"
 	want_lines "$fx/stderr" 'mutants: expected one base revision'
-	want_cargo_runs 0
+	want_no_cargo
 	variant='two arguments'
 	run_script 0 base HEAD
 	want_status 2
 	want_empty "$fx/stdout"
 	want_lines "$fx/stderr" 'mutants: expected one base revision'
-	want_cargo_runs 0
+	want_no_cargo
 }
 
 case_git_failure_names_the_command() {
@@ -1199,10 +1552,10 @@ case_git_failure_names_the_command() {
 	want_status 2
 	want_empty "$fx/stdout"
 	want_line "$fx/stderr" 'mutants: git failed: merge-base'
-	want_cargo_runs 0
+	want_no_cargo
 }
 
-case_real_cargo_mutants_finds_the_one_surviving_mutant() {
+real_fixture() {
 	fx=$work/$case_name
 	mkdir -p "$fx/repo/src" "$fx/tmp"
 	command -v cargo-mutants >/dev/null || complain 'cargo-mutants is not on PATH'
@@ -1212,16 +1565,31 @@ case_real_cargo_mutants_finds_the_one_surviving_mutant() {
 	TEMP=$fx/tmp
 	export CARGO_NET_OFFLINE TMPDIR TMP TEMP
 	unset CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR
-	printf '[package]\nname = "fixture"\nversion = "0.1.0"\nedition = "2021"\n' >"$fx/repo/Cargo.toml"
 	printf '/target\n' >"$fx/repo/.gitignore"
 	cp "$repo/rust-toolchain.toml" "$fx/repo/rust-toolchain.toml"
-	printf 'pub fn double(x: u32) -> u32 {\n    x * 2\n}\n' >"$fx/repo/src/lib.rs"
+}
+
+real_base() {
 	(cd "$fx/repo" && cargo generate-lockfile --offline --quiet)
 	git -C "$fx/repo" init -q
 	git -C "$fx/repo" add -A
 	git -C "$fx/repo" commit -q -m base
 	git -C "$fx/repo" branch base
 	git -C "$fx/repo" checkout -q -b pr
+}
+
+real_run() {
+	status=0
+	(cd "$fx/repo" && exec sh "$script" base </dev/null) >"$fx/stdout" 2>"$fx/stderr" || status=$?
+	err1=
+	IFS= read -r err1 <"$fx/stderr" || :
+}
+
+real_surviving_mutant() {
+	real_fixture
+	printf '[package]\nname = "fixture"\nversion = "0.1.0"\nedition = "2021"\n' >"$fx/repo/Cargo.toml"
+	printf 'pub fn double(x: u32) -> u32 {\n    x * 2\n}\n' >"$fx/repo/src/lib.rs"
+	real_base
 	cat >>"$fx/repo/src/lib.rs" <<'RUST'
 
 pub fn is_big(x: u32) -> bool {
@@ -1238,24 +1606,239 @@ mod tests {
 }
 RUST
 	git -C "$fx/repo" commit -q -a -m pr
+}
+
+case_real_cargo_mutants_finds_the_one_surviving_mutant() {
+	real_surviving_mutant
 	variant='untriaged'
-	status=0
-	(cd "$fx/repo" && exec sh "$script" base </dev/null) >"$fx/stdout" 2>"$fx/stderr" || status=$?
-	err1=
-	IFS= read -r err1 <"$fx/stderr" || :
+	real_run
 	want_status 1
 	want_lines "$fx/stdout" "mutants: untriaged: $k_gt"
 	want_lines "$fx/stderr" 'FAIL mutants: 1 untriaged survivors'
 	variant='triaged'
 	mkdir -p "$fx/repo/.config"
 	printf '%s\t%s\n' "$k_gt" 'equivalent: the fixture never passes exactly ten' >"$fx/repo/.config/mutants-triage.txt"
-	status=0
-	(cd "$fx/repo" && exec sh "$script" base </dev/null) >"$fx/stdout" 2>"$fx/stderr" || status=$?
-	err1=
-	IFS= read -r err1 <"$fx/stderr" || :
+	real_run
 	want_status 0
 	want_lines "$fx/stdout" 'pass mutants: 4 caught, 0 timeouts, 0 unviable, 1 triaged'
 	want_empty "$fx/stderr"
+}
+
+case_each_package_runs_once_with_its_users_tests() {
+	many_packages os app_a app-b
+	workspace fixture app-b:app_a,outside_dep app_a:os,outside_dep os:outside_dep outside_dep outside_user:os
+	plan caught "$os_gt" caught "$app_gt" caught "$os_true"
+	tool_runs=2
+	run_script 0 base
+	expect_pass 3 0 0 0
+	check_first_command
+	[ -n "$list_call" ] || complain 'cargo mutants was not asked for the list'
+	check_run 1 os app-b app_a
+	check_run 2 app-b
+}
+
+expect_stop() {
+	want_status 1
+	want_empty "$fx/stdout"
+	want_tail "$@"
+	want_tool_runs 0
+}
+
+unlisted_variant() {
+	variant=$1
+	printf '%s\n' "$2" >"$fx/list-exit"
+	run_script 0 base
+	expect_stop "FAIL mutants: could not list the mutants (exit $2)" list.log "$fx/list-stderr"
+	list_as_planned
+}
+
+case_list_errors_fail() {
+	fixture rust
+	plan caught "$m_true" caught "$m_gt"
+	for code in 1 5 6 7 255; do
+		unlisted_variant "exit $code beside a whole list" "$code"
+	done
+	cp "$fx/default-log" "$fx/list-stderr"
+	unlisted_variant 'exit 1 with a long log' 1
+	: >"$fx/list-stdout"
+	printf ' INFO No mutants to filter\n' >"$fx/list-stderr"
+	unlisted_variant 'exit 1 with the no-mutants line' 1
+	: >"$fx/list-stdout"
+	unlisted_variant 'nothing on stdout and another log' 0
+	: >"$fx/list-stdout"
+	: >"$fx/list-stderr"
+	unlisted_variant 'nothing on stdout and no log' 0
+	: >"$fx/list-stdout"
+	printf 'INFO No mutants to filter\n' >"$fx/list-stderr"
+	unlisted_variant 'nothing on stdout and the unpadded line' 0
+	printf 'src/lib.rs:6:7: replace > with >= in is_big\n' >"$fx/list-stdout"
+	unlisted_variant 'text that is not JSON' 0
+	head -c 200 "$fx/scenario/mutants.json" >"$fx/list-stdout"
+	unlisted_variant 'truncated list' 0
+	printf '[]\n' >"$fx/list-stdout"
+	unlisted_variant 'empty array' 0
+	printf '[]\n' >"$fx/list-stdout"
+	printf ' INFO No mutants to filter\n' >"$fx/list-stderr"
+	unlisted_variant 'empty array beside the no-mutants line' 0
+	printf '{}\n' >"$fx/list-stdout"
+	unlisted_variant 'an object in place of the array' 0
+	printf '["src/lib.rs:6:7: replace > with >= in is_big"]\n' >"$fx/list-stdout"
+	unlisted_variant 'an entry that is no object' 0
+	for field in name package file genre span; do
+		rewrite "$fx/list-stdout" "3s/\"$field\":/\"other\":/g"
+		unlisted_variant "last entry without $field" 0
+	done
+	for field in name package file genre; do
+		rewrite "$fx/list-stdout" "3s/\"$field\":\"[^\"]*\"/\"$field\":7/"
+		unlisted_variant "last entry with a number as $field" 0
+	done
+}
+
+case_unreadable_packages_fail() {
+	fixture rust
+	plan caught "$m_true"
+	variant='exit 101 beside whole metadata'
+	printf '101\n' >"$fx/metadata-exit"
+	run_script 0 base
+	expect_stop 'FAIL mutants: could not read the packages' metadata.log "$fx/metadata-log"
+	variant='exit 101 without output'
+	: >"$fx/metadata"
+	run_script 0 base
+	expect_stop 'FAIL mutants: could not read the packages' metadata.log "$fx/metadata-log"
+}
+
+other_share_variant() {
+	variant=$1
+	run_script 0 base
+	want_status 1
+	want_empty "$fx/stdout"
+	want_tail 'FAIL mutants: the run of fixture does not hold its share of the list' fixture/mutants.log "${2:-$fx/default-log}"
+	want_tool_runs 1
+}
+
+case_run_with_another_list_fails() {
+	fixture rust
+	plan caught "$m_true" caught "$m_false" caught "$m_gt"
+	variant=control
+	run_script 0 base
+	expect_pass 3 0 0 0
+	choose_list "$m_true" "$m_false" "$m_gt" "$m_gt_twin"
+	other_share_variant 'a mutant left out'
+	choose_list "$m_true" "$m_gt"
+	other_share_variant 'one more mutant'
+	choose_list "$m_false" "$m_true" "$m_gt"
+	other_share_variant 'another order'
+	choose_list "$m_true" "$m_false" "$m_gt"
+	rewrite "$fx/list-stdout" 's/"replacement":">="/"replacement":"=="/'
+	other_share_variant 'only replacement differs'
+	plan caught "$m_gt"
+	rm -rf "$fx/scenario"
+	printf ' INFO No mutants to filter\n' >"$fx/cargo-stderr"
+	reject_variant 'a run that finds no mutant' 0
+	want_inventory_named
+}
+
+case_empty_inventory_beside_an_output_directory_fails() {
+	fixture rust
+	plan
+	choose_list "$m_gt"
+	other_share_variant 'without the no-mutants line'
+	printf ' INFO No mutants to filter\n' >"$fx/cargo-stderr"
+	other_share_variant 'with the no-mutants line' "$fx/cargo-stderr"
+}
+
+case_personal_mutants_settings_do_not_empty_the_run() {
+	real_surviving_mutant
+	mkdir -p "$fx/repo/.cargo"
+	printf 'exclude_globs = ["**"]\n' >"$fx/repo/.cargo/mutants.toml"
+	real_run
+	want_status 1
+	want_lines "$fx/stdout" "mutants: untriaged: $k_gt"
+	want_lines "$fx/stderr" 'FAIL mutants: 1 untriaged survivors'
+}
+
+case_survivors_of_all_packages_are_judged_together() {
+	many_packages zeta alpha
+	workspace alpha fixture zeta
+	tool_runs=2
+	variant='survivors in both'
+	plan missed "$zeta_gt" missed "$alpha_gt" caught "$alpha_true" missed "$zeta_true" caught "$zeta_false"
+	run_script 2 base
+	expect_untriaged 3 "${zeta_gt%%:*}: ${zeta_gt#*: }" "${alpha_gt%%:*}: ${alpha_gt#*: }" "${zeta_true%%:*}: ${zeta_true#*: }"
+	variant='all triaged'
+	triage "${zeta_gt%%:*}: ${zeta_gt#*: }${tab}equivalent: no caller passes exactly ten" \
+		"${alpha_gt%%:*}: ${alpha_gt#*: }${tab}equivalent: no caller passes exactly ten" \
+		"${zeta_true%%:*}: ${zeta_true#*: }${tab}equivalent: every caller passes twenty"
+	run_script 2 base
+	expect_pass 2 0 0 3
+	variant='bad baseline in the second'
+	printf '4\n' >"$fx/packages/alpha/exit"
+	printf 'the baseline of alpha failed\n' >"$fx/packages/alpha/cargo-stdout"
+	run_script 4 base
+	want_status 1
+	want_empty "$fx/stdout"
+	want_tail 'FAIL mutants: baseline failed in package alpha' alpha/mutants.log "$fx/packages/alpha/cargo-stdout"
+	want_tool_runs 2
+	variant='tool error in the second'
+	printf '70\n' >"$fx/packages/alpha/exit"
+	run_script 70 base
+	want_status 1
+	want_empty "$fx/stdout"
+	case $err1 in
+	'FAIL mutants: '*'could not run'*70*' in package alpha') ;;
+	*) complain "stderr starts '$err1'" ;;
+	esac
+	want_tool_runs 2
+	variant='bad baseline in the first'
+	printf '4\n' >"$fx/packages/zeta/exit"
+	printf 'the baseline of zeta failed\n' >"$fx/packages/zeta/cargo-stdout"
+	run_script 4 base
+	want_status 1
+	want_empty "$fx/stdout"
+	want_tail 'FAIL mutants: baseline failed in package zeta' zeta/mutants.log "$fx/packages/zeta/cargo-stdout"
+	want_tool_runs 1
+}
+
+case_real_package_without_tests_is_judged_by_its_users() {
+	real_fixture
+	rmdir "$fx/repo/src"
+	mkdir -p "$fx/repo/os/src" "$fx/repo/app/src"
+	printf '[workspace]\nresolver = "2"\nmembers = ["app", "os"]\n' >"$fx/repo/Cargo.toml"
+	printf '[package]\nname = "os"\nversion = "0.1.0"\nedition = "2021"\n' >"$fx/repo/os/Cargo.toml"
+	printf '[package]\nname = "app"\nversion = "0.1.0"\nedition = "2021"\n\n[dependencies]\nos = { path = "../os" }\n' >"$fx/repo/app/Cargo.toml"
+	printf 'pub const BASE: u8 = 1;\n' >"$fx/repo/os/src/lib.rs"
+	printf 'pub use os::BASE;\n' >"$fx/repo/app/src/lib.rs"
+	real_base
+	printf '\npub fn ready() -> bool {\n    true\n}\n' >>"$fx/repo/os/src/lib.rs"
+	cat >>"$fx/repo/app/src/lib.rs" <<'RUST'
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn os_is_ready() {
+        assert!(os::ready());
+    }
+}
+RUST
+	git -C "$fx/repo" commit -q -a -m pr
+	variant='with a test in app'
+	real_run
+	want_status 0
+	want_lines "$fx/stdout" 'pass mutants: 1 caught, 0 timeouts, 0 unviable, 0 triaged'
+	want_empty "$fx/stderr"
+	set -- "$fx/repo/target/mutants"/*/os/mutants.out/outcomes.json
+	if [ "$#" -ne 1 ] || [ ! -f "$1" ]; then
+		complain 'expected one run of os'
+	fi
+	want_line "${1%/*}/caught.txt" 'os/src/lib.rs:4:5: replace ready -> bool with false'
+	want_text "$1" '"Failure": 100'
+	variant='without a test in app'
+	printf 'pub use os::BASE;\n' >"$fx/repo/app/src/lib.rs"
+	git -C "$fx/repo" commit -q -a -m 'remove the test'
+	real_run
+	want_status 1
+	want_empty "$fx/stdout"
+	[ "$err1" = 'FAIL mutants: baseline failed in package os' ] || complain "stderr starts '$err1'"
 }
 
 run_case() {
@@ -1305,10 +1888,15 @@ run_case unreadable_triage_file_fails_even_without_survivors
 run_case stale_triage_line_is_not_an_error
 run_case usage_needs_exactly_one_base_revision
 run_case git_failure_names_the_command
-system=$(uname -s)
-if [ "$system" != Darwin ]; then
-	run_case real_cargo_mutants_finds_the_one_surviving_mutant
-fi
+run_case real_cargo_mutants_finds_the_one_surviving_mutant
+run_case each_package_runs_once_with_its_users_tests
+run_case list_errors_fail
+run_case unreadable_packages_fail
+run_case run_with_another_list_fails
+run_case empty_inventory_beside_an_output_directory_fails
+run_case personal_mutants_settings_do_not_empty_the_run
+run_case survivors_of_all_packages_are_judged_together
+run_case real_package_without_tests_is_judged_by_its_users
 
 printf '%s passed, %s failed, %s skipped\n' "$passed" "$failed" "$skipped"
 [ "$failed" -eq 0 ]
