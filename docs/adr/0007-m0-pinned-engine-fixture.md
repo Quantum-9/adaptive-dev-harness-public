@@ -1,6 +1,6 @@
 # 7. Pin the fake Engine in the offline M0 acceptance build
 
-Date: 2026-12-20 (Asia/Kolkata)
+Date: 2026-12-20
 Status: Proposed, owner-approved binding for this disposable M0 work only
 
 Round 40 requires an executable acceptance test for the real harness process with a fake Engine before CLI implementation. It does not specify how to select that executable. The owner approved an explicit absolute pin, not ambient PATH resolution during task startup.
