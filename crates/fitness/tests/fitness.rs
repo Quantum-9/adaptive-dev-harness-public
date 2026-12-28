@@ -228,6 +228,49 @@ fn fixture_does_not_adopt_an_existing_root() {
 }
 
 #[test]
+fn fixture_refuses_a_real_folder_that_already_exists() -> Outcome {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
+    let root = std::env::temp_dir().join(format!(
+        "adh-fitness-existing-{}-{}",
+        std::process::id(),
+        now.as_nanos()
+    ));
+    let original = root.join("original-data");
+    fs::create_dir(&root)?;
+    fs::write(&original, b"original")?;
+    let cleanup_requested = std::cell::Cell::new(false);
+    let observed = Fixture::at_with(root.clone(), DirectoryCreation::run, |_| {
+        cleanup_requested.set(true);
+        Ok(())
+    })
+    .map(drop);
+    let error_kind = observed
+        .as_ref()
+        .err()
+        .and_then(|error| error.downcast_ref::<io::Error>())
+        .map(io::Error::kind);
+    let entries = fs::read_dir(&root)?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<io::Result<Vec<_>>>()?;
+    let contents = fs::read(&original)?;
+    let removal = fs::remove_file(&original).and_then(|()| fs::remove_dir(&root));
+
+    assert_eq!(
+        error_kind,
+        Some(io::ErrorKind::AlreadyExists),
+        "fitness fixture must refuse a real folder that already exists: {observed:?}"
+    );
+    assert!(
+        !cleanup_requested.get(),
+        "unowned fitness fixture requested cleanup"
+    );
+    assert_eq!(entries, [original]);
+    assert_eq!(contents, b"original");
+    removal?;
+    Ok(())
+}
+
+#[test]
 fn fixture_removes_its_owned_root_after_use() -> Outcome {
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
     let parent = std::env::temp_dir().join(format!(

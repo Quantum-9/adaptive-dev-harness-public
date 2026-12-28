@@ -132,6 +132,46 @@ fn scratch_does_not_adopt_an_existing_root() {
 }
 
 #[test]
+fn scratch_refuses_a_real_folder_that_already_exists() -> io::Result<()> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(io::Error::other)?;
+    let root = std::env::temp_dir().join(format!(
+        "adh-judge-existing-{}-{}",
+        std::process::id(),
+        now.as_nanos()
+    ));
+    let original = root.join("original-data");
+    fs::create_dir(&root)?;
+    fs::write(&original, b"original")?;
+    let cleanup_requested = std::cell::Cell::new(false);
+    let observed = Scratch::at_with(root.clone(), DirectoryCreation::run, |_| {
+        cleanup_requested.set(true);
+        Ok(())
+    })
+    .map(drop)
+    .map_err(|error| error.kind());
+    let entries = fs::read_dir(&root)?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<io::Result<Vec<_>>>()?;
+    let contents = fs::read(&original)?;
+    let removal = fs::remove_file(&original).and_then(|()| fs::remove_dir(&root));
+
+    assert_eq!(
+        observed,
+        Err(io::ErrorKind::AlreadyExists),
+        "judge scratch must refuse a real folder that already exists"
+    );
+    assert!(
+        !cleanup_requested.get(),
+        "unowned judge scratch requested cleanup"
+    );
+    assert_eq!(entries, [original]);
+    assert_eq!(contents, b"original");
+    removal
+}
+
+#[test]
 fn scratch_removes_its_owned_root_after_use() -> io::Result<()> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
