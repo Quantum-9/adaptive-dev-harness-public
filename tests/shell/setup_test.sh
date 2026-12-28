@@ -3,9 +3,13 @@ LC_ALL=C
 export LC_ALL
 
 fixture_git_test=no
-if [ "${1:-}" = --fixture-git-environment ]; then
-	if [ "$#" -ne 1 ]; then
-		printf '%s\n' 'setup test: --fixture-git-environment takes no other arguments' >&2
+if [ "$#" -gt 0 ]; then
+	if [ "$1" != --fixture-git-environment ]; then
+		printf "setup test: unknown argument '%s'\n" "$1" >&2
+		exit 2
+	fi
+	if [ "$#" -gt 1 ]; then
+		printf "setup test: unexpected argument '%s' after --fixture-git-environment\n" "$2" >&2
 		exit 2
 	fi
 	fixture_git_test=yes
@@ -16,6 +20,7 @@ work=$(mktemp -d)
 case $(uname -s) in
 MINGW* | MSYS* | CYGWIN*) work=$(cygpath -u "$work") ;;
 esac
+work=$(CDPATH='' cd "$work" && pwd -P)
 trap 'rm -rf "$work"' EXIT
 passed=0
 failed=0
@@ -94,6 +99,9 @@ esac
 case $name in
     uname|cygpath|sha256sum|shasum|mkdir|mktemp|rm|tail) ;;
     *) printf '%s\n' "$command_name $*" >> "$FIXTURE/calls" ;;
+esac
+case $0 in
+    "${DISPATCH%/*}"/rustup|"${DISPATCH%/*}"/rustc|"${DISPATCH%/*}"/cargo) exit 0 ;;
 esac
 if [ "$name" = "$MODE" ]; then
     case $name in
@@ -318,7 +326,7 @@ fi
 exec "$ZIP_PYTHON" -m zipfile -e "$2" "$4"
 FAKE
 	"$REAL_CHMOD" +x "$WINDOWS_SYSTEM_DIR/tar.exe"
-	fake_commands='uname curl cygpath sha256sum shasum git tar unzip chmod cp mkdir mktemp rm tail'
+	fake_commands='uname curl cygpath sha256sum shasum git tar unzip chmod cp mkdir mktemp rm tail rustup rustc cargo'
 	EARLY_UTILITIES=
 	if [ -n "$caller_auto_install" ]; then
 		EARLY_UTILITIES='awk basename cat cut dirname env grep head printenv sed sort tr uniq'
@@ -939,6 +947,10 @@ check_case() {
 			complain 'failure set core.hooksPath'
 		fi
 	fi
+	if [ -s "$FIXTURE/fence-errors" ]; then
+		IFS= read -r unfenced <"$FIXTURE/fence-errors"
+		complain "$unfenced did not see RUSTUP_AUTO_INSTALL=0"
+	fi
 	check_calls
 	if [ -n "$hooks_variable" ]; then
 		cmp -s "$FIXTURE/named-before" "$named" || complain 'setup changed what the variable names'
@@ -963,10 +975,6 @@ check_case() {
 		printf '%s\n' "$want" >"$FIXTURE/expected-stderr"
 		cmp -s "$FIXTURE/expected-stderr" "$FIXTURE/stderr" ||
 			complain "expected only '$want' on stderr"
-	fi
-	if [ -s "$FIXTURE/fence-errors" ]; then
-		IFS= read -r unfenced <"$FIXTURE/fence-errors"
-		complain "$unfenced did not see RUSTUP_AUTO_INSTALL=0"
 	fi
 	if [ -n "$caller_auto_install" ]; then
 		for probe in -s -m; do
@@ -1152,6 +1160,7 @@ run_case() {
 	hooks-variables) case_check=check_hooks_variables ;;
 	refused-variables) case_check=check_refused_variables ;;
 	overrides) case_check=check_overrides ;;
+	linked-tmpdir) case_check=check_linked_tmpdir ;;
 	esac
 	variant=
 	set +e
@@ -1178,6 +1187,7 @@ run_case() {
 }
 
 check_fixture_git_environment() {
+	fixture_git_test=yes
 	REAL_GIT=$work/fixture-git
 	cat >"$REAL_GIT" <<'FAKE'
 #!/bin/sh
@@ -1187,20 +1197,31 @@ case $# in
     0)
         project=$(pwd -P)
         call=setup-child ;;
+    3)
+        [ "$1" = init ] && [ "$2" = -q ] || exit 92
+        project=$3
+        [ "${project##*/}" = other ] || exit 92
+        command mkdir "$project"
+        call=second-init ;;
     4)
         [ "$1" = -C ] && [ "$3" = init ] && [ "$4" = -q ] || exit 92
         project=$2
-        call=first-init
-        if [ -d "$project/.git" ]; then call=second-init; fi ;;
+        call=first-init ;;
+    6)
+        [ "$1" = -C ] && [ "$3 $4 $5 $6" = 'config --local --get core.hooksPath' ] || exit 92
+        project=$2
+        call=config-read ;;
     *) exit 92 ;;
 esac
-case $project in "$root"/*/project*) ;; *) exit 92 ;; esac
+case $project in "$root"/*/project|"$root"/*/other) ;; *) exit 92 ;; esac
 fixture=${project%/*}
 case ${fixture#"$root"/} in ''|.|..|*/*) exit 92 ;; esac
 [ -d "$project" ] || exit 92
-if [ "$call" != setup-child ]; then
-    command mkdir -p "$project/.git"
-fi
+case $call in
+    first-init|second-init)
+        command mkdir "$project/.git"
+        : >"$project/.git/config" ;;
+esac
 for key in GIT_DIR GIT_OBJECT_DIRECTORY gIt_iNdEx_fIlE; do
     case $key in
         GIT_DIR) present=${GIT_DIR+x}; value=${GIT_DIR-} ;;
@@ -1236,11 +1257,15 @@ FAKE
 				complain "deliberate input control for $key also received $other_key"
 			fi
 		done
+		"$REAL_GIT" -C "$PROJECT" config --local --get core.hooksPath
+		[ -f "$FIXTURE/config-read" ] || complain "inert git did not record the read after deliberate $key"
+		[ ! -e "$FIXTURE/config-read-$key" ] ||
+			complain "deliberate $key reached a fixture-owned git after the setup child"
 		prepare "after-$key" success linux
 		check_fixture_git_clean_start
 	done
 	leaks=
-	for fixture_mode in success override-tab override-space; do
+	for fixture_mode in success git-config git-dir git-common-dir; do
 		GIT_DIR=
 		GIT_OBJECT_DIRECTORY=
 		gIt_iNdEx_fIlE=
@@ -1248,7 +1273,11 @@ FAKE
 		prepare "inherited-$fixture_mode" "$fixture_mode" linux
 		calls='first-init'
 		case $fixture_mode in
-		override-tab | override-space) calls='first-init second-init' ;;
+		git-config | git-dir | git-common-dir)
+			prepare_hooks_variable
+			variant=
+			calls='first-init second-init'
+			;;
 		esac
 		for call in $calls; do
 			[ -f "$FIXTURE/$call" ] || complain "inert git did not record $fixture_mode $call"
@@ -1262,6 +1291,17 @@ FAKE
 	[ -z "$leaks" ] || complain "fixture-owned git inherited unexpected Git variables: $leaks"
 }
 
+check_linked_tmpdir() {
+	mkdir "$work/real-tmp"
+	MSYS=winsymlinks:sys ln -s "$work/real-tmp" "$work/linked-tmp"
+	[ -L "$work/linked-tmp" ] || complain 'the temporary folder is not a link'
+	status=0
+	TMPDIR=$work/linked-tmp sh "$0" --fixture-git-environment >"$work/linked-result" 2>&1 || status=$?
+	IFS= read -r first <"$work/linked-result" || :
+	[ "$status" -eq 0 ] || complain "exit status $status with a linked TMPDIR: $first"
+	[ "$first" = 'ok fixture_git_ignores_inherited_environment' ] || complain "the check printed '$first'"
+}
+
 check_fixture_git_clean_start() {
 	[ -f "$FIXTURE/first-init" ] || complain 'inert git did not record the clean startup'
 	for clean_key in GIT_DIR GIT_OBJECT_DIRECTORY gIt_iNdEx_fIlE; do
@@ -1269,13 +1309,14 @@ check_fixture_git_clean_start() {
 	done
 }
 
+run_case fixture_git_ignores_inherited_environment fixture-git-environment linux
 if [ "$fixture_git_test" = yes ]; then
-	run_case fixture_git_ignores_inherited_environment fixture-git-environment linux
 	printf '%s passed, %s failed, %s skipped\n' "$passed" "$failed" "$skipped"
 	[ "$passed" -eq 1 ] && [ "$failed" -eq 0 ] && [ "$skipped" -eq 0 ]
 	exit $?
 fi
 
+run_case fixture_git_check_works_with_a_linked_tmpdir linked-tmpdir linux
 run_case setup_installs_linux_assets_and_accepts_crlf_versions success linux
 run_case setup_installs_macos_assets success mac
 run_case setup_installs_mingw_assets_with_windows_cargo_home success mingw
@@ -1284,7 +1325,7 @@ run_case setup_installs_cygwin_assets success cygwin
 run_case setup_uses_home_when_cargo_home_is_unset home-fallback linux
 run_case setup_fails_on_an_unsupported_platform unsupported linux
 run_case setup_rejects_unsupported_platform_with_auto_install_disabled unsupported linux 0
-run_case setup_disables_auto_install_before_any_external_command unsupported linux 1
+run_case setup_disables_auto_install_before_every_command_with_a_stand_in unsupported linux 1
 run_case setup_fails_when_the_pin_file_is_missing unreadable-pin linux
 run_case setup_fails_on_a_bad_pin_line bad-pin linux
 run_case setup_fails_on_an_unknown_pin_tool unknown-tool linux
