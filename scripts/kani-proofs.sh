@@ -80,7 +80,7 @@ kani_check_proofs() {
 }
 
 kani_check_code() {
-	kani_bad=$(kani_code=$kani_path awk '
+	kani_bad=$(kani_code=$kani_path kani_listed=$kani_run/proof-files awk '
 		function outside(line) { print ":" line " uses kani outside a proofs module"; refused = 1; exit }
 		function after_condition(text) {
 			if (sub(/^(windows|unix|test|target_os[ \t]*=[ \t]*"[A-Za-z0-9_]+")[ \t]*/, "", text)) return text
@@ -110,8 +110,15 @@ kani_check_code() {
 			words = manifest ? "cfg" : "cfg|cfg_attr|cfg_select|macro_rules|include|debug_assert|debug_assert_eq|debug_assert_ne"
 		}
 		NR == 1 && $0 == "#[cfg(kani)]" {
-			if ((getline second) > 0 && second == "mod proofs;") next
-			outside(1)
+			if ((getline second) <= 0 || second != "mod proofs;") outside(1)
+			wanted = path
+			if (!sub(/\/(lib|main|mod)\.rs$/, "", wanted)) sub(/\.rs$/, "", wanted)
+			wanted = wanted "/proofs.rs"
+			while (wanted ~ /^crates\/[^\/]+\/src\// && (getline listed <ENVIRON["kani_listed"]) > 0)
+				if (listed == wanted) next
+			print " declares proofs without a proofs.rs in the right place"
+			refused = 1
+			exit
 		}
 		{ line = $0; sub(/^[ \t]+/, "", line) }
 		path == "crates/judge/src/mutants.rs" && line == "const PROOFS_ONLY: &[u8] = b\"#![cfg(kani)]\";" { next }
@@ -301,6 +308,14 @@ kani_cargo check check --locked --workspace --message-format json
 
 kani_log=
 kani_read build 'the normal build read'
+awk '
+	{ sub(/^[^\t]*\t/, "") }
+	/\.rs$/ && !/(^|\/)proofs\.rs$/ && !/^crates\/[^\/]*\/src\//
+' "$kani_run/tree" >"$kani_run/other-files"
+while IFS= read -r kani_path; do
+	kani_bad=$(awk '/^[ \t\r\f\v]*(mod proofs;|#\[kani::)/ { print NR; exit }' "$kani_dir/$kani_path")
+	[ -z "$kani_bad" ] || kani_fail "$kani_path:$kani_bad uses kani outside a proofs module"
+done <"$kani_run/other-files"
 awk -F / '$1 == "crates" && $3 == "src" && NF > 3 && !seen[$2]++ { print $2 }' "$kani_run/proof-files" >"$kani_run/proof-packages"
 set --
 while IFS= read -r kani_package; do
