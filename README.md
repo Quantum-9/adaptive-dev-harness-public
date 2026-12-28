@@ -8,6 +8,13 @@ Start with the [design decisions](docs/grill/grill-notes.md), [glossary](GLOSSAR
 
 Clear the documented Judge defects under supervision before stage0. Start with the first marked case, agree on the behavior and obtain independent red evidence before a fix. Follow the [review workflow](docs/grill/grill-notes.md#round-59-supervision-and-test-ownership). Each PR should state what changed, how to verify it, what remains blocked and the next bounded step. Keep private transcripts and sealed test material out of PRs.
 
+For example, a public handoff for a documentation change could read:
+
+- **Change:** Clarified the handoff so the next reviewer can tell which checks actually ran.
+- **Evidence:** Link the public CI run for the current head. Until it finishes, mark it pending. A docs-only pass does not prove a Rust regression or mutation was exercised.
+- **Drift:** Name the decision compared with the diff and record the independent review verdict, or say review is pending.
+- **Next:** List unresolved blockers and one concrete next step. Leave out personal details, private links, raw logs and reviewer reasoning.
+
 ## Review and release boundary
 
 Historical decisions explain the design. They do not transfer credentials, exceptions, approvals, merge authority or test evidence to a new repository. In particular, the zero-approval bootstrap arrangement recorded in [ADR-0001](docs/adr/0001-hand-built-judge.md) is not an authorization to skip independent review or owner approval. Do not share owner credentials with an agent. [ADR-0002](docs/adr/0002-second-supervised-judge-session.md) remains a proposal.
