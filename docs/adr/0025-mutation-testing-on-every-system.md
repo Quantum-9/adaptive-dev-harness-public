@@ -1,7 +1,7 @@
 # 25. Mutation testing judges each operating system on its own
 
 Date: 2026-12-22
-Status: Accepted (owner decision, 2026-12-22). Not built yet
+Status: Accepted (owner decision, 2026-12-22). Not built yet. ADR-0035 (proposed) says which part is built first
 Extends: ADR-0028 The Harness is the safety net
 Replaces: D9 of round 60 and the mutation part of ADR-0002, which chose Linux only
 
