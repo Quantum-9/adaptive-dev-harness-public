@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::error::Error;
 use std::fs;
 use std::io;
@@ -36,6 +37,7 @@ impl DirectoryCreation {
 struct Fixture<R: Fn(&Path) -> io::Result<()> = RemoveTree> {
     dir: PathBuf,
     remove_tree: Option<R>,
+    setup_error: RefCell<Option<String>>,
 }
 
 #[derive(Debug)]
@@ -81,13 +83,15 @@ impl Fixture {
         self.dir.join("ws")
     }
 
+    fn setup<E: Into<Box<dyn Error>>>(&self, step: Result<(), E>) -> Outcome {
+        step.map_err(Into::into)
+            .inspect_err(|error| *self.setup_error.borrow_mut() = Some(error.to_string()))
+    }
+
     fn write_beside(&self, relative: &str, contents: &str) -> Outcome {
         let path = self.dir.join(relative);
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(path, contents)?;
-        Ok(())
+        let parent = path.parent().map_or(Ok(()), fs::create_dir_all);
+        self.setup(parent.and_then(|()| fs::write(path, contents)))
     }
 
     fn write(&self, relative: &str, contents: &str) -> Outcome {
@@ -95,8 +99,7 @@ impl Fixture {
     }
 
     fn remove(&self, relative: &str) -> Outcome {
-        fs::remove_file(self.root().join(relative))?;
-        Ok(())
+        self.setup(fs::remove_file(self.root().join(relative)))
     }
 
     fn root_manifest(&self, members: &str, root_tables: &str) -> Outcome {
@@ -116,8 +119,7 @@ impl Fixture {
     }
 
     fn lock(&self) -> Outcome {
-        cargo(&self.root(), &["generate-lockfile", "--offline"])?;
-        Ok(())
+        self.setup(cargo(&self.root(), &["generate-lockfile", "--offline"]).map(drop))
     }
 
     fn check(&self) -> Result<Vec<Violation>, FitnessError> {
@@ -135,6 +137,7 @@ impl<R: Fn(&Path) -> io::Result<()>> Fixture<R> {
         let mut fixture = Self {
             dir,
             remove_tree: Some(remove_tree),
+            setup_error: RefCell::new(None),
         };
         if let Err(setup) = create(DirectoryCreation::WithParents, &fixture.dir.join("ws")) {
             let error = match fixture.cleanup() {
@@ -156,6 +159,10 @@ impl<R: Fn(&Path) -> io::Result<()>> Fixture<R> {
 impl<R: Fn(&Path) -> io::Result<()>> Drop for Fixture<R> {
     fn drop(&mut self) {
         let cleanup = self.cleanup();
+        let setup = self
+            .setup_error
+            .take()
+            .map_or_default(|error| format!("{error}; "));
         if std::thread::panicking() {
             if let Err(error) = cleanup {
                 use std::io::Write as _;
@@ -163,18 +170,18 @@ impl<R: Fn(&Path) -> io::Result<()>> Drop for Fixture<R> {
                 let path = self.dir.display();
                 if let Err(report_error) = writeln!(
                     io::stderr().lock(),
-                    "failed to remove scratch root {path}: {error}"
+                    "{setup}failed to remove scratch root {path}: {error}"
                 ) {
                     drop(writeln!(
                         io::stdout().lock(),
-                        "failed to remove scratch root {path}: {error}; stderr: {report_error}"
+                        "{setup}failed to remove scratch root {path}: {error}; stderr: {report_error}"
                     ));
                 }
             }
         } else {
             assert!(
                 cleanup.is_ok(),
-                "failed to remove scratch root {}: {cleanup:?}",
+                "{setup}failed to remove scratch root {}: {cleanup:?}",
                 self.dir.display()
             );
         }
@@ -183,7 +190,7 @@ impl<R: Fn(&Path) -> io::Result<()>> Drop for Fixture<R> {
 
 #[test]
 fn fixture_does_not_adopt_an_existing_root() {
-    use std::cell::{Cell, RefCell};
+    use std::cell::Cell;
     use std::collections::BTreeSet;
 
     let root = PathBuf::from("modeled-fixture");
@@ -314,7 +321,6 @@ struct SetupFailure {
 }
 
 fn failed_workspace_setup(root: &Path, sibling: &Path, cleanup_fails: bool) -> SetupFailure {
-    use std::cell::RefCell;
     use std::collections::BTreeSet;
 
     let entries = RefCell::new(BTreeSet::from([sibling.to_owned()]));
