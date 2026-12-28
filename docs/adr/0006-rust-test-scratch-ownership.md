@@ -1,6 +1,6 @@
 # 6. Require ownership before Rust test scratch cleanup
 
-Date: 2026-12-20 (Asia/Kolkata)
+Date: 2026-12-20
 Status: Accepted (owner decision, 2026-12-28)
 
 ## Context

@@ -1,6 +1,6 @@
 # 5. Isolate the setup test fixture's Git environment
 
-Date: 2026-12-20 (Asia/Kolkata)
+Date: 2026-12-20
 Status: Proposed, throwaway Round 64 clone only
 
 ## Context
