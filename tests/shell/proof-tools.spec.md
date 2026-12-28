@@ -132,6 +132,7 @@ The order is: the rules for the first copy, `cargo fetch`, `cargo metadata`, `ca
 - Kani has its own versions of some macros, such as `panic!`.
 - The standard library of Kani's nightly compiler can differ a little from that of the pinned one.
 - A normal build is the dev build here, so a setting for release builds in the root `Cargo.toml` is not checked.
+- A proof in a file that no build reads, when it is not a `.rs` file or its line starts differently, such as `pub mod proofs;`.
 
 What a proof says is for the [Reviewer of the proofs](../../docs/adr/0026-kani-and-tla-in-ci.md#decision). `justfile`, the scripts, every `proofs.rs`, `/tests/kani/`, the root folder `target` and every `Cargo.toml`, without which no package can be added, are [protected paths](audit.spec.md#codeowners-patterns), so a reviewer sees each change. For `tla.sh` that is the only guard of its tools. That the Judge knows proof files by the right first line is tested in the `mutants` suite.
 

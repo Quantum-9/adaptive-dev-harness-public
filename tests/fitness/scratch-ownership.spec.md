@@ -1,6 +1,6 @@
 # Rust test scratch ownership
 
-Scope: the scratch helpers in crates/judge/tests/mutants.rs and crates/fitness/tests/fitness.rs. Production code, the Judge implementation, and suite dispatch behavior are outside this change. The on-disk docs remain the authoritative specification.
+Scope: every test of this project. The first two fixtures are the scratch helpers in crates/judge/tests/mutants.rs and crates/fitness/tests/fitness.rs. Production code and the Judge implementation are outside this change. The on-disk docs remain the authoritative specification.
 
 ## Required behavior
 
