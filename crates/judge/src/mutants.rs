@@ -1,17 +1,21 @@
 #[cfg(kani)]
 mod proofs;
+mod workspace;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
 use crate::history::{blob, changes, git, patch};
 use crate::{Result, json};
+use workspace::{Refusal, refuse, tool, users};
 
 const TRIAGE: &str = ".config/mutants-triage.txt";
+const BASELINE: &str = "baseline failed";
 const LISTS: [(&str, &str); 4] = [
     ("CaughtMutant", "caught"),
     ("MissedMutant", "missed"),
@@ -19,6 +23,7 @@ const LISTS: [(&str, &str); 4] = [
     ("Unviable", "unviable"),
 ];
 
+#[derive(Default)]
 pub struct Survey {
     pub counts: BTreeMap<&'static str, usize>,
     pub missed: Vec<String>,
@@ -92,7 +97,7 @@ fn results(outcomes: &Value) -> std::result::Result<Results, String> {
             .ok_or("outcomes.json: missing scenario")?;
         if scenario.as_str() == Some("Baseline") {
             if summary != "Success" {
-                return Err("baseline failed".into());
+                return Err(BASELINE.into());
             }
             baselines = baselines.saturating_add(1);
             continue;
@@ -127,11 +132,14 @@ fn expected_status(timeouts: usize, misses: usize) -> u8 {
     }
 }
 
+fn inventory(out: &Path) -> std::result::Result<Vec<Value>, String> {
+    let mutants = object(&out.join("mutants.json"))?;
+    let mutants = mutants.as_array().ok_or("mutants.json: not an array")?;
+    Ok(mutants.clone())
+}
+
 pub fn survey(out: &Path, status: u8, version: &str) -> std::result::Result<Survey, String> {
-    let inventory = object(&out.join("mutants.json"))?;
-    let inventory = inventory
-        .as_array()
-        .ok_or("mutants.json: not an array")?
+    let inventory = inventory(out)?
         .iter()
         .map(|m| {
             json::string(m, "name")
@@ -139,6 +147,9 @@ pub fn survey(out: &Path, status: u8, version: &str) -> std::result::Result<Surv
                 .map_err(|e| format!("mutants.json: {e}"))
         })
         .collect::<std::result::Result<Vec<_>, _>>()?;
+    if inventory.is_empty() {
+        return Err("mutants.json: no mutants".into());
+    }
     let outcomes = object(&out.join("outcomes.json"))?;
     if outcomes
         .get("cargo_mutants_version")
@@ -254,15 +265,17 @@ pub fn triage(text: &str, missed: &[String]) -> std::result::Result<(Vec<String>
     Ok((untriaged, triaged))
 }
 
-fn fail(reason: &str, log: &Path) -> Result<u8> {
+fn fail(refusal: &Refusal) -> Result<u8> {
     let mut err = io::stderr();
-    writeln!(err, "FAIL mutants: {reason}")?;
-    let text = fs::read(log).unwrap_or_default();
-    let text = String::from_utf8_lossy(&text);
-    let all: Vec<&str> = text.lines().collect();
-    writeln!(err, "last 40 lines of {}:", log.display())?;
-    for line in all.iter().skip(all.len().saturating_sub(40)) {
-        writeln!(err, "{line}")?;
+    writeln!(err, "FAIL mutants: {refusal}")?;
+    for log in &refusal.logs {
+        let text = fs::read(log).unwrap_or_default();
+        let text = String::from_utf8_lossy(&text);
+        let all: Vec<&str> = text.lines().collect();
+        writeln!(err, "last 40 lines of {log}:")?;
+        for line in all.iter().skip(all.len().saturating_sub(40)) {
+            writeln!(err, "{line}")?;
+        }
     }
     Ok(1)
 }
@@ -304,32 +317,180 @@ pub(crate) fn diff(args: &[String]) -> Result<u8> {
     Ok(0)
 }
 
-pub(crate) fn run(args: &[String]) -> Result<u8> {
-    let [dir, status, pins] = args else {
-        return Err("mutants: expected RUN STATUS PINS".into());
-    };
-    let dir = Path::new(dir);
-    let log = dir.join("mutants.log");
-    let status: u8 = match status.parse() {
-        Ok(code @ (0 | 2 | 3)) => code,
-        Ok(4) => return fail("baseline failed", &log),
-        _ => return fail(&format!("could not run (exit {status})"), &log),
-    };
-    let survey = match survey(&dir.join("mutants.out"), status, &pinned(pins)?) {
-        Ok(survey) => survey,
-        Err(reason) => return fail(&reason, &log),
-    };
-    if !survey.unproven.is_empty() {
-        let mut out = io::stdout();
-        for name in &survey.unproven {
-            writeln!(out, "mutants: caught without a failed test: {name}")?;
+struct Run {
+    folder: String,
+    version: String,
+}
+
+impl Run {
+    // EXTERNAL: https://github.com/sourcefrog/cargo-mutants/blob/v27.1.0/src/main.rs#L597-L616 When --in-diff leaves no mutants, v27.1.0 logs this line, padded to the five-column level width, and exits 0 without a list. Re-verify on every pin change.
+    const NOTHING: &str = " INFO No mutants to filter";
+
+    fn list(&self) -> Result<Vec<Value>> {
+        let out = format!("{}/list.json", self.folder);
+        let log = format!("{}/list.log", self.folder);
+        let diff = format!("{}/pr.diff", self.folder);
+        let words = [
+            "cargo",
+            "mutants",
+            "--no-config",
+            "--workspace",
+            "--list",
+            "--json",
+            "--in-diff",
+            &diff,
+        ];
+        let status = tool(&words, &log, Some(&out))?;
+        let listed = fs::read(&out)?;
+        let said = fs::read(&log)?;
+        let nothing = String::from_utf8_lossy(&said)
+            .split('\n')
+            .any(|line| line.strip_suffix('\r').unwrap_or(line) == Self::NOTHING);
+        if status == 0 && listed.is_empty() && nothing {
+            return Ok(Vec::new());
         }
-        let reason = format!(
-            "{} mutants caught without a failed test",
-            survey.unproven.len()
-        );
-        return fail(&reason, &log);
+        let complete = |mutant: &Value| {
+            let texts = ["name", "package", "file", "genre"];
+            texts.iter().all(|key| json::string(mutant, key).is_ok())
+                && mutant.get("span").is_some()
+        };
+        match json::parse(&listed) {
+            Ok(Value::Array(list))
+                if status == 0 && !list.is_empty() && list.iter().all(complete) =>
+            {
+                Ok(list)
+            }
+            _ => refuse(
+                format!("could not list the mutants (exit {status})"),
+                &[&log],
+            ),
+        }
     }
+
+    fn plant(&self, package: &str, users: &BTreeSet<String>) -> Result<i32> {
+        let out = format!("{}/{package}", self.folder);
+        let config = format!("{}/not-built.toml", self.folder);
+        let diff = format!("{}/pr.diff", self.folder);
+        fs::create_dir(&out)?;
+        let users: Vec<String> = users
+            .iter()
+            .map(|user| format!("--cargo-arg=--package={user}"))
+            .collect();
+        let mut words = vec![
+            "cargo",
+            "mutants",
+            "--config",
+            &config,
+            "--package",
+            package,
+            "--in-diff",
+            &diff,
+            "--test-tool",
+            "nextest",
+            "--no-shuffle",
+            "--minimum-test-timeout",
+            "3000",
+            "--shard",
+            "0/1",
+            "--sharding",
+            "round-robin",
+            "--output",
+            &out,
+            "--cargo-arg=--locked",
+            "--cargo-arg=--color=never",
+        ];
+        words.extend(users.iter().map(String::as_str));
+        tool(&words, &self.log(package), None)
+    }
+
+    fn mutate(&self, package: &str, users: &BTreeSet<String>, share: &[&Value]) -> Result<Survey> {
+        let log = self.log(package);
+        let status = match self.plant(package, users)? {
+            0 => 0,
+            2 => 2,
+            3 => 3,
+            4 => return refuse(format!("{BASELINE} in package {package}"), &[&log]),
+            other => {
+                let reason = format!("could not run (exit {other}) in package {package}");
+                return refuse(reason, &[&log]);
+            }
+        };
+        let results = Path::new(&self.folder).join(package).join("mutants.out");
+        let found = inventory(&results).and_then(|tested| {
+            if !tested.iter().eq(share.iter().copied()) {
+                return Err(format!(
+                    "the run of {package} does not hold its share of the list"
+                ));
+            }
+            survey(&results, status, &self.version)
+        });
+        match found {
+            Ok(found) => Ok(found),
+            Err(reason) if reason == BASELINE => {
+                refuse(format!("{reason} in package {package}"), &[&log])
+            }
+            Err(reason) => refuse(reason, &[&log]),
+        }
+    }
+
+    fn log(&self, package: &str) -> String {
+        format!("{}/{package}/mutants.log", self.folder)
+    }
+
+    fn test(&self, list: &[Value]) -> Result<Survey> {
+        fs::write(
+            format!("{}/not-built.toml", self.folder),
+            "exclude_re = []\n",
+        )?;
+        let packages = users(&self.folder)?;
+        let mut shares = Vec::<(&str, &BTreeSet<String>, Vec<&Value>)>::new();
+        for mutant in list {
+            let package = json::string(mutant, "package")?;
+            let Some(users) = packages.get(package) else {
+                return refuse("could not read the packages", &[]);
+            };
+            match shares.iter_mut().find(|(name, ..)| *name == package) {
+                Some((.., share)) => share.push(mutant),
+                None => shares.push((package, users, vec![mutant])),
+            }
+        }
+        let mut whole = Survey::default();
+        let mut logs = Vec::new();
+        for (package, users, share) in shares {
+            let found = self.mutate(package, users, &share)?;
+            for (kind, count) in found.counts {
+                let total = whole.counts.entry(kind).or_default();
+                *total = total.saturating_add(count);
+            }
+            if !found.unproven.is_empty() {
+                logs.push(self.log(package));
+            }
+            whole.missed.extend(found.missed);
+            whole.unproven.extend(found.unproven);
+        }
+        whole.missed.sort_by_key(|name| {
+            list.iter()
+                .position(|m| m.get("name").and_then(Value::as_str) == Some(name))
+        });
+        if whole.unproven.is_empty() {
+            return Ok(whole);
+        }
+        for name in &whole.unproven {
+            writeln!(
+                io::stdout(),
+                "mutants: caught without a failed test: {name}"
+            )?;
+        }
+        let count = whole.unproven.len();
+        let logs: Vec<&str> = logs.iter().map(String::as_str).collect();
+        refuse(
+            format!("{count} mutants caught without a failed test"),
+            &logs,
+        )
+    }
+}
+
+fn verdict(survey: &Survey) -> Result<u8> {
     let text = match fs::read_to_string(TRIAGE) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
         read => read.map_err(|e| format!("cannot read {TRIAGE}: {e}")),
@@ -362,4 +523,40 @@ pub(crate) fn run(args: &[String]) -> Result<u8> {
         untriaged.len()
     )?;
     Ok(1)
+}
+
+fn judge(base: &str, pins: &str) -> Result<u8> {
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let folder = format!("target/mutants/run.{:x}-{nonce:x}", std::process::id());
+    fs::create_dir_all("target/mutants")?;
+    fs::create_dir(&folder)?;
+    let diff = judged(base)?;
+    fs::write(format!("{folder}/pr.diff"), &diff)?;
+    if diff.is_empty() {
+        writeln!(io::stdout(), "pass mutants: no Rust changes")?;
+        return Ok(0);
+    }
+    let run = Run {
+        folder,
+        version: pinned(pins)?,
+    };
+    let list = run.list()?;
+    if list.is_empty() {
+        writeln!(io::stdout(), "pass mutants: 0 mutants")?;
+        return Ok(0);
+    }
+    verdict(&run.test(&list)?)
+}
+
+pub(crate) fn run(args: &[String]) -> Result<u8> {
+    let [pins, base] = args else {
+        return Err("mutants: expected one base revision".into());
+    };
+    if base.starts_with('-') {
+        return Err("mutants: expected one base revision".into());
+    }
+    judge(base, pins).or_else(|error| match error.downcast::<Refusal>() {
+        Ok(refusal) => fail(&refusal),
+        Err(error) => Err(format!("mutants: {error}").into()),
+    })
 }
