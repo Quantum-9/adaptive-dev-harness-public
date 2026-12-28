@@ -67,6 +67,9 @@ jobs:
       - name: Diff audit
         if: ${{ !cancelled() }}
         run: just audit "$BASE"
+      - name: Mutation tests
+        if: ${{ !cancelled() }}
+        run: just shell-case mutants
 
   red-first:
     if: github.event_name == 'pull_request'
@@ -136,10 +139,7 @@ jobs:
         run: sh scripts/ci-env.sh
       - name: Setup
         run: sh scripts/setup.sh
-      - name: Mutation tests
-        run: just shell-case mutants
       - name: Mutation testing
-        if: ${{ !cancelled() }}
         run: just mutants "$BASE"
 
   kani:

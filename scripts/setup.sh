@@ -119,7 +119,11 @@ setup_asset() {
 		;;
 	actionlint) setup_url=$setup_gh/rhysd/actionlint/releases/download/v$setup_v/actionlint_${setup_v}_$setup_al ;;
 	cargo-mutants)
-		setup_url=$setup_gh/sourcefrog/cargo-mutants/releases/download/v$setup_v/cargo-mutants-$setup_triple.$setup_cm
+		if [ "$setup_cm" = crate ]; then
+			setup_url=https://static.crates.io/crates/cargo-mutants/cargo-mutants-$setup_v.crate
+		else
+			setup_url=$setup_gh/sourcefrog/cargo-mutants/releases/download/v$setup_v/cargo-mutants-$setup_triple.$setup_cm
+		fi
 		setup_sub=mutants
 		;;
 	*) setup_fail "unknown tool '$1'" ;;
@@ -130,7 +134,6 @@ setup_asset() {
 setup_os=$(uname -s)
 setup_arch=$(uname -m)
 setup_exe=
-setup_cm=
 case $setup_os-$setup_arch in
 Linux-x86_64)
 	setup_triple=x86_64-unknown-linux-gnu
@@ -142,7 +145,7 @@ Darwin-arm64)
 	setup_triple=aarch64-apple-darwin
 	setup_just=aarch64-apple-darwin.tar.gz setup_nextest=universal-apple-darwin
 	setup_deny=aarch64-apple-darwin setup_sc=darwin.aarch64.tar.gz setup_shfmt=darwin_arm64
-	setup_al=darwin_arm64.tar.gz
+	setup_al=darwin_arm64.tar.gz setup_cm=crate
 	;;
 MINGW*-x86_64 | MSYS*-x86_64 | CYGWIN*-x86_64)
 	setup_triple=x86_64-pc-windows-msvc setup_exe=.exe
@@ -178,8 +181,7 @@ setup_tmp=$(mktemp -d "${TMPDIR:-/tmp}/setup.XXXXXXXXXX")
 trap 'rm -rf "$setup_tmp"' EXIT
 
 setup_gh=https://github.com
-setup_tools='just cargo-nextest cargo-deny shellcheck shfmt actionlint'
-[ -z "$setup_cm" ] || setup_tools="$setup_tools cargo-mutants"
+setup_tools='just cargo-nextest cargo-deny shellcheck shfmt actionlint cargo-mutants'
 for setup_tool in rustup $setup_tools; do
 	setup_asset "$setup_tool"
 	# EXTERNAL: https://curl.se/docs/manpage.html#-q Only a leading -q keeps user curl settings out of downloads.
@@ -230,6 +232,14 @@ for setup_tool in $setup_tools; do
 		setup_run mkdir "$setup_tmp/$setup_tool"
 		setup_run tar -xzf "$setup_file" -C "$setup_tmp/$setup_tool"
 		setup_src=$setup_tmp/$setup_tool/$setup_inside
+		;;
+	*.crate)
+		setup_crate=$setup_tmp/$setup_tool
+		setup_run mkdir "$setup_crate"
+		setup_run tar -xzf "$setup_file" -C "$setup_crate"
+		[ -f "$setup_crate/$setup_tool-$setup_v/Cargo.lock" ] || setup_fail "${setup_file##*/} has no Cargo.lock"
+		setup_run "$setup_bin/cargo" install --locked --path "$setup_crate/$setup_tool-$setup_v" --root "$setup_crate/built" --target-dir "$setup_crate/target"
+		setup_src=$setup_crate/built/bin/$setup_inside
 		;;
 	"shfmt_v${setup_v}_$setup_shfmt") setup_src=$setup_file ;;
 	*) setup_fail "unknown asset type '$setup_file'" ;;
