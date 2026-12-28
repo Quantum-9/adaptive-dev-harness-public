@@ -22,11 +22,15 @@ full_proof=identity::proofs::$proof
 source_file=docs/rules.md
 rule='Red keeps the signal visible.'
 limits='One signal with no concurrent writers.'
+declaration='#[cfg(kani)]
+mod proofs;
+'
 code=crates/identity/src/lib.rs
 patch=tests/kani/identity/$proof.patch
 proof_file=crates/identity/src/proofs.rs
 used_outside=' uses kani outside a proofs module'
 unreadable=' is not a readable proof'
+misplaced=' declares proofs without a proofs.rs in the right place'
 GIT_CONFIG_GLOBAL=$scratch/gitconfig
 GIT_CONFIG_NOSYSTEM=1
 export GIT_CONFIG_GLOBAL GIT_CONFIG_NOSYSTEM
@@ -262,10 +266,14 @@ if grep -rlFx '    false' crates >"$FX/planted-files"; then
 	planted_package=${planted_file#crates/}
 	planted_package=${planted_package%%/*}
 	[ "$(cat "$FX/asked-now")" = "$planted_package" ] || exit 95
-	[ "$harness" = "$(cat "$FX/harness-$planted_package")" ] || exit 95
 	run=planted
 	log=planted.log
-	if [ -f "$FX/planted-$planted_package.log" ]; then log=planted-$planted_package.log; fi
+	harness_file=harness-$planted_package
+	if [ -f "$FX/proven/$planted_file.log" ]; then
+		log=proven/$planted_file.log
+		harness_file=proven/$planted_file.harness
+	fi
+	[ "$harness" = "$(cat "$FX/$harness_file")" ] || exit 95
 else
 	run=baseline
 fi
@@ -731,9 +739,9 @@ plant() {
 }
 
 put_above() {
-	printf '%s\n' "$1" >"$FX/changed"
-	cat "$code" >>"$FX/changed"
-	cp "$FX/changed" "$code"
+	printf '%s\n' "$2" >"$FX/changed"
+	cat "$1" >>"$FX/changed"
+	cp "$FX/changed" "$1"
 }
 
 write_workspace() {
@@ -753,6 +761,34 @@ compiled_by_kani() {
 	for compiled_run in baseline planted; do
 		printf '%s\n' "$1" >>"$FX/dep-$compiled_run-${2-identity}"
 	done
+}
+
+write_baseline_log() {
+	proof_count=$(grep -c . "$FX/proofs")
+	{
+		while read -r _ listed_full_proof; do
+			write_kani_log "$listed_full_proof" SUCCESSFUL 1
+		done <"$FX/proofs"
+		printf 'Manual Harness Summary:\nComplete - %s successfully verified harnesses, 0 failures, %s total.\n' "$proof_count" "$proof_count"
+	} >"$FX/baseline.log"
+}
+
+add_proof() {
+	proven_package=${1#crates/}
+	proven_package=${proven_package%%/*}
+	mkdir -p "$(dirname "$2")" "$(dirname "$FX/proven/$1")"
+	sed "s/$proof/$3/" "$proof_file" >"$2"
+	patch=tests/kani/$proven_package/$3.patch
+	plant "$1"
+	compiled_by_kani "$1:" "$proven_package"
+	compiled_by_kani "$2:" "$proven_package"
+	printf '%s\n' "$4" >"$FX/proven/$1.harness"
+	{
+		write_kani_log "$4" FAILED 0 "proof: $rule"
+		write_kani_failed_summary "$4"
+	} >"$FX/proven/$1.log"
+	printf '%s %s\n' "$3" "$4" >>"$FX/proofs"
+	write_baseline_log
 }
 
 kani_fixture() {
@@ -784,8 +820,8 @@ FIXTURE
 	compiled_by_kani 'crates/identity/src/proofs.rs:'
 	git add Cargo.toml Cargo.lock crates docs
 	plant "$code"
-	write_kani_log "$full_proof" SUCCESSFUL 1 >"$FX/baseline.log"
-	printf 'Manual Harness Summary:\nComplete - 1 successfully verified harnesses, 0 failures, 1 total.\n' >>"$FX/baseline.log"
+	printf '%s %s\n' "$proof" "$full_proof" >"$FX/proofs"
+	write_baseline_log
 	write_kani_log "$full_proof" FAILED 0 "proof: $rule" >"$FX/planted.log"
 	write_kani_failed_summary "$full_proof" >>"$FX/planted.log"
 	printf '%s\n' "$full_proof" >"$FX/harness-identity"
@@ -794,7 +830,22 @@ FIXTURE
 }
 
 kani_passed() {
-	success "$proof: $rule [$source_file] Limits: $limits" 'pass kani: 1 proofs, 1 planted bugs caught'
+	expect_status 0
+	equal_file "$FX/stderr" /dev/null
+	while read -r listed_proof _; do
+		printf '%s: %s [%s] Limits: %s\n' "$listed_proof" "$rule" "$source_file" "$limits"
+	done <"$FX/proofs" >"$FX/proof-lines"
+	proof_count=$(grep -c . "$FX/proofs")
+	{
+		sort "$FX/proof-lines"
+		printf 'pass kani: %s proofs, %s planted bugs caught\n' "$proof_count" "$proof_count"
+	} >"$FX/expected-output"
+	sed '$d' "$FX/stdout" >"$FX/proof-lines"
+	{
+		sort "$FX/proof-lines"
+		tail -n 1 "$FX/stdout"
+	} >"$FX/sorted-output"
+	equal_file "$FX/sorted-output" "$FX/expected-output"
 }
 
 package_id() {
@@ -933,14 +984,19 @@ normal_build_passes_then_refuses() {
 	git add -- crates docs
 	git commit -qm 'other files for the normal build'
 	run kani
-	if grep -Fxq baseline "$FX/kani-calls"; then
-		complain 'Kani was started before the check of the files that the normal build read'
-	fi
 	failure "FAIL kani: $refusal"
+	if grep -Fxq baseline "$FX/kani-calls"; then
+		complain 'Kani was started before the refusal'
+	fi
 }
 
 hide_a_proof() {
-	printf '%s\n' '#![cfg(kani)]' '#[kani::proof]' 'fn hidden_case() {' '    kani::cover!(true);' '}' >"$hidden_file"
+	printf '%s\n' '#![cfg(kani)]' '#[kani::proof]' 'fn hidden_case() {' '    kani::cover!(true);' '    assert!(false, "proof: shown");' '}' >"$hidden_file"
+}
+
+declare_proofs() {
+	put_above "$declaring_file" "$declaration"
+	if [ -n "$hidden_file" ]; then hide_a_proof; fi
 }
 
 load_a_module() {
@@ -958,6 +1014,19 @@ proof_in_the_normal_build_case() {
 	git commit -qm fixture
 	refusal="$hidden_file:1$used_outside"
 	normal_build_passes_then_refuses hide_a_proof
+}
+
+write_unread_file() {
+	mkdir -p "$(dirname "$1")"
+	printf '%s\n' "$2" >"$1"
+}
+
+proof_that_no_build_reads_case() {
+	normal_build_fixture
+	git add -A
+	git commit -qm fixture
+	refusal="$1:$2$used_outside"
+	normal_build_passes_then_refuses write_unread_file "$1" "$3"
 }
 
 path_of_the_normal_build_case() {
@@ -994,45 +1063,87 @@ no_files_of_the_normal_build_case() {
 	normal_build_passes_then_refuses name_only_these_files
 }
 
-add_second_package_with_proofs() {
-	second_proof=limit_is_kept
-	second_full_proof=limit::proofs::$second_proof
-	second_code=crates/second/src/limit.rs
+add_second_package() {
 	write_workspace 'members = ["crates/identity", "crates/second"]'
 	write_package crates/second second
-	mkdir -p crates/second/src/limit
-	printf 'pub mod limit;\n' >crates/second/src/lib.rs
-	cp "$code" "$second_code"
-	sed "s/$proof/$second_proof/" "$proof_file" >crates/second/src/limit/proofs.rs
 	write_lock '
 [[package]]
 name = "second"
 version = "0.1.0"
 '
-	patch=tests/kani/second/$second_proof.patch
-	git add Cargo.toml Cargo.lock crates
-	plant "$second_code"
-	for compiled_file in crates/second/src/lib.rs "$second_code" crates/second/src/limit/proofs.rs; do
-		compiled_by_kani "$compiled_file:" second
-	done
-	{
-		write_kani_log "$full_proof" SUCCESSFUL 1
-		write_kani_log "$second_full_proof" SUCCESSFUL 1
-		printf 'Manual Harness Summary:\nComplete - 2 successfully verified harnesses, 0 failures, 2 total.\n'
-	} >"$FX/baseline.log"
-	{
-		write_kani_log "$second_full_proof" FAILED 0 "proof: $rule"
-		write_kani_failed_summary "$second_full_proof"
-	} >"$FX/planted-second.log"
-	printf '%s\n' "$second_full_proof" >"$FX/harness-second"
 }
 
-two_packages_passed() {
-	expect_status 0
-	equal_file "$FX/stderr" /dev/null
-	sort "$FX/stdout" >"$FX/sorted-output"
-	lines "$FX/sorted-output" "$second_proof: $rule [$source_file] Limits: $limits" \
-		'pass kani: 2 proofs, 2 planted bugs caught' "$proof: $rule [$source_file] Limits: $limits"
+add_second_package_with_proofs() {
+	add_second_package
+	printf 'pub mod limit;\n' >crates/second/src/lib.rs
+	cp "$code" crates/second/src/limit.rs
+	add_proof crates/second/src/limit.rs crates/second/src/limit/proofs.rs limit_is_kept limit::proofs::limit_is_kept
+	compiled_by_kani 'crates/second/src/lib.rs:' second
+}
+
+proofs_next_to_their_declarations_case() {
+	kani_fixture
+	add_second_package
+	mkdir crates/identity/src/b
+	cp "$code" crates/identity/src/a.rs
+	cp "$code" crates/identity/src/b/mod.rs
+	cp "$code" crates/second/src/main.rs
+	printf '\nfn main() {}\n' >>crates/second/src/main.rs
+	printf '\npub mod a;\npub mod b;\n' >>"$code"
+	plant "$code"
+	add_proof crates/identity/src/a.rs crates/identity/src/a/proofs.rs a_is_kept a::proofs::a_is_kept
+	add_proof crates/identity/src/b/mod.rs crates/identity/src/b/proofs.rs b_is_kept b::proofs::b_is_kept
+	add_proof crates/second/src/main.rs crates/second/src/proofs.rs main_is_kept proofs::main_is_kept
+	git add -A
+	git commit -qm fixture
+	run kani
+	kani_passed
+}
+
+misplaced_proofs_case() {
+	normal_build_fixture
+	declaring_file=crates/plain/src/lib.rs
+	hidden_file=
+	case $1 in
+	outside-src)
+		declaring_file=crates/plain/extra/lib.rs
+		hidden_file=$2
+		mkdir -p "$(dirname "$hidden_file")"
+		mv crates/plain/src/lib.rs "$declaring_file"
+		printf '\n[lib]\npath = "extra/lib.rs"\n' >>crates/plain/Cargo.toml
+		;;
+	folder-in-src)
+		hidden_file=crates/plain/extra/x.rs
+		mkdir crates/plain/extra crates/plain/src/proofs
+		printf '#[path = "../../extra/x.rs"]\nmod x;\n' >crates/plain/src/proofs/mod.rs
+		;;
+	another-module)
+		cp "$code" crates/plain/src/lib.rs
+		printf '\npub mod a;\n' >>crates/plain/src/lib.rs
+		declaring_file=crates/plain/src/a.rs
+		printf 'pub fn shown() {}\n' >"$declaring_file"
+		add_proof crates/plain/src/lib.rs crates/plain/src/proofs.rs limit_is_kept proofs::limit_is_kept
+		;;
+	bin-folder)
+		declaring_file=crates/plain/src/bin/x.rs
+		hidden_file=crates/plain/src/bin/proofs.rs
+		mkdir crates/plain/src/bin
+		printf 'autobins = false\n\n[[bin]]\nname = "x"\npath = "src/bin/x.rs"\n' >>crates/plain/Cargo.toml
+		printf 'fn main() {}\n' >"$declaring_file"
+		;;
+	path-attribute)
+		declaring_file=crates/plain/src/a/x.rs
+		hidden_file=crates/plain/src/a/proofs.rs
+		mkdir crates/plain/src/a
+		printf 'pub fn shown() {}\n' >"$declaring_file"
+		printf '\n#[path = "a/x.rs"]\npub mod x;\n' >>crates/plain/src/lib.rs
+		;;
+	another-letter-case) printf 'pub fn shown() {}\n' >crates/plain/src/Proofs.rs ;;
+	esac
+	git add -A
+	git commit -qm fixture
+	refusal="$declaring_file$misplaced"
+	normal_build_passes_then_refuses declare_proofs
 }
 
 two_packages_case() {
@@ -1041,7 +1152,7 @@ two_packages_case() {
 	git add -A
 	git commit -qm fixture
 	run kani
-	two_packages_passed
+	kani_passed
 	sort "$FX/asked" >"$FX/sorted-asked"
 	lines "$FX/sorted-asked" 'baseline identity' 'baseline second' 'planted identity' 'planted second'
 	sort "$FX/kani-calls" >"$FX/sorted-calls"
@@ -1075,10 +1186,7 @@ version = "0.1.0"
 	git add -A
 	git commit -qm fixture
 	run kani
-	case $1 in
-	with-proofs) two_packages_passed ;;
-	*) kani_passed ;;
-	esac
+	kani_passed
 	printf 'pub const PIN: Option<&str> = option_env!("SHOWN");\n' >>"crates/$reader/src/lib.rs"
 	printf '\n# env-dep:SHOWN\n' >>"$FX/dep-baseline-$reader"
 	git add -- crates
@@ -1302,10 +1410,10 @@ FIXTURE
 		printf '\nmod shown;\n' >>"$code"
 		plant "$code"
 		if [ "$1" = text-above-head ]; then
-			put_above "$3"
+			put_above "$code" "$3"
 		else
 			break_rule "$code"
-			put_above "$3"
+			put_above "$code" "$3"
 			write_patch "$patch" "$code"
 		fi
 		diagnostic="$code:$2$used_outside"
@@ -1362,6 +1470,20 @@ FIXTURE
 		break_rule "$code"
 		write_patch "$patch" "$helper" "$code"
 		compiled_by_kani "$helper:"
+		;;
+	planted-declaration)
+		helper=crates/identity/src/helper.rs
+		printf 'pub fn helper() {}\n' >"$helper"
+		printf '\nmod helper;\n' >>"$code"
+		git add -- "$helper" "$code"
+		break_rule "$code"
+		put_above "$helper" "$declaration"
+		write_patch "$patch" "$helper" "$code"
+		diagnostic="$helper$misplaced"
+		;;
+	declaration-and-other-faults)
+		printf '%s\n// include\n// kani\n' "$declaration" >"$other"
+		diagnostic="$other$misplaced"
 		;;
 	read-by-kani)
 		mkdir -p "$(dirname "$3")"
@@ -2406,6 +2528,23 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }'
 	run_case file_that_only_the_normal_build_reads_is_checked_as_a_text_file proof_in_the_normal_build_case crates/plain/extra/x.txt ../extra/x.txt
 	run_case file_that_only_the_normal_build_reads_is_checked_in_a_tests_folder proof_in_the_normal_build_case crates/plain/tests/x.rs ../tests/x.rs
 	run_case file_that_only_the_normal_build_reads_is_checked_outside_crates proof_in_the_normal_build_case docs/x.rs ../../../docs/x.rs
+	run_case proof_that_no_build_reads_fails_in_a_test proof_that_no_build_reads_case crates/plain/tests/x.rs 2 "$declaration"
+	run_case proof_that_no_build_reads_fails_in_an_example proof_that_no_build_reads_case crates/plain/examples/x.rs 3 'fn main() {}
+#[cfg(kani)]
+#[kani::proof]
+fn hidden_case() {
+    kani::cover!(true);
+    assert!(false, "proof: shown");
+}'
+	run_case proof_that_no_build_reads_fails_after_a_space proof_that_no_build_reads_case crates/plain/examples/x.rs 4 'fn main() {}
+#[cfg(kani)]
+mod shown {
+    #[kani::proof]
+    fn hidden_case() {
+        kani::cover!(true);
+        assert!(false, "proof: shown");
+    }
+}'
 	run_case file_that_kani_does_not_read_may_name_it kani_case read-by-kani none docs/shown.txt '' '// kani'
 	for place in head planted; do
 		run_case "text_above_a_declaration_fails_directly_in_$place" kani_case "text-above-$place" 2 '#[path = "x.rs"]'
@@ -2417,6 +2556,16 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }'
 over two lines */'
 		run_case "text_above_a_declaration_fails_as_an_inner_attribute_in_$place" kani_case "text-above-$place" 2 '#![allow(dead_code)]'
 	done
+
+	run_case proofs_folder_outside_src_fails misplaced_proofs_case outside-src crates/plain/extra/proofs/mod.rs
+	run_case proofs_file_outside_src_fails misplaced_proofs_case outside-src crates/plain/extra/proofs.rs
+	run_case proofs_folder_in_src_fails misplaced_proofs_case folder-in-src
+	run_case proofs_file_of_another_module_fails misplaced_proofs_case another-module
+	run_case proofs_file_of_another_module_fails_in_a_bin_folder misplaced_proofs_case bin-folder
+	run_case proofs_file_of_another_module_fails_after_a_path_attribute misplaced_proofs_case path-attribute
+	run_case proofs_file_of_another_module_fails_in_another_letter_case misplaced_proofs_case another-letter-case
+	run_case declaration_that_a_planted_bug_adds_fails kani_case planted-declaration
+	run_case missing_proofs_file_is_reported_before_other_faults kani_case declaration-and-other-faults
 
 	run_case kani_is_reported_before_an_earlier_forbidden_word kani_case refused-text "$code" 8 "$used_outside" '// include
 // kani'
@@ -2473,6 +2622,7 @@ over two lines */'
 	run_case path_that_the_normal_build_may_not_read_fails_with_two_dots path_of_the_normal_build_case two-dots
 	run_case committed_toolchain_file_does_not_choose_cargo kani_case committed-toolchain
 
+	run_case proofs_next_to_their_declarations_pass proofs_next_to_their_declarations_case
 	run_case allowed_conditions_and_quoted_words_pass kani_case allowed-words
 	main_text='fn shipped() -> bool {\n    true\n}\n\nfn main() {\n    shipped();\n}\n'
 	run_case shipped_files_in_every_place_pass_main kani_case shipped crates/identity/src/main.rs '' "$main_text" crates/identity/src/main.rs:
