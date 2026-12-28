@@ -5,6 +5,7 @@ pub mod identity;
 mod json;
 pub mod mutants;
 pub mod owners;
+pub mod probe;
 pub mod red;
 pub mod scan;
 
