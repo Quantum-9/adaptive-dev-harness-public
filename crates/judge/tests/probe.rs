@@ -3,8 +3,9 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::error::Error;
 use std::path::Path;
-use std::process::Command;
-use std::{env, fs};
+use std::process::{self, Command};
+use std::time::{SystemTime, UNIX_EPOCH};
+use std::{env, fs, panic};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -305,44 +306,54 @@ src/lib.rs:4:9: error[E0425]: cannot find value `judge_probe_1_` in this scope
 
 #[test]
 fn real_compiler_names_exactly_what_it_builds() -> Result<()> {
-    let (here, away) = if cfg!(windows) {
-        ("windows", "unix")
-    } else {
-        ("unix", "windows")
-    };
-    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("probed");
-    if folder.exists() {
-        fs::remove_dir_all(&folder)?;
-    }
-    fs::create_dir_all(folder.join("src"))?;
-    fs::create_dir_all(folder.join("tests"))?;
-    let settings = "edition = \"2024\"\n[workspace]\n[profile.test]\ndebug-assertions = false\n";
-    fs::write(folder.join("Cargo.toml"), format!("{PACKAGE}{settings}"))?;
-    let lock = format!("version = 4\n\n[{PACKAGE}").replace("[[package]", "[[package]]");
-    fs::write(folder.join("Cargo.lock"), lock)?;
-    fs::write(folder.join("tests/run.rs"), "#[test]\nfn passes() {}\n")?;
-    let on = |system: &str| ON_SYSTEM.replace("SYSTEM", system);
-    let library = [&on(here), &on(away), IN_TEST_BUILD].concat();
-    let genres = format!("{EACH_KIND} {EACH_KIND} FnValue");
-    let (library, in_library) = read(&library, &genres, 0);
-    let (program, in_program) = read(PROGRAM, "FnValue", 20);
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let name = format!("probed-{}-{nanos}", process::id());
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    fs::create_dir(&folder).map_err(|error| format!("{}: {error}", folder.display()))?;
+    let compared = panic::catch_unwind(|| -> Result<()> {
+        let (here, away) = if cfg!(windows) {
+            ("windows", "unix")
+        } else {
+            ("unix", "windows")
+        };
+        fs::create_dir(folder.join("src"))?;
+        fs::create_dir(folder.join("tests"))?;
+        let settings =
+            "edition = \"2024\"\n[workspace]\n[profile.test]\ndebug-assertions = false\n";
+        fs::write(folder.join("Cargo.toml"), format!("{PACKAGE}{settings}"))?;
+        let lock = format!("version = 4\n\n[{PACKAGE}").replace("[[package]", "[[package]]");
+        fs::write(folder.join("Cargo.lock"), lock)?;
+        fs::write(folder.join("tests/run.rs"), "#[test]\nfn passes() {}\n")?;
+        let on = |system: &str| ON_SYSTEM.replace("SYSTEM", system);
+        let library = [&on(here), &on(away), IN_TEST_BUILD].concat();
+        let genres = format!("{EACH_KIND} {EACH_KIND} FnValue");
+        let (library, in_library) = read(&library, &genres, 0);
+        let (program, in_program) = read(PROGRAM, "FnValue", 20);
 
-    let mut left: BTreeSet<usize> = (0..21).collect();
-    let last = loop {
-        let library = planted(&library, &in_library, &left)?;
-        let program = planted(&program, &in_program, &left)?;
-        fs::write(folder.join("src/lib.rs"), &library)?;
-        fs::write(folder.join("src/main.rs"), &program)?;
-        let (passed, output) = check(&folder)?;
-        if passed {
-            break library + &program;
-        }
-        let built = named(&output);
-        let known = !built.is_empty() && built.is_subset(&left);
-        assert!(known, "{built:?} of {left:?}\n{output}");
-        left.retain(|number| !built.contains(number));
-    };
-    assert_eq!(left, (9..18).collect());
-    assert_eq!(named(&last), left);
-    Ok(())
+        let mut left: BTreeSet<usize> = (0..21).collect();
+        let last = loop {
+            let library = planted(&library, &in_library, &left)?;
+            let program = planted(&program, &in_program, &left)?;
+            fs::write(folder.join("src/lib.rs"), &library)?;
+            fs::write(folder.join("src/main.rs"), &program)?;
+            let (passed, output) = check(&folder)?;
+            if passed {
+                break library + &program;
+            }
+            let built = named(&output);
+            let known = !built.is_empty() && built.is_subset(&left);
+            assert!(known, "{built:?} of {left:?}\n{output}");
+            left.retain(|number| !built.contains(number));
+        };
+        assert_eq!(left, (9..18).collect());
+        assert_eq!(named(&last), left);
+        Ok(())
+    })
+    .unwrap_or_else(|_| Err("a check failed with the message above".into()));
+    let removed = fs::remove_dir_all(&folder)
+        .map_err(|error| format!("failed to remove {}: {error}", folder.display()));
+    match (compared, removed) {
+        (Err(first), Err(second)) => Err(format!("{first}; {second}").into()),
+        (compared, removed) => compared.and(removed.map_err(Into::into)),
+    }
 }
